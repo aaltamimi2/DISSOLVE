@@ -47,8 +47,11 @@ _GREEN_IDENT_QUERY = dict(
 # (excluded_for_missing_retained_value); nothing else in the payload moved, and default and explicit still agree.
 # Re-pinned 2026-10-15 (explore branch): results that echo require_atmospheric now also carry pressure_basis;
 # nothing else moved (checked field by field against 8c6fddcc).
+# Re-pinned 2026-12-01: six more grid solvents have G-scores (DMMP's corrected CAS, five reviewed source rows). Only
+# four counts moved: missing G-score 20 -> 14, below the G floor 416 -> 419, boiling point 44 -> 45, eligible
+# 320 -> 322; the ranked candidates are unchanged (checked field by field against ac461bac).
 _GREEN_IDENT_SHA256 = (
-    "a84783464466348b2e809b5b1d5d765a61427d5e3f339808b1f4420faea3406b"
+    "67ee8cf54cffe213b611d3de308c3e93586678040d057a267a8a76582eab2ce6"
 )
 
 
@@ -1635,6 +1638,64 @@ def test_the_green_screen_serves_one_polymer():
     assert implied["success"] is True and implied["target_polymer"] == "EVOH"  # one polymer is its own target
     several = json.loads(safety.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"]))["data"]
     assert several["error_code"] == "invalid_input" and "target_polymer" in several["error"]
+
+
+# --- G-score coverage of the 990 grid solvents (2026-12-01). The green screen left 20 unscored and the safety card
+# 22, because the card searched by the grid's short names. Six had published predictions the name/CAS lookup could
+# not reach: dimethyl methylphosphonate through a catalog CAS with transposed digits (765-79-6 for 756-79-6), and
+# five that the source lists under another name or with a wrong or date-converted CAS field. Each of the six source
+# structures was checked against the grid entry's COSMO geometry.
+
+_RECOVERED_G_SCORES = {
+    "dimethylmethylphosphonate": ("Dimethyl Methyl Phosphonate", 4.974),
+    "n-hexadecane": ("n-Hexadecane", 5.42),
+    "1,8-cineole": ("Eucalyptol", 5.219),
+    "camphor": ("d-Camphor", 7.219),
+    "propyleneglycolmonophenylether": ("2-Phenoxy -1-Propanol", 7.929),
+    "trans-2-methyl-2-butenal": ("Tiglic Aldehyde", 6.124),
+}
+
+
+def test_six_grid_solvents_get_their_published_g_scores_on_the_screen_and_the_card():
+    for key, (published_name, g_score) in _RECOVERED_G_SCORES.items():
+        screen = safety._grid_gscore(key)
+        card = safety.build_safety_profile(key, include_pubchem=False)["gscore"]
+        assert screen.get("name") == published_name, key
+        assert screen.get("g_score") == pytest.approx(g_score, abs=5e-4), key
+        assert screen["ml_predicted"] is True and card == screen, key
+    assert safety._local_properties("dimethylmethylphosphonate")["cas_number"] == "756-79-6"
+    assert safety._local_properties("756-79-6")["name"] == "dimethylmethylphosphonate"
+
+
+def test_the_screen_and_the_card_score_the_same_grid_solvents():
+    """The card missed H2S and dichloromethyl methyl ether, which the screen finds under their published names."""
+    from collections import Counter
+
+    from dissolve import thermodynamics as thermo
+    counts = {"screen": Counter(), "card": Counter()}
+    for key in sorted(thermo.get_available_solvents()):
+        screen = safety._grid_gscore(key)
+        card = safety.build_safety_profile(key, include_pubchem=False)["gscore"]
+        assert bool(screen) == bool(card), key
+        counts["screen"][screen.get("source")] += 1
+        counts["card"][card.get("source")] += 1
+    expected = {"GSK_dataset.csv": 130, "GreenSolventDB_10k.csv": 846, None: 14}
+    assert counts["screen"] == counts["card"] == expected
+    h2s = safety.build_safety_profile("H2S", include_pubchem=False)["gscore"]
+    assert h2s["name"] == "Hydrogen Sulfide" and h2s["g_score"] == pytest.approx(5.045, abs=5e-4)
+    screen = json.loads(safety.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))["data"]
+    assert screen["excluded_missing_g_score_count"] == 14
+
+
+def test_grid_solvents_without_a_published_row_for_their_structure_stay_unscored():
+    """The reviewed rows reach no near name. These grid entries have no published row for the molecule the grid
+    computed, or would need a choice between rows (dipentene: two limonene scores; cis-1,2-dichloroethene: only a
+    trans record; dioctyl phthalate and 1,2-dibromoethane: only rows named for other compounds)."""
+    for key in ("dimethylethanolamine", "1,2-propanediolmonoethylether", "isopropylpalmitate", "dipentene",
+                "cis-1,2-dichloroethene", "1,2-benzenedicarboxylicaciddioctylester", "1,2-dibromoethane"):
+        assert safety._grid_gscore(key) == {}, key
+        assert safety.build_safety_profile(key, include_pubchem=False)["gscore"] == {}, key
+    assert safety._grid_gscore("hexadecanoicacidisopropylester")["g_score"] == pytest.approx(7.381, abs=5e-4)
 
 
 # --- The PubChem readers and the v3 snapshot (2026-09-25). An audit re-ran the v2 readers on the raw pull of 987

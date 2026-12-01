@@ -215,6 +215,47 @@ def _gscore(name: str, cas_number: str = "") -> dict[str, Any]:
     } if row else {})
 
 
+# Published GreenSolventDB rows (green_solvent.source_row) for grid solvents that the name/CAS lookup cannot find:
+# the source lists them under another name, or with a CAS field that is wrong or was converted to a date. Each row's
+# structure was checked against the grid entry's COSMO geometry (2026-12-01). The pins apply only where the lookup
+# finds nothing, so no score it finds is ever replaced.
+_REVIEWED_GSCORE_ROWS: dict[str, tuple[int, str]] = {
+    "n-hexadecane": (5710, "published as n-Hexadecane; its CAS field (15716-08-2) belongs to hexadecane-d34"),
+    "1,8-cineole": (3670, "published as Eucalyptol, the same bicyclic ether; its CAS field differs from the catalog's"),
+    "camphor": (3642, "published as d-Camphor, the enantiomer of the computed geometry; the DL row has the same score"),
+    "propyleneglycolmonophenylether": (8233, "published as 2-Phenoxy-1-propanol; its CAS field became a date"),
+    "trans-2-methyl-2-butenal": (3600, "published as Tiglic Aldehyde, the E isomer the geometry has"),
+}
+
+
+@lru_cache(maxsize=None)
+def _reviewed_gscore(solvent_key: str) -> dict[str, Any]:
+    """The reviewed published row for one grid solvent the name/CAS lookup misses, or {} when there is none."""
+    reviewed = _REVIEWED_GSCORE_ROWS.get(str(solvent_key))
+    if reviewed is None:
+        return {}
+    source_row, basis = reviewed
+    row = _connection().execute(
+        "SELECT name, cas_number, g_score, uncertainty, data_quality, smiles "
+        "FROM green_solvent WHERE source_row=?", [source_row],
+    ).fetchone()
+    return ({
+        "name": row[0], "cas_number": row[1], "g_score": row[2],
+        "uncertainty": row[3], "data_quality": row[4], "smiles": row[5],
+        "ml_predicted": True, "source": "GreenSolventDB_10k.csv",
+        "source_row": source_row, "match_basis": f"reviewed structure match: {basis}",
+    } if row else {})
+
+
+def _grid_gscore(solvent_key: str) -> dict[str, Any]:
+    """One grid solvent's G-score: its catalog name or CAS number in either source, else its reviewed source row."""
+    properties = _local_properties(solvent_key)
+    return _gscore(
+        str(properties.get("name") or solvent_key),
+        str(properties.get("cas_number") or ""),
+    ) or _reviewed_gscore(solvent_key)
+
+
 @lru_cache(maxsize=1)
 def _curated_rows() -> tuple[dict[str, Any], ...]:
     cursor = _connection().execute("SELECT * FROM curated_safety")
@@ -1376,7 +1417,9 @@ def build_safety_profile(
     cas = str(local.get("cas_number") or "")
     cid = int(local["cid"]) if _number(local.get("cid")) is not None else None
     pubchem = _snapshot_pubchem(cid) if include_pubchem and cid is not None else {}
-    gscore, curated = _gscore(name, cas), _curated(name, cas)
+    # A grid solvent the card's name misses (H2S is published as Hydrogen Sulfide) gets what the screen finds.
+    gscore = _gscore(name, cas) or (_grid_gscore(resolved) if resolved else {})
+    curated = _curated(name, cas)
     vapor = _number(pubchem.get("vapor_pressure_kpa"))
     vapor_temp = _number(pubchem.get("vapor_pressure_temp_c"))
     reported_volatility = _volatility(vapor)
@@ -2535,11 +2578,7 @@ def screen_green_solvent_candidates(
     atmospheric_exclusions = _atmospheric_exclusion_counts()
     sources: list[str] = []
     for solvent_key in sorted(thermo.get_available_solvents()):
-        properties = _local_properties(solvent_key)
-        score = _gscore(
-            str(properties.get("name") or solvent_key),
-            str(properties.get("cas_number") or ""),
-        )
+        score = _grid_gscore(solvent_key)
         canonical = thermo.canonical_solvent_name(solvent_key)
         g_score = _number(score.get("g_score"))
         chem21_payload = None

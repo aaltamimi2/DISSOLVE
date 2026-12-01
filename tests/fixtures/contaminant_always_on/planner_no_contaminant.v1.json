@@ -60,8 +60,8 @@
    "kwargs": {
     "breadth": 3
    },
-   "sha256": "40c08b5d461727181aa4a9b1fc9d05ee7fd997a6b03bf21de09071439f012f13",
-   "bytes": 46817
+   "sha256": "46466285b10dbc8553717088d4e63ed4715fbc8b7a5f8bb7aaadafe2c0525835",
+   "bytes": 46820
   },
   {
    "scope": "common",
@@ -293,5 +293,6 @@
    "bytes": 12457
   }
  ],
- "note_2026_10_15": "sha256 values recaptured after the explore branch added pressure_basis to every result that echoes require_atmospheric; the payloads are otherwise identical (checked field by field against 8c6fddcc)."
+ "note_2026_10_15": "sha256 values recaptured after the explore branch added pressure_basis to every result that echoes require_atmospheric; the payloads are otherwise identical (checked field by field against 8c6fddcc).",
+ "note_2026_12_01": "case PP/PS/PET (common scope, breadth 3) recaptured after six more grid solvents got G-scores: its rank-5 route's 1,8-cineole stage now carries g_score 5.219 (was null), so that route's min_stage_g_score is 5.219; nothing else in any of the 24 payloads moved (checked against ac461bac)"
 }

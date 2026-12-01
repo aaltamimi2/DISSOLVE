@@ -161,7 +161,8 @@ POLYMER_ALIASES = {
 SOURCE_SOLVENT_ALIASES = {"2-butanone": "butanone"}
 
 _ASSET = Path(str(files("dissolve").joinpath("data/thermodynamics.duckdb")))
-_ASSET_SHA256 = "4aa3adc7af54c295c6a647bb8b04a72b0ffc0a7adc75ec4b9d920099df0311dc"
+# 2026-12-01: dimethylmethylphosphonate's CAS corrected (765-79-6 -> 756-79-6); see thermodynamic_metadata.
+_ASSET_SHA256 = "02a2f6ec8aa6845bf6016ee8e85f4f60120243e08352b0bd076990d37f366b69"
 _LOCAL = threading.local()
 _QUERY_SOLVENT_SCOPE: ContextVar[tuple[str, str] | None] = ContextVar(
     "dissolve_query_solvent_scope", default=None,
