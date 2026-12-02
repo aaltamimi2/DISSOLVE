@@ -52,6 +52,7 @@ from dissolve.thermodynamics import expand_polymer_identity, get_available_solve
 from . import (
     analysis,
     calculate as calculation,
+    contaminant_live,
     contaminant_search,
     contaminants,
     research,
@@ -138,6 +139,7 @@ REGISTRY: tuple[Tool, ...] = tuple([
     _t(contaminants.screen_contaminant_partitioning, "contaminants"),
     _t(contaminants.lookup_plastchem_contaminants, "contaminants"),
     _t(contaminant_search.find_plastchem_contaminants, "contaminants"),
+    _t(contaminant_live.compute_contaminant_partition_live, "contaminants"),  # openCOSMO-RS on request, any temperature
     # --- retrieval-augmented literature ---
     _t(research.search_scholarly_literature, "research"),
     _t(research.search_patent_literature, "research"),

@@ -748,6 +748,7 @@ EXPECTED_REGISTRY_NAMES: frozenset[str] = frozenset((
     "screen_contaminant_partitioning",
     "lookup_plastchem_contaminants",
     "find_plastchem_contaminants",
+    "compute_contaminant_partition_live",
     "search_scholarly_literature",
     "search_patent_literature",
     "ingest_literature_documents",

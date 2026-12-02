@@ -1860,7 +1860,8 @@ def _logp_temperature(tool: str, temperature_c: Any) -> tuple[int | None, str | 
                            min((t for t in _LOGP_GRID_C if t > value), default=None)) if t is not None]
     return None, tool_error(
         tool, f"logP is tabulated at 25-160 °C in 5 °C steps and is not interpolated; {value:g} °C is not on that grid. "
-              f"Nearest: {' and '.join(f'{t} °C' for t in nearest)}.",
+              f"Nearest: {' and '.join(f'{t} °C' for t in nearest)}. compute_contaminant_partition_live computes it at "
+              f"{value:g} °C with openCOSMO-RS.",
         error_code="temperature_not_on_logp_grid", requested_temperature_c=value, nearest_grid_temperatures_c=nearest,
         logp_grid_c="25-160 °C in 5 °C steps")
 
