@@ -37,6 +37,10 @@ services:
       - key: DISSOLVE_SIGNUP_CODES_ACS
         type: SECRET
         scope: RUN_TIME
+      # Added 2026-12-03 for readers of an RSC journal.
+      - key: DISSOLVE_SIGNUP_CODES_RSC
+        type: SECRET
+        scope: RUN_TIME
       # For now the site offers GPT-6 Luna only (DeepSeek V4.1 Flash earlier on 2026-11-10), /literature off or corpus,
       # and review mode (owner, 2026-11-10). Remove an entry to offer every choice again.
       - key: DISSOLVE_WEB_MODELS
