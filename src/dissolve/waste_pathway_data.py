@@ -600,6 +600,9 @@ def run_shredder(capacity_t: float, *, confirm_live_tea: bool, energy_case: str 
     if key in _SHREDDER_ROWS:
         return {**_SHREDDER_ROWS[key], "session_reused": True}
     if not confirm_live_tea:
+        blocker = tea._live_tea_blocker()
+        if blocker is not None:  # confirming could not start it
+            raise StageUnavailable(blocker["error_type"], blocker["error"])
         raise StageUnavailable("live_tea_cost_confirmation_required", "shredder")
     started = time.monotonic()
     result = tea._live(internal, 180)

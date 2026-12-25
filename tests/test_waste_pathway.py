@@ -576,7 +576,7 @@ def _stub_screens(monkeypatch):
     monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
 
 
-@pytest.mark.parametrize("choice", [{"include_shredder": False}, {"confirm_live_tea": True},
+@pytest.mark.parametrize("choice", [{}, {"include_shredder": False}, {"confirm_live_tea": True},
                                     {"include_shredder": False, "pareto": "emissions_vs_profit"}])
 def test_without_the_engine_the_tool_gives_the_engines_refusal_and_no_answer_without_washes(monkeypatch, tea_engine, choice):
     _stub_screens(monkeypatch)
@@ -606,6 +606,12 @@ def test_without_the_engine_a_request_that_needs_no_wash_is_still_answered(tea_e
     tea_engine.take_down()
     out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=0, include_shredder=False))["data"]
     assert out["success"] is True and out["selected"]["pathway"].startswith("no wash")
+
+
+def test_without_the_engine_nobody_is_asked_to_confirm_the_shredder(tea_engine):
+    tea_engine.take_down()
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=0))["data"]
+    assert out["success"] is True and any("shredder could not be costed" in warning for warning in out["warnings"])
 
 
 def test_a_wash_that_fails_is_filed_under_its_error_code_and_the_others_still_compete(monkeypatch, tea_engine):
