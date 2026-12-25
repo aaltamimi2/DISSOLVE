@@ -3057,7 +3057,6 @@ def _refuse_residue_or_later_stage_shortlist(
             polymer,
             three.get("solvent"),
             three.get("dissolution_temperature_c"),
-            three.get("step_kind"),
         )
         if residue_key and _key(polymer) == residue_key and ident not in first:
             raise _ScenarioInputError(
@@ -4200,24 +4199,6 @@ def live_engine_status() -> dict[str, Any]:
     }
 
 
-_LIVE_MISCONFIGURED_REASONS = frozenset({
-    "worker_interpreter_missing",
-    "process_model_missing",
-    "process_model_checksum_mismatch",
-    "runtime_version_mismatch",
-    "worker_environment_probe_failed",
-    "cache_provenance_missing",
-    "worker_source_mismatch",
-    "worker_source_unreadable",
-    "property_package_unreadable",
-    "cited_package_source_missing",
-    "cited_package_checksum_mismatch",
-    "cited_package_unreadable",
-    "process_model_unreadable",
-    "invalid_worker_output",
-    "worker_child_handshake_failed",
-})
-
 # Live BioSTEAM never runs in this process. The 3.12 interpreter is a
 # subprocess that runpy-executes tea_worker.py across a JSON boundary.
 # Importing dissolve.tea_worker (or python -m dissolve.tea_worker) in that
@@ -4303,33 +4284,17 @@ def live_environment_report() -> dict[str, Any]:
     reason = status.get("reason")
     available = bool(status.get("available")) and inspection_error is None
     if inspection_error is not None:
-        check_status = "fail"
         reason = inspection_error.diagnostic_reason
-        why_text = "; ".join(why) if why else str(inspection_error)
-    elif available:
-        check_status = "pass"
-        why_text = (
-            "live TEA path is available; child handshake "
-            f"{LIVE_CHILD_HANDSHAKE_TARGET} "
-            f"{(status.get('live_provenance') or {}).get('child_handshake_error_type')}"
-        )
-    elif reason in _LIVE_MISCONFIGURED_REASONS or (
-        reason == "python_version" and configured_python
+    elif (
+        reason == "python_version" and not configured_python
+        and layout is not None and layout.get("layout") == "inner_package_dir"
     ):
-        check_status = "fail"
-        why_text = "; ".join(why) if why else str(status.get("detail") or reason)
-    elif layout is not None and layout.get("layout") == "inner_package_dir":
-        check_status = "fail"
         reason = "plastics_path_inner_package_dir"
-        why_text = "; ".join(why)
-    else:
-        check_status = "fail"
-        why_text = "; ".join(why) if why else str(status.get("detail") or reason)
     return {
-        "check_status": check_status,
+        "check_status": "pass" if available else "fail",
         "available": available,
         "reason": reason,
-        "why_unavailable": why_text if not available else None,
+        "why_unavailable": None if available else "; ".join(why) or str(status.get("detail") or reason),
         "unavailable_reasons": why,
         "detail": status.get("detail"),
         "parent_python": platform.python_version(),
@@ -4619,7 +4584,6 @@ def _live(config: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
     if (
         gap_kind in {"invalid_engine_alias", "engine_identity_not_recognized"}
         and admitted_engine
-        and config.get("_solvent_identity_retry") is not True
     ):
         retry_config = {
             **worker_config,
@@ -5848,12 +5812,6 @@ def lookup_admitted_process_records(
         )
     try:
         polymers = _expand_polymers(supplied_polymers, "target polymer")
-        if not polymers:
-            return tool_error(
-                tool,
-                "Admitted-cache lookup requires target_polymer.",
-                error_code="missing_target_polymer",
-            )
         resolved_solvent = _resolve_solvent(solvent) if solvent else None
         temperature = (
             _finite(dissolution_temperature_c, "dissolution_temperature_c")
@@ -6239,16 +6197,6 @@ _EVALUATE_MODE_FORWARD = frozenset({
     "row_id",
     "timeout_seconds",
 })
-_SENSITIVITY_MODE_FORWARD = frozenset({
-    "parameter",
-    "values",
-    "analysis_mode",
-    "metric",
-    "engine_mode",
-    "handle",
-    "row_id",
-    "timeout_seconds",
-})
 _ROUTE_MODE_FORWARD = frozenset({
     "feed_mass_fractions",
     "processing_capacity_mt_per_yr",
@@ -6589,25 +6537,15 @@ def evaluate_process(
     leftover = [
         name for name in extra if name not in _INAPPLICABLE_ON_EVALUATE
     ]
-    if inapplicable:
-        modes = list(dict.fromkeys(
-            _INAPPLICABLE_ON_EVALUATE[name] for name in inapplicable
-        ))
-        details: dict[str, Any] = {
-            "inapplicable_fields": inapplicable,
-            "applicable_mode_by_field": {
-                name: _INAPPLICABLE_ON_EVALUATE[name] for name in inapplicable
-            },
-        }
-        if token in _EVALUATE_PROCESS_MODES:
-            details["mode"] = token
-        if len(modes) == 1:
-            details["applicable_mode"] = modes[0]
+    if inapplicable:  # lookup selectors: every mode takes the sensitivity arguments this far
         return tool_error(
             tool,
             "These arguments are not applicable in this mode.",
             error_code="not_applicable_in_mode",
-            **details,
+            inapplicable_fields=inapplicable,
+            applicable_mode_by_field={name: "lookup" for name in inapplicable},
+            **({"mode": token} if token in _EVALUATE_PROCESS_MODES else {}),
+            applicable_mode="lookup",
         )
     if leftover:
         return tool_error(
@@ -6820,17 +6758,6 @@ def evaluate_process(
             screen_to_economics_order=order, plant_run=True,
         )
     if token == "sensitivity":
-        inapplicable = sorted(
-            str(name) for name in kwargs if name not in _SENSITIVITY_MODE_FORWARD
-        )
-        if inapplicable:
-            return tool_error(
-                tool,
-                "These arguments are not applicable in sensitivity mode.",
-                error_code="not_applicable_in_mode",
-                mode="sensitivity",
-                inapplicable_fields=inapplicable,
-            )
         if process_config is not None and not isinstance(process_config, dict):
             return tool_error(
                 tool,
@@ -6845,11 +6772,7 @@ def evaluate_process(
                 return tool_error(
                     tool, str(error), error_code=error.error_code, **error.details,
                 )
-        forwarded = {
-            name: kwargs[name]
-            for name in _SENSITIVITY_MODE_FORWARD
-            if name in kwargs
-        }
+        forwarded = dict(kwargs)
         if process_config is not None:
             forwarded["scenario"] = process_config
         if confirm_live_tea is not None:
@@ -7146,10 +7069,6 @@ def _planner_specific_volume_exclusions(routes: Sequence[dict[str, Any]]) -> lis
 
 _PLANNER_PARETO_X = "bottleneck_selectivity_pct"
 _PLANNER_PARETO_Y = "min_stage_g_score"
-_PLANNER_PARETO_DIRECTIONS = {
-    "bottleneck_selectivity_pct": "max",
-    "min_stage_g_score": "max",
-}
 _PLANNER_PARETO_UNITS = {
     "bottleneck_selectivity_pct": "percentage_points",
     "min_stage_g_score": "dimensionless",
@@ -7277,14 +7196,6 @@ def _planner_route_metric(route: dict[str, Any], name: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _planner_axis_extreme(
-    points: Sequence[dict[str, Any]], key: str, direction: str,
-) -> dict[str, Any]:
-    if direction == "max":
-        return max(points, key=lambda point: float(point[key]))
-    return min(points, key=lambda point: float(point[key]))
-
-
 def _planner_pareto_quality(
     landscape: Sequence[dict[str, Any]],
     frontier: Sequence[dict[str, Any]],
@@ -7315,20 +7226,13 @@ def _planner_pareto_quality(
             "knee_status": "not_calculated_no_comparable_designs",
             "frontier_tradeoff": None,
         }
-    x_dir = _PLANNER_PARETO_DIRECTIONS[x_key]
-    y_dir = _PLANNER_PARETO_DIRECTIONS[y_key]
-    best_x = _planner_axis_extreme(frontier, x_key, x_dir)
-    best_y = _planner_axis_extreme(frontier, y_key, y_dir)
+    best_x = max(frontier, key=lambda point: float(point[x_key]))
+    best_y = max(frontier, key=lambda point: float(point[y_key]))
     equals = best_x is best_y or (
         float(best_x[x_key]) == float(best_y[x_key])
         and float(best_x[y_key]) == float(best_y[y_key])
     )
-    if n_frontier == 1 or equals:
-        knee_status = "endpoint_only_no_interior_knee"
-    elif n_frontier > 2:
-        knee_status = "interior_tradeoff"
-    else:
-        knee_status = "endpoint_only_no_interior_knee"
+    knee_status = "interior_tradeoff" if n_frontier > 2 and not equals else "endpoint_only_no_interior_knee"
     tradeoff = None
     if n_frontier >= 2 and not equals:
         x_at_best_x = float(best_x[x_key])
@@ -7339,8 +7243,8 @@ def _planner_pareto_quality(
         tradeoff = {
             "x_metric": x_key,
             "y_metric": y_key,
-            "x_direction": x_dir,
-            "y_direction": y_dir,
+            "x_direction": "max",
+            "y_direction": "max",
             "x_units": _PLANNER_PARETO_UNITS[x_key],
             "y_units": _PLANNER_PARETO_UNITS[y_key],
             "x_at_best_x": x_at_best_x,
@@ -8129,11 +8033,6 @@ def evaluate_tea_lca_scenarios(
             str(error),
             error_code=error.error_code,
             **error.details,
-        )
-    if not isinstance(scenarios, list) or not scenarios:
-        return tool_error(
-            tool, "scenarios must be a non-empty list",
-            error_code="missing_scenarios",
         )
     if len(scenarios) > 20:
         return tool_error(
