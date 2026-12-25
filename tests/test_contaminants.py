@@ -21,6 +21,7 @@ import duckdb
 import pytest
 from guards import block_conformers, block_processes
 from rich.console import Console
+from standin_tea import patch_everywhere
 
 from dissolve import agent, contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking
 from dissolve import contaminants as C
@@ -39,7 +40,7 @@ def _live_tea_works(monkeypatch, tmp_path):
     """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
     override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
     monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
+    patch_everywhere(monkeypatch, tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
     monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
 
 

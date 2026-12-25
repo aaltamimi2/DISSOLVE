@@ -7,6 +7,7 @@ import socket
 import subprocess
 
 import pytest
+from standin_tea import patch_everywhere
 
 from dissolve import tea
 
@@ -58,5 +59,5 @@ def forbid_live_tea(monkeypatch) -> None:
     def forbidden(*_args, **_kwargs):
         raise AssertionError("a stored TEA answer must not start BioSTEAM")
 
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
+    patch_everywhere(monkeypatch, tea, "_live", forbidden)
+    patch_everywhere(monkeypatch, tea, "_record_for_pair", forbidden)

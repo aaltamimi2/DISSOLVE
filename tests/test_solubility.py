@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 import pytest
+import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
 
@@ -21,13 +22,7 @@ from dissolve.session import bind_tool_session, new_session
 from dissolve.thermodynamics import solubility_query
 
 
-@pytest.fixture(autouse=True)
-def _live_tea_works(monkeypatch, tmp_path):
-    """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
-    override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 
 @pytest.fixture(autouse=True)

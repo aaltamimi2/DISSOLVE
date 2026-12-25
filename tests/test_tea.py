@@ -4033,7 +4033,7 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
             tea._checked_live_status()["live_provenance"]["status"] = "changed by a caller"
         return tool_success("three_plants", blocked=tea._live_tea_blocker(), status=tea._checked_live_status())
 
-    monkeypatch.setattr(tea, "live_engine_status", status)
+    patch_everywhere(monkeypatch, tea, "live_engine_status", status)
     for calls in (1, 2):
         answer = _data(three_plants())
         assert (answer["blocked"], answer["status"]) == (None, state)

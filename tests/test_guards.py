@@ -7,6 +7,7 @@ import time
 
 import pytest
 from guards import block_conformers, block_network, block_processes, forbid_live_tea
+from standin_tea import patch_everywhere
 
 from dissolve import cosmo_logp, safety, tea
 
@@ -26,7 +27,7 @@ def _evaluate_live(config: dict) -> None:
 
 def test_a_live_plant_run_starts_a_process_and_is_blocked(monkeypatch):
     monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "live_engine_status", lambda: {"available": True, "live_provenance": {
+    patch_everywhere(monkeypatch, tea, "live_engine_status", lambda: {"available": True, "live_provenance": {
         "expected_process_model_sha256": "", "worker_source_path": tea.tea_worker.__file__,
         "expected_worker_source_sha256": "", "expected_runtime_versions": {}}})
     commands = block_processes(monkeypatch)
@@ -83,7 +84,7 @@ def test_a_checkouts_own_live_environment_is_where_two_names_point(monkeypatch, 
     interpreter = tmp_path / "python"
     interpreter.write_text("")
     (tmp_path / "plastics").mkdir()
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", interpreter)
+    patch_everywhere(monkeypatch, tea, "_REPO_TEA_PYTHON", interpreter)
     monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path)
     assert tea.live_engine_status()["reason"] == "worker_interpreter_missing"  # found, but no program yet
     interpreter.chmod(0o755)

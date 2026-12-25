@@ -17,7 +17,9 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
+import standin_tea
 from rich.console import Console
+from standin_tea import patch_everywhere
 
 from dissolve import agent, cli, contaminants, research, tea
 from dissolve import session as sess
@@ -70,13 +72,7 @@ from dissolve.session import (
 from dissolve.thermodynamics import get_available_solvents
 
 
-@pytest.fixture(autouse=True)
-def _live_tea_works(monkeypatch, tmp_path):
-    """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
-    override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 # --- from test_acceptance.py: §10 acceptance tests. Stub the provider. Test 5 is identity-sensitive.
 _real_bind = agent.bind_handle_rows
@@ -6393,11 +6389,11 @@ def _forbid_live(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("this call must not start BioSTEAM")
 
-    monkeypatch.setattr(tea, "_live", forbidden)
+    patch_everywhere(monkeypatch, tea, "_live", forbidden)
     with pytest.raises(AssertionError, match="must not start BioSTEAM"):
         tea.evaluate_process(mode="evaluate", process_config=_public_from_record(_record_by_label("ldpe-route-c1")),
                              engine_mode="live", confirm_live_tea=True)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
+    patch_everywhere(monkeypatch, tea, "_record_for_pair", forbidden)
     monkeypatch.setattr(tea.tea_worker, "run", forbidden)
 
 
