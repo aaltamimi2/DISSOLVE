@@ -131,8 +131,8 @@ def draw(data: dict[str, Any], out: Path) -> None:
                         fontsize=7.2, color=INK2, zorder=4)
             else:
                 for value in found:
-                    ax.text(value, i, f" {fmt(value)} " if value >= base_value else f" {fmt(value)} ", ha="left" if value >= base_value else "right",
-                            va="center", fontsize=7.2, color=INK2, zorder=4)
+                    ax.text(value, i, f" {fmt(value)} ", ha="left" if value >= base_value else "right", va="center", fontsize=7.2,
+                            color=INK2, zorder=4)
         ax.set_yticks(range(len(rows)))
         ax.set_yticklabels([range_label(r) for r in rows], fontsize=7.6, color=INK, linespacing=1.15)
         ax.set_xlabel(f"{meta['label']} ({meta['unit']})", fontsize=8.5, color=INK2)

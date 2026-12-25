@@ -62,10 +62,12 @@ DOWNSTREAM_TECHNOLOGIES: tuple[Technology, ...] = (
                impacts_per_t=Impacts(energy_mj=9665.56, renewable_mj=906.9, waste_kg=1046.405, gwp_t=2.55583)),
 )
 
-# Distance (miles) of each downstream technology in the case study's location scenarios.
+# Distance (miles) of each downstream technology in the case study's location scenarios: A is the technologies' own, B moves
+# pyrolysis and hydrogen gasification nearer.
+_PUBLISHED_SITES = {tech.key: tech.distance_mile for tech in DOWNSTREAM_TECHNOLOGIES}
 LOCATION_SCENARIOS: dict[str, dict[str, float]] = {
-    "A": {"lf": 9.2, "we": 151.0, "py": 1034.0, "gas_er": 0.0, "gas_h2": 2036.0, "gas_h2cc": 2036.0},
-    "B": {"lf": 9.2, "we": 151.0, "py": 76.1, "gas_er": 0.0, "gas_h2": 76.1, "gas_h2cc": 76.1},
+    "A": _PUBLISHED_SITES,
+    "B": {**_PUBLISHED_SITES, "py": 76.1, "gas_h2": 76.1, "gas_h2cc": 76.1},
 }
 
 

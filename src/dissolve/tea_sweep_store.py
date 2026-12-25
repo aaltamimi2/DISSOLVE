@@ -375,12 +375,11 @@ class SweepStore:
             if row is None or bytes(row[0]) != digest:
                 self.stats["miss"] += 1
                 return None
-            row = (row[1],)
             self.stats["hit"] += 1
             if not decode:
                 return {}
             unpacker = zlib.decompressobj(zdict=zdict)
-            fields = json.loads(unpacker.decompress(bytes(row[0])) + unpacker.flush())
+            fields = json.loads(unpacker.decompress(bytes(row[1])) + unpacker.flush())
             return {**json.loads(template), **fields}
         except Exception as error:  # the store never takes an answer down: the caller runs the plant live
             log.warning("TEA sweep store: lookup failed: %s", error)

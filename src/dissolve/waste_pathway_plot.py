@@ -27,7 +27,13 @@ PAIRS = (("emissions_vs_profit", "emissions", "profit"), ("circularity_vs_profit
          ("emissions_vs_circularity", "emissions", "circularity"))
 KEY = {"emissions": "emissions_t_co2e_per_yr", "profit": "profit_usd_per_yr", "circularity": "circularity_index"}
 SOLVENT = {"dimethyl sulfoxide": "DMSO", "ethylene glycol": "EG", "propylene glycol": "PG", "diethylene glycol": "DEG",
-           "diphenyl ether": "DPE", "dipentene (dl-limonene)": "limonene", "acetic acid": "acetic acid", "p-xylene": "xylene"}
+           "diphenyl ether": "DPE", "dipentene (dl-limonene)": "limonene", "p-xylene": "xylene"}
+TECH = {"lf": "landfill", "we": "incineration", "py": "pyrolysis", "gas_er": "gasification (energy)",
+        "gas_h2": "gasification (H2)", "gas_h2cc": "gasification (H2+CC)", "resale": "sold as resin"}
+# Validated categorical slots 1 and 2 of the dataviz palette; the dominated candidates are a recessive neutral.
+INK, INK2, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#8a8985", "#e4e3df", "#fcfcfb"
+FRONT, ANSWER, DOMINATED = "#2a78d6", "#eb6834", "#c9c8c3"
+LIST_WIDTH = 50  # characters per line of the route list under a panel
 
 
 def short_solvent(name: str) -> str:
@@ -36,12 +42,6 @@ def short_solvent(name: str) -> str:
     if known:
         return known
     return name.lower() if len(name) <= 20 else name.split()[0].lower()
-TECH = {"lf": "landfill", "we": "incineration", "py": "pyrolysis", "gas_er": "gasification (energy)",
-        "gas_h2": "gasification (H2)", "gas_h2cc": "gasification (H2+CC)", "resale": "sold as resin"}
-# Validated categorical slots 1 and 2 of the dataviz palette; the dominated candidates are a recessive neutral.
-INK, INK2, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#8a8985", "#e4e3df", "#fcfcfb"
-FRONT, ANSWER, DOMINATED = "#2a78d6", "#eb6834", "#c9c8c3"
-LIST_WIDTH = 50  # characters per line of the route list under a panel
 
 
 def default_path() -> Path:

@@ -55,10 +55,6 @@ class CampaignBasisIncomplete(Exception):
         self.details = details
 
 
-def _twelve_public_names() -> tuple[str, ...]:
-    return tuple(public for _internal, public in tea._DESIGN_POINT_PUBLIC_FIELDS)
-
-
 def _held_switch_or_coefficient(
     fixed_fields: Mapping[str, Any], field: str, production_value: Any,
 ) -> dict[str, Any]:
@@ -178,11 +174,7 @@ def project_campaign_basis_v1(run_definition: Mapping[str, Any]) -> dict[str, An
 
     field_role: dict[str, Any] = {}
     unassigned: list[str] = []
-    for public in _twelve_public_names():
-        worker = next(
-            internal for internal, name in tea._DESIGN_POINT_PUBLIC_FIELDS
-            if name == public
-        )
+    for worker, public in tea._DESIGN_POINT_PUBLIC_FIELDS:
         if worker in fixed_fields:
             field_role[public] = {
                 "role": "held",
@@ -938,8 +930,6 @@ def _public_twelve_from_process_row(
     row: Mapping[str, Any], comparison: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Executed D-8 twelve on a compact landscape point. Public solvent."""
-    from . import tea
-
     normalized = dict(row.get("config_normalized_twelve") or {})
     public: dict[str, Any] = {}
     for internal, public_name in tea._DESIGN_POINT_PUBLIC_FIELDS:
@@ -1011,17 +1001,6 @@ def compact_process_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def row_is_usable(
-    point: Mapping[str, Any],
-    *,
-    canonical: str | None,
-    skip_campaign_identity: bool = False,
-) -> bool:
-    return _unusable_reason(
-        point, canonical=canonical, skip_campaign_identity=skip_campaign_identity,
-    ) is None
-
-
 def _unusable_reason(
     point: Mapping[str, Any],
     *,
@@ -1044,8 +1023,6 @@ def _unusable_reason(
     if not isinstance(coverage, dict) or not coverage:
         return "missing_lca_coverage"
     if skip_campaign_identity:
-        from . import tea
-
         try:
             twelve = tea._public_twelve_from_row(dict(point))
         except tea._ScenarioInputError as error:
@@ -1213,8 +1190,6 @@ def economics_row_as_process_row(
     index: int = 0,
 ) -> dict[str, Any]:
     """JSONL-shaped process row from an evaluate, lookup, or sensitivity row."""
-    from . import tea
-
     if isinstance(row.get("comparison_row"), dict) and (
         row.get("polymer") is not None
         or row.get("solvent_public_identity") is not None
@@ -1441,11 +1416,6 @@ def _rank_usable_population(
         quality_block(usable, grouping=grouping),
         rank_metric=X_METRIC,
     )
-    n_land, n_front = block["n_landscape_points"], block["n_frontier_points"]
-    if n_land != len(block["landscape_points"]) or n_front != len(
-        block["frontier_points"]
-    ):
-        raise RuntimeError("landscape counts disagree with arrays")
     return {
         **census,
         "operation": "pareto_dominance",

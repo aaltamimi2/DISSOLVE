@@ -201,7 +201,7 @@ def _interpolate(value: float, low: float, high: float) -> float:
     """Zero at ``low``, one at ``high``, linear between, and held to that range."""
     if high <= low:
         return 0.0
-    return min(1.0, max(0.0, (value - low) / (high - low)))
+    return _unit((value - low) / (high - low))
 
 
 def category_scores(totals: Impacts, sales_usd: float, feed_t: float, bounds: CircularityBounds) -> dict[str, float]:
@@ -249,16 +249,15 @@ def evaluate_candidate(
         totals = totals + stage.impacts
         mass_in -= removed
     residual = max(0.0, mass_in) + (lost if economics.yield_loss_to_residual else 0.0)
-    tech = technology
-    sales += residual * tech.revenue_usd_per_t
-    capex += tech.capex_usd_yr(residual)
-    opex += residual * tech.opex_usd_per_t
-    transport += residual * (tech.distance_mile * economics.transport_usd_per_t_mile + economics.transport_fixed_usd_per_t)
-    totals = totals + tech.impacts_per_t.scaled(residual)
+    sales += residual * technology.revenue_usd_per_t
+    capex += technology.capex_usd_yr(residual)
+    opex += residual * technology.opex_usd_per_t
+    transport += residual * (technology.distance_mile * economics.transport_usd_per_t_mile + economics.transport_fixed_usd_per_t)
+    totals = totals + technology.impacts_per_t.scaled(residual)
     scores = category_scores(totals, sales, feed.tonnes_per_year, bounds)
     circularity = sum(weight * scores[name] for name, weight in CATEGORY_WEIGHTS.items())
     return Candidate(
-        pathway=pathway, technology=tech, profit_usd=sales - capex - opex - transport, emissions_t=totals.gwp_t,
+        pathway=pathway, technology=technology, profit_usd=sales - capex - opex - transport, emissions_t=totals.gwp_t,
         sales_usd=sales, capex_usd=capex, opex_usd=opex, transport_usd=transport, residual_t=residual, totals=totals,
         scores=scores, circularity=circularity,
     )
@@ -322,8 +321,8 @@ def applicable_technologies(
     price with no further processing cost, which the published model, whose residual was always a mixture, did not need. An
     unwashed feed is never resold, because untreated scrap is not clean resin.
     """
-    out = [t for t in technologies if not (t.excluded_polymers & residual_polymers(pathway, feed))]
     left = residual_polymers(pathway, feed)
+    out = [t for t in technologies if not t.excluded_polymers & left]
     if pathway.stages and len(left) == 1:
         polymer = next(iter(left))
         price = economics.polymer_price_usd_per_t.get(polymer, 0.0) * economics.residual_resale_fraction
