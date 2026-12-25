@@ -590,7 +590,7 @@ def _ambiguous(kwargs: dict[str, Any], data: dict[str, Any]) -> dict[str, Any] |
 # model 5,400 tokens and the 60 PVC plants 240,000. The model sees one line per row; result_read returns a row whole.
 _CAMPAIGN_BASIS = "campaign_process_rows"
 _CAMPAIGN_LINE_FIELDS = (
-    "rank", "point_id", "is_frontier", "dissolution_temperature_c", "msp_usd_per_kg", "gwp_kg_co2e_per_kg",
+    "rank", "is_frontier", "dissolution_temperature_c", "msp_usd_per_kg", "gwp_kg_co2e_per_kg",
     "tci_usd", "aoc_usd_per_yr",
 )
 _CAMPAIGN_FEW_ROWS = 3
@@ -659,7 +659,7 @@ def _campaign_view(name: str, basis: str, data: dict[str, Any], rows: list[dict[
         if key == "campaign_basis":
             value = _campaign_basis_view(value)
         elif isinstance(value, dict) and {"msp_usd_per_kg", "solvent"} <= set(value):
-            value = _campaign_line(value.get("point_id", 0), value, _CAMPAIGN_LINE_FIELDS)
+            value = _campaign_line(0, value, _CAMPAIGN_LINE_FIELDS)
             value.pop("row", None)
         rest[key] = value
     return {

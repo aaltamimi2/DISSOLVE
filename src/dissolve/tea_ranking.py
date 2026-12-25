@@ -956,17 +956,7 @@ def pareto_frontier(landscape: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
             for other in landscape
         )
     ]
-    frontier.sort(key=lambda point: float(point[X_METRIC]))
-    out: list[dict[str, Any]] = []
-    for index, point in enumerate(frontier, 1):
-        copied = dict(point)
-        copied.update({
-            "point_id": index,
-            "point_status": "frontier",
-            "is_frontier": True,
-        })
-        out.append(copied)
-    return out
+    return sorted(frontier, key=lambda point: float(point[X_METRIC]))
 
 
 def _lca_standing(comparison: Mapping[str, Any]) -> dict[str, Any] | None:
