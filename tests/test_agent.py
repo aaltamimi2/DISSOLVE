@@ -4386,7 +4386,9 @@ _PLAN = "plan_multistage_separation"
 
 
 def _data(raw: str) -> dict:
-    envelope = parse_tool_result(raw)
+    envelope = json.loads(raw)
+    assert set(envelope) == {"display", "data"}
+    assert isinstance(envelope["data"], dict)
     return envelope["data"]
 
 
@@ -5137,13 +5139,6 @@ def test_bare_breadth_picker_window_followup(tmp_path, monkeypatch):
 
 
 # --- from test_not_applicable_in_mode.py: Wrong-mode scalars on evaluate refuse not_applicable_in_mode. Not a rename.
-def _data_not_applicable_in_mode(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    assert isinstance(envelope["data"], dict)
-    return envelope["data"]
-
-
 def _record_by_label(label: str) -> dict:
     return next(
         record for record in tea._records()
@@ -5189,6 +5184,16 @@ def _schema(name: str) -> dict:
     return next(item for item in tool_schemas() if item["name"] == name)
 
 
+@pytest.fixture
+def stored_plant(monkeypatch) -> dict:
+    """The public fields of a plant that has a stored record, in a test that may start no live run."""
+    _forbid_live(monkeypatch)
+    return _public_from_record(_record_by_label("ldpe-route-c1"))
+
+
+_LDPE_IN_DODECANE = {"target_polymer": "LDPE", "solvent": "Dodecane"}
+
+
 def test_lookup_selectors_are_absent_from_evaluate_schema():
     eval_props = _schema("evaluate_process")["parameters"]["properties"]
     lookup_params = inspect.signature(tea.lookup_admitted_process_records).parameters
@@ -5197,235 +5202,65 @@ def test_lookup_selectors_are_absent_from_evaluate_schema():
         assert name not in eval_props
 
 
-def test_evaluate_refuses_lookup_selectors_before_missing_scenarios(monkeypatch):
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
+def test_evaluate_refuses_lookup_selectors_before_missing_scenarios(stored_plant):
+    payload = _data(tea.evaluate_tea_lca_scenarios(
         sensitivity_axes=["solvent_price"],
     ))
     assert payload.get("success") is False
     assert payload.get("error_code") == "not_applicable_in_mode"
-    assert payload.get("error_code") != "missing_scenarios"
     assert payload.get("mode") == "evaluate"
     assert payload.get("applicable_mode") == "lookup"
     assert payload.get("inapplicable_fields") == ["sensitivity_axes"]
     assert "comparison_rows" not in payload
 
 
-def test_evaluate_refuses_each_lookup_selector(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    sent = {
-        "sensitivity_labels": ["ldpe-price-low"],
-        "sensitivity_axes": ["solvent_price"],
-        "sensitivity_level_selector": "low_high",
-    }
-    for name, value in sent.items():
-        payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-            [scenario],
-            engine_mode="auto",
-            **{name: value},
-        ))
+@pytest.mark.parametrize("name, value, home", [
+    ("sensitivity_labels", ["ldpe-price-low"], "lookup"),
+    ("sensitivity_axes", ["solvent_price"], "lookup"),
+    ("sensitivity_axes", [], "lookup"),
+    ("sensitivity_level_selector", "low_high", "lookup"),
+    ("energy_cases", ["C1"], "lookup"),
+    ("energy_cases", [], "lookup"),
+    ("record_form", "grouped_comparison", "lookup"),
+    ("requested_metrics", ["etox", "energy"], "lookup"),
+    ("requested_metrics", [], "lookup"),
+    ("parameter", "solvent_price", "sensitivity"),
+    ("values", [0.5, 1.5], "sensitivity"),
+    ("analysis_mode", "tornado", "sensitivity"),
+    ("metric", "msp_usd_per_kg", "sensitivity"),
+])
+def test_evaluate_refuses_a_field_of_another_mode_by_name(stored_plant, name, value, home):
+    """Called directly, through the wrapper, and as the model calls it."""
+    owner = {"lookup": tea.lookup_admitted_process_records, "sensitivity": tea.analyze_tea_sensitivity}[home]
+    assert name in inspect.signature(owner).parameters
+    # parameter and values are in the wrapper's schema for sensitivity mode (the model never sent them otherwise);
+    # evaluate still refuses every sensitivity scalar
+    assert (name in _schema("evaluate_process")["parameters"]["properties"]) is (name in {"parameter", "values"})
+    wrapped = {"mode": "evaluate", "process_config": stored_plant, "engine_mode": "auto", name: value}
+    for tool, answer, names_home in (  # the wrapper names the home of a lookup field only
+        ("evaluate_tea_lca_scenarios",
+         tea.evaluate_tea_lca_scenarios([stored_plant], engine_mode="auto", **{name: value}), True),
+        ("evaluate_process", tea.evaluate_process(**wrapped), home == "lookup"),
+    ):
+        payload = _data(answer)
         assert payload.get("error_code") == "not_applicable_in_mode"
         assert payload.get("inapplicable_fields") == [name]
+        if names_home:
+            assert payload.get("applicable_mode") == home
+            assert payload["applicable_mode_by_field"] == {name: home}
+        assert payload.get("tool_name") == tool
+        assert "comparison_rows" not in payload
         assert payload.get("msp_usd_per_kg") is None
-        assert "comparison_rows" not in payload
-    empty = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        sensitivity_axes=[],
-    ))
-    assert empty.get("error_code") == "not_applicable_in_mode"
-    assert empty.get("inapplicable_fields") == ["sensitivity_axes"]
+    with bind_tool_session(new_session()):
+        refused = dispatch("evaluate_process", **wrapped)
+    assert refused.get("available") is False
+    assert refused.get("refusal") == "not_applicable_in_mode"
+    assert "handle" not in refused
 
 
-def test_nested_selector_stays_unknown_process_field(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record, sensitivity_axes=["solvent_price"])],
-        engine_mode="auto",
-    ))
-    assert payload.get("error_code") == "unknown_process_field"
-    assert payload.get("error_code") != "not_applicable_in_mode"
-    assert "sensitivity_axes" in list(payload.get("extra_keys") or [])
-
-
-def test_unknown_top_level_kwarg_is_unknown_process_field(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    leftover = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        not_a_lookup_selector=True,
-    ))
-    assert leftover.get("error_code") == "unknown_process_field"
-    assert leftover.get("extra_keys") == ["not_a_lookup_selector"]
-    assert leftover.get("error_code") != "not_applicable_in_mode"
-    assert leftover.get("tool_name") == "evaluate_tea_lca_scenarios"
-    assert "comparison_rows" not in leftover
-    other = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        also_not_a_field=1,
-    ))
-    assert other.get("extra_keys") == ["also_not_a_field"]
-    assert other.get("extra_keys") != leftover.get("extra_keys")
-    pair = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        not_a_lookup_selector=True,
-        also_not_a_field=1,
-    ))
-    assert pair.get("extra_keys") == ["also_not_a_field", "not_a_lookup_selector"]
-    mixed = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        sensitivity_axes=["solvent_price"],
-        not_a_lookup_selector=True,
-    ))
-    assert mixed.get("error_code") == "not_applicable_in_mode"
-    assert mixed.get("inapplicable_fields") == ["sensitivity_axes"]
-    assert mixed.get("error_code") != "unknown_process_field"
-    wrap = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate",
-        process_config=scenario,
-        engine_mode="auto",
-        not_a_lookup_selector=True,
-    ))
-    assert wrap.get("error_code") == "unknown_process_field"
-    assert wrap.get("extra_keys") == ["not_a_lookup_selector"]
-    assert wrap.get("tool_name") == "evaluate_process"
-
-
-def test_evaluate_without_selectors_still_serves_cache(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)],
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is True
-    assert payload.get("error_code") != "not_applicable_in_mode"
-    assert payload["comparison_rows"][0]["msp_usd_per_kg"] == pytest.approx(
-        float(record["result"]["tea"]["msp_usd_per_kg"]),
-    )
-
-
-def test_lookup_still_accepts_the_selectors(monkeypatch):
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-        sensitivity_axes=["solvent_price"],
-    ))
-    assert payload.get("success") is True
-    assert payload["analysis_type"] == "admitted_process_sensitivity_records"
-
-
-def test_dispatch_evaluate_selector_is_named_refuse(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        refused = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-            sensitivity_axes=["solvent_price"],
-        )
-        assert refused.get("available") is False
-        assert refused.get("refusal") == "not_applicable_in_mode"
-        assert "handle" not in refused
-        served = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        )
-        assert served.get("available") is True
-        assert served.get("source_basis") == "tea_cache_exact"
-        assert served.get("handle")
-        extra = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-            not_a_lookup_selector=True,
-        )
-        assert extra.get("available") is False
-        assert extra.get("refusal") == "unknown_process_field"
-        assert extra.get("refusal") != "tool_exception"
-        assert "handle" not in extra
-
-
-def test_evaluate_refuses_sensitivity_scalars(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    sent = {
-        "parameter": "solvent_price",
-        "values": [0.5, 1.5],
-        "analysis_mode": "tornado",
-        "metric": "msp_usd_per_kg",
-    }
-    eval_props = _schema("evaluate_process")["parameters"]["properties"]
-    sensitivity_params = inspect.signature(tea.analyze_tea_sensitivity).parameters
-    for name, value in sent.items():
-        assert name in sensitivity_params
-        # parameter and values are in the wrapper's schema for sensitivity mode (the model never sent them otherwise);
-        # evaluate still refuses every sensitivity scalar
-        assert (name in eval_props) is (name in {"parameter", "values"})
-        payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-            [scenario],
-            engine_mode="auto",
-            **{name: value},
-        ))
-        assert payload.get("error_code") == "not_applicable_in_mode"
-        assert payload.get("applicable_mode") == "sensitivity"
-        assert payload.get("inapplicable_fields") == [name]
-        assert payload["applicable_mode_by_field"] == {name: "sensitivity"}
-        assert "comparison_rows" not in payload
-
-
-def test_evaluate_refuses_lookup_energy_cases_list(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    eval_props = _schema("evaluate_process")["parameters"]["properties"]
-    assert "energy_cases" not in eval_props
-    assert "energy_cases" in inspect.signature(
-        tea.lookup_admitted_process_records,
-    ).parameters
-    payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)],
-        engine_mode="auto",
-        energy_cases=["C1"],
-    ))
-    assert payload.get("error_code") == "not_applicable_in_mode"
-    assert payload.get("applicable_mode") == "lookup"
-    assert payload.get("inapplicable_fields") == ["energy_cases"]
-    empty = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)],
-        engine_mode="auto",
-        energy_cases=[],
-    ))
-    assert empty.get("error_code") == "not_applicable_in_mode"
-    nested = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record, energy_cases=["C1"])],
-        engine_mode="auto",
-    ))
-    assert nested.get("error_code") == "unknown_process_field"
-    assert nested.get("error_code") != "not_applicable_in_mode"
-    assert "energy_cases" in list(nested.get("extra_keys") or [])
-
-
-def test_mixed_wrong_mode_scalars_name_each_home(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)],
+def test_mixed_wrong_mode_scalars_name_each_home(stored_plant):
+    payload = _data(tea.evaluate_tea_lca_scenarios(
+        [stored_plant],
         engine_mode="auto",
         energy_cases=["C1"],
         parameter="solvent_price",
@@ -5439,6 +5274,104 @@ def test_mixed_wrong_mode_scalars_name_each_home(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("name, value", [
+    ("sensitivity_axes", ["solvent_price"]), ("energy_cases", ["C1"]), ("record_form", "per_record"),
+])
+def test_a_field_of_another_mode_inside_a_plant_stays_an_unknown_process_field(stored_plant, name, value):
+    payload = _data(tea.evaluate_tea_lca_scenarios([{**stored_plant, name: value}], engine_mode="auto"))
+    assert payload.get("error_code") == "unknown_process_field"
+    assert name in list(payload.get("extra_keys") or [])
+
+
+_SENT = {  # one served call for each function that takes the fields of a mode
+    "evaluate_tea_lca_scenarios": lambda plant: {"scenarios": [plant], "engine_mode": "auto"},
+    "analyze_tea_sensitivity": lambda plant: {
+        "scenario": plant, "parameter": "solvent_price", "engine_mode": "auto"},
+    "lookup_admitted_process_records": lambda plant: dict(_LDPE_IN_DODECANE),
+}
+_SENT_THROUGH_THE_WRAPPER = {
+    "evaluate": lambda plant: {"process_config": plant, "engine_mode": "auto"},
+    "sensitivity": lambda plant: {"process_config": plant, "parameter": "solvent_price", "engine_mode": "auto"},
+    "lookup": lambda plant: {"lookup_filter": dict(_LDPE_IN_DODECANE)},
+}
+
+
+@pytest.mark.parametrize("tool", _SENT)
+def test_an_argument_no_mode_has_is_an_unknown_process_field(stored_plant, tool):
+    def call(**extra):
+        return _data(getattr(tea, tool)(**_SENT[tool](stored_plant), **extra))
+
+    one = call(not_a_field=True)
+    assert one.get("error_code") == "unknown_process_field"
+    assert one.get("extra_keys") == ["not_a_field"]
+    assert one.get("tool_name") == tool
+    assert "comparison_rows" not in one and "sensitivity_rows" not in one
+    assert call(also_not_a_field=1).get("extra_keys") == ["also_not_a_field"]
+    assert call(not_a_field=True, also_not_a_field=1).get("extra_keys") == ["also_not_a_field", "not_a_field"]
+    assert call().get("success") is True
+
+
+def test_an_unknown_argument_is_named_before_a_missing_target_polymer(stored_plant):
+    payload = _data(tea.lookup_admitted_process_records(not_a_lookup_field=True))
+    assert payload.get("error_code") == "unknown_process_field"
+    assert payload.get("extra_keys") == ["not_a_lookup_field"]
+
+
+@pytest.mark.parametrize("mode", _SENT_THROUGH_THE_WRAPPER)
+def test_the_wrapper_and_dispatch_refuse_an_unknown_argument_and_serve_the_call_without_it(stored_plant, mode):
+    call = {"mode": mode, **_SENT_THROUGH_THE_WRAPPER[mode](stored_plant)}
+    payload = _data(tea.evaluate_process(**call, not_a_field=True))
+    assert payload.get("error_code") == "unknown_process_field"
+    assert payload.get("extra_keys") == ["not_a_field"]
+    assert payload.get("tool_name") == "evaluate_process"
+    with bind_tool_session(new_session()):
+        refused = dispatch("evaluate_process", **call, not_a_field=True)
+        served = dispatch("evaluate_process", **call)
+    assert refused.get("available") is False
+    assert refused.get("refusal") == "unknown_process_field"
+    assert "handle" not in refused
+    assert served.get("available") is True
+    assert served.get("source_basis") == "tea_cache_exact"
+    assert served.get("handle")
+
+
+def test_a_field_of_another_mode_is_named_before_an_unknown_argument(stored_plant):
+    for answer, field in (
+        (tea.evaluate_tea_lca_scenarios([stored_plant], engine_mode="auto", sensitivity_axes=["solvent_price"],
+                                        not_a_field=True), "sensitivity_axes"),
+        (tea.evaluate_process(mode="evaluate", process_config=stored_plant, engine_mode="auto",
+                              sensitivity_axes=["solvent_price"], not_a_field=True), "sensitivity_axes"),
+        (tea.analyze_tea_sensitivity(stored_plant, parameter="solvent_price", engine_mode="auto",
+                                     screening_shortlist=_shortlist(**_SCREENED), not_a_field=1), "screening_shortlist"),
+    ):
+        payload = _data(answer)
+        assert payload.get("error_code") == "not_applicable_in_mode"
+        assert payload.get("inapplicable_fields") == [field]
+
+
+def test_evaluate_without_selectors_still_serves_cache(stored_plant):
+    payload = _data(tea.evaluate_tea_lca_scenarios([stored_plant], engine_mode="auto"))
+    assert payload.get("success") is True
+    assert payload["comparison_rows"][0]["msp_usd_per_kg"] == pytest.approx(
+        float(_record_by_label("ldpe-route-c1")["result"]["tea"]["msp_usd_per_kg"]),
+    )
+
+
+def test_lookup_still_accepts_its_own_fields(monkeypatch):
+    _forbid_live(monkeypatch)
+
+    def lookup(**fields):
+        payload = _data(tea.lookup_admitted_process_records(**_LDPE_IN_DODECANE, **fields))
+        assert payload.get("success") is True
+        return payload
+
+    assert lookup(sensitivity_axes=["solvent_price"])["analysis_type"] == "admitted_process_sensitivity_records"
+    assert lookup(energy_cases=["C1"])["requested_energy_cases"] == ["C1"]
+    grouped = lookup(record_form="grouped_comparison", requested_metrics=["etox", "energy"])
+    assert grouped["record_form"] == "grouped_comparison"
+    assert grouped["requested_metrics"] == ["etox", "energy"]
+
+
 def test_sensitivity_schema_omits_screening_handoff():
     props = inspect.signature(tea.analyze_tea_sensitivity).parameters
     eval_props = _schema("evaluate_process")["parameters"]["properties"]
@@ -5448,404 +5381,40 @@ def test_sensitivity_schema_omits_screening_handoff():
     assert "held_process_basis" not in props
 
 
-def test_sensitivity_refuses_screening_handoff(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    shortlist = {
-        "source": "explicit",
-        "items": [{
-            "target_polymer": "LDPE",
-            "solvent": "Dodecane",
-            "dissolution_temperature_c": 145.0,
-        }],
-    }
-    payload = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        screening_shortlist=shortlist,
-    ))
+@pytest.mark.parametrize("handoff", [
+    {"screening_shortlist": _shortlist(**_SCREENED)},
+    {"held_process_basis": {"energy_case": "C1"}},
+    {"screening_shortlist": _shortlist(**_SCREENED), "held_process_basis": {"energy_case": "C1"}},
+])
+def test_sensitivity_refuses_screening_handoff(stored_plant, handoff):
+    payload = _data(tea.analyze_tea_sensitivity(stored_plant, parameter="solvent_price", engine_mode="auto", **handoff))
     assert payload.get("error_code") == "not_applicable_in_mode"
-    assert payload.get("inapplicable_fields") == ["screening_shortlist"]
+    assert payload.get("inapplicable_fields") == list(handoff)
     assert payload.get("applicable_mode") == "evaluate"
-    assert payload["applicable_mode_by_field"] == {
-        "screening_shortlist": "evaluate",
-    }
+    assert payload["applicable_mode_by_field"] == dict.fromkeys(handoff, "evaluate")
     assert payload.get("tool_name") == "analyze_tea_sensitivity"
     assert "sensitivity_rows" not in payload
-    both = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        screening_shortlist=shortlist,
-        held_process_basis={"energy_case": "C1"},
-    ))
-    assert both.get("error_code") == "not_applicable_in_mode"
-    assert both.get("inapplicable_fields") == [
-        "screening_shortlist", "held_process_basis",
-    ]
-    assert both.get("applicable_mode") == "evaluate"
-    held = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        held_process_basis={"energy_case": "C1"},
-    ))
-    assert held.get("error_code") == "not_applicable_in_mode"
-    assert held.get("inapplicable_fields") == ["held_process_basis"]
-    leftover = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        not_a_sensitivity_field=1,
-    ))
-    assert leftover.get("error_code") == "unknown_process_field"
-    assert leftover.get("extra_keys") == ["not_a_sensitivity_field"]
-    assert leftover.get("error_code") != "not_applicable_in_mode"
-    assert leftover.get("tool_name") == "analyze_tea_sensitivity"
-    assert "sensitivity_rows" not in leftover
-    wrap = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        not_a_sensitivity_field=1,
-    ))
-    assert wrap.get("error_code") == "unknown_process_field"
-    assert wrap.get("extra_keys") == ["not_a_sensitivity_field"]
-    assert wrap.get("tool_name") == "evaluate_process"
-    mixed = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        scenario,
-        parameter="solvent_price",
-        engine_mode="auto",
-        screening_shortlist=shortlist,
-        not_a_sensitivity_field=1,
-    ))
-    assert mixed.get("error_code") == "not_applicable_in_mode"
-    assert mixed.get("inapplicable_fields") == ["screening_shortlist"]
-    assert mixed.get("error_code") != "unknown_process_field"
+    with bind_tool_session(new_session()):
+        refused = dispatch("evaluate_process", mode="sensitivity", process_config=stored_plant,
+                           parameter="solvent_price", engine_mode="auto", **handoff)
+    assert refused.get("available") is False
+    assert refused.get("refusal") == "not_applicable_in_mode"
+    assert "handle" not in refused
 
 
-def test_dispatch_sensitivity_handoff_is_named_refuse(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        refused = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            process_config=scenario,
-            parameter="solvent_price",
-            engine_mode="auto",
-            screening_shortlist={
-                "source": "explicit",
-                "items": [{
-                    "target_polymer": "LDPE",
-                    "solvent": "Dodecane",
-                    "dissolution_temperature_c": 145.0,
-                }],
-            },
-        )
-        assert refused.get("available") is False
-        assert refused.get("refusal") == "not_applicable_in_mode"
-        assert "handle" not in refused
-        served = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            process_config=scenario,
-            parameter="solvent_price",
-            engine_mode="auto",
-        )
-        assert served.get("available") is True
-        assert served.get("source_basis") == "tea_cache_exact"
-        assert served.get("handle")
-        extra = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            process_config=scenario,
-            parameter="solvent_price",
-            engine_mode="auto",
-            not_a_sensitivity_field=1,
-        )
-        assert extra.get("available") is False
-        assert extra.get("refusal") == "unknown_process_field"
-        assert "handle" not in extra
-
-
-def test_lookup_energy_cases_and_sensitivity_parameter_still_serve(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    lookup = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-        energy_cases=["C1"],
-    ))
-    assert lookup.get("success") is True
-    assert lookup["requested_energy_cases"] == ["C1"]
-    sensitivity = _data_not_applicable_in_mode(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
-    assert sensitivity.get("success") is True
-    assert sensitivity.get("error_code") != "not_applicable_in_mode"
-
-
-@pytest.mark.parametrize(
-    "field, list_field, value, list_value",
-    [
-        pytest.param("parameter", "energy_cases", "solvent_price", "C1", id="parameter"),
-        pytest.param("record_form", "requested_metrics", "per_record", "gwp", id="record_form"),
-    ],
-)
-def test_dispatch_evaluate_refuses_scenario_only_arguments(monkeypatch, field, list_field, value, list_value):
-    record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        refused = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-            **{field: value},
-        )
-        assert refused.get("available") is False
-        assert refused.get("refusal") == "not_applicable_in_mode"
-        assert "handle" not in refused
-        energy = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-            **{list_field: [list_value]},
-        )
-        assert energy.get("available") is False
-        assert energy.get("refusal") == "not_applicable_in_mode"
-        assert "handle" not in energy
-
-
-def test_evaluate_refuses_record_form_and_requested_metrics(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    eval_props = _schema("evaluate_process")["parameters"]["properties"]
-    lookup_params = inspect.signature(tea.lookup_admitted_process_records).parameters
-    sent = {
-        "record_form": "grouped_comparison",
-        "requested_metrics": ["etox", "energy"],
-    }
-    for name, value in sent.items():
-        assert name in lookup_params
-        assert name not in eval_props
-        payload = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-            [scenario],
-            engine_mode="auto",
-            **{name: value},
-        ))
-        assert payload.get("error_code") == "not_applicable_in_mode"
-        assert payload.get("applicable_mode") == "lookup"
-        assert payload.get("inapplicable_fields") == [name]
-        assert payload["applicable_mode_by_field"] == {name: "lookup"}
-        assert "comparison_rows" not in payload
-    empty = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [scenario],
-        engine_mode="auto",
-        requested_metrics=[],
-    ))
-    assert empty.get("error_code") == "not_applicable_in_mode"
-    assert empty.get("inapplicable_fields") == ["requested_metrics"]
-    nested = _data_not_applicable_in_mode(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record, record_form="per_record")],
-        engine_mode="auto",
-    ))
-    assert nested.get("error_code") == "unknown_process_field"
-    assert nested.get("error_code") != "not_applicable_in_mode"
-    assert "record_form" in list(nested.get("extra_keys") or [])
-
-
-def test_lookup_still_accepts_record_form_and_requested_metrics(monkeypatch):
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-        record_form="grouped_comparison",
-        requested_metrics=["etox", "energy"],
-    ))
-    assert payload.get("success") is True
-    assert payload["record_form"] == "grouped_comparison"
-    assert payload["requested_metrics"] == ["etox", "energy"]
-
-
-def test_lookup_leftover_extra_is_unknown_process_field(monkeypatch):
-    _forbid_live(monkeypatch)
-    leftover = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-        not_a_lookup_field=True,
-    ))
-    assert leftover.get("error_code") == "unknown_process_field"
-    assert leftover.get("extra_keys") == ["not_a_lookup_field"]
-    assert leftover.get("error_code") != "missing_target_polymer"
-    assert leftover.get("tool_name") == "lookup_admitted_process_records"
-    assert "comparison_rows" not in leftover
-    other = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        also_not_a_field=1,
-    ))
-    assert other.get("extra_keys") == ["also_not_a_field"]
-    assert other.get("extra_keys") != leftover.get("extra_keys")
-    pair = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        not_a_lookup_field=True,
-        also_not_a_field=1,
-    ))
-    assert pair.get("extra_keys") == ["also_not_a_field", "not_a_lookup_field"]
-    missing_polymer = _data_not_applicable_in_mode(tea.lookup_admitted_process_records(
-        not_a_lookup_field=True,
-    ))
-    assert missing_polymer.get("error_code") == "unknown_process_field"
-    assert missing_polymer.get("extra_keys") == ["not_a_lookup_field"]
-    assert missing_polymer.get("error_code") != "missing_target_polymer"
-    wrap = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE"},
-        not_a_lookup_field=True,
-    ))
-    assert wrap.get("error_code") == "unknown_process_field"
-    assert wrap.get("extra_keys") == ["not_a_lookup_field"]
-    assert wrap.get("tool_name") == "evaluate_process"
-
-
-def test_dispatch_lookup_leftover_is_named_refuse(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        refused = dispatch(
-            "evaluate_process",
-            mode="lookup",
-            lookup_filter={
-                "target_polymer": "LDPE",
-                "solvent": "Dodecane",
-                "not_a_lookup_field": True,
-            },
-        )
-        assert refused.get("available") is False
-        assert refused.get("refusal") == "unknown_process_field"
-        assert refused.get("refusal") != "tool_exception"
-        assert "handle" not in refused
-        served = dispatch(
-            "evaluate_process",
-            mode="lookup",
-            lookup_filter={
-                "target_polymer": "LDPE",
-                "solvent": "Dodecane",
-            },
-        )
-        assert served.get("available") is True
-        assert served.get("handle")
-
-
-def test_evaluate_process_top_level_selector_is_not_applicable(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    payload = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate",
-        process_config=scenario,
-        engine_mode="auto",
-        sensitivity_axes=["solvent_price"],
-    ))
-    assert payload.get("error_code") == "not_applicable_in_mode"
-    assert payload.get("inapplicable_fields") == ["sensitivity_axes"]
-    assert payload.get("applicable_mode") == "lookup"
-    assert payload["applicable_mode_by_field"] == {
-        "sensitivity_axes": "lookup",
-    }
-    assert payload.get("tool_name") == "evaluate_process"
-    assert payload.get("error_code") != "unknown_process_field"
-    energy = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate",
-        process_config=scenario,
-        engine_mode="auto",
-        energy_cases=["C1"],
-    ))
-    assert energy.get("error_code") == "not_applicable_in_mode"
-    assert energy.get("inapplicable_fields") == ["energy_cases"]
-    leftover = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate",
-        process_config=scenario,
-        engine_mode="auto",
-        not_a_lookup_selector=True,
-    ))
-    assert leftover.get("error_code") == "unknown_process_field"
-    assert leftover.get("extra_keys") == ["not_a_lookup_selector"]
-    mixed = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate",
-        process_config=scenario,
-        engine_mode="auto",
-        sensitivity_axes=["solvent_price"],
-        not_a_lookup_selector=True,
-    ))
-    assert mixed.get("error_code") == "not_applicable_in_mode"
-    assert mixed.get("inapplicable_fields") == ["sensitivity_axes"]
-    assert mixed.get("error_code") != "unknown_process_field"
-    filtered = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={
-            "target_polymer": "LDPE",
-            "solvent": "Dodecane",
-            "sensitivity_axes": ["solvent_price"],
-        },
-    ))
-    assert filtered.get("success") is True
-    assert filtered.get("error_code") != "not_applicable_in_mode"
-    top_level_lookup = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE"},
-        sensitivity_axes=["solvent_price"],
-    ))
-    assert top_level_lookup.get("error_code") == "not_applicable_in_mode"
-    assert top_level_lookup.get("inapplicable_fields") == ["sensitivity_axes"]
-    assert top_level_lookup.get("error_code") != "unknown_process_field"
-
-
-def test_dispatch_evaluate_process_selector_is_named_refuse(monkeypatch):
-    record = _record_by_label("ldpe-route-c1")
-    scenario = _public_from_record(record)
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        refused = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=scenario,
-            engine_mode="auto",
-            sensitivity_axes=["solvent_price"],
-        )
-        assert refused.get("available") is False
-        assert refused.get("refusal") == "not_applicable_in_mode"
-        assert "handle" not in refused
-        extra = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=scenario,
-            engine_mode="auto",
-            not_a_lookup_selector=True,
-        )
-        assert extra.get("available") is False
-        assert extra.get("refusal") == "unknown_process_field"
-        assert "handle" not in extra
-        served = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=scenario,
-            engine_mode="auto",
-        )
-        assert served.get("available") is True
-        assert served.get("handle")
+def test_lookup_selectors_belong_in_the_filter(stored_plant):
+    inside = _data(tea.evaluate_process(
+        mode="lookup", lookup_filter={**_LDPE_IN_DODECANE, "sensitivity_axes": ["solvent_price"]}))
+    assert inside.get("success") is True
+    beside = _data(tea.evaluate_process(
+        mode="lookup", lookup_filter={"target_polymer": "LDPE"}, sensitivity_axes=["solvent_price"]))
+    assert beside.get("error_code") == "not_applicable_in_mode"
+    assert beside.get("inapplicable_fields") == ["sensitivity_axes"]
+    with bind_tool_session(new_session()):
+        unknown = dispatch("evaluate_process", mode="lookup", lookup_filter={**_LDPE_IN_DODECANE, "not_a_lookup_field": True})
+    assert unknown.get("available") is False
+    assert unknown.get("refusal") == "unknown_process_field"
+    assert "handle" not in unknown
 
 
 # --- from test_literature_mode.py: /literature is a tool-list gate. Ingest is never offered. Off is the default.
@@ -6331,17 +5900,6 @@ def test_a_plant_nobody_confirmed_says_so_and_a_sheet_confirmed_one_says_that(tm
     )
     assert seen == ["confirmed_on_sheet"]
     assert tea.PROCESS_CONFIRMATION.get() == "not_confirmed"
-
-
-
-def test_evaluate_mode_through_the_wrapper_still_refuses_a_sweep_parameter(monkeypatch):
-    """parameter joined the evaluate_process schema for sensitivity mode; evaluate mode must still refuse it."""
-    _forbid_live(monkeypatch)
-    record = _record_by_label("ldpe-route-c1")
-    payload = _data_not_applicable_in_mode(tea.evaluate_process(
-        mode="evaluate", process_config=_public_from_record(record), parameter="solvent_price",
-    ))
-    assert payload.get("error_code") == "not_applicable_in_mode"
 
 
 def test_the_round_limit_ends_in_an_answer_from_what_was_retrieved(monkeypatch):

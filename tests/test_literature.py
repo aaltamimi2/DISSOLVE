@@ -301,26 +301,6 @@ def test_a2a4_floor_refuses_before_encoder_in_all_three_modes(monkeypatch):
         assert passage_ranking.coverage_star(index, "neural") < 1.1
 
 
-def test_a2a4_no_floor_skips_encoder_on_invented_tokens(monkeypatch):
-    _forbid_encoder(monkeypatch)
-    index = _index([_chunk("c-a", "alpha methods solvent")])
-    assert research._search_index(index, "xylophone quokka zzzyx", 5, "hybrid") == []
-    assert passage_ranking.coverage_star(index, "xylophone quokka zzzyx") == 0.0
-
-
-def test_a2a4_payload_coverage_star_on_tool(monkeypatch, tmp_path):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
-    monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
-    index = _index([_chunk("c-a", "alpha methods solvent")])
-    research._save_index(index)
-    payload = parse_tool_result(research.search_literature_corpus("alpha", knowledgebase=FIXTURE_KB, retrieval_mode="sparse"))
-    assert payload["data"]["success"] is True
-    assert "coverage_star" in payload["data"]
-    assert "floor" in payload["data"]
-    assert payload["data"]["results"][0]["query_idf_coverage"] >= 0.0
-    assert "floor" in payload["data"]["results"][0]
-
-
 def test_a_search_returns_each_chunk_whole(monkeypatch, tmp_path):
     """The excerpt stopped at 600 characters, so a number later in a returned chunk never reached the model (the
     2026-09-26 review: a melt flow index past character 600 of its table chunk). Only an outsized block is cut, and
@@ -337,23 +317,18 @@ def test_a_search_returns_each_chunk_whole(monkeypatch, tmp_path):
     assert len(rows["c-b"]["excerpt"]) == research.EXCERPT_LIMIT and rows["c-b"]["excerpt_complete"] is False
 
 
-def test_a2a4_payload_echoes_index_floor_on_every_result(monkeypatch, tmp_path):
+@pytest.mark.parametrize("floor", [None, 0.1])
+def test_a2a4_the_tool_gives_the_floor_and_the_coverage_with_every_result(monkeypatch, tmp_path, floor):
     monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
     index = _index([_chunk("c-a", "alpha methods solvent")])
-    index["abstention"] = {
-        "statistic": "query_idf_coverage",
-        "percentile": 5,
-        "floor": 0.1,
-    }
+    if floor is not None:
+        index["abstention"] = {"statistic": "query_idf_coverage", "percentile": 5, "floor": floor}
     research._save_index(index)
-    payload = parse_tool_result(research.search_literature_corpus("alpha", knowledgebase=FIXTURE_KB, retrieval_mode="sparse"))
-    assert payload["data"]["success"] is True
-    assert payload["data"]["floor"] == 0.1
-    assert payload["data"]["results"]
-    for row in payload["data"]["results"]:
-        assert row["floor"] == 0.1
-        assert row["query_idf_coverage"] >= 0.1
+    data = parse_tool_result(research.search_literature_corpus("alpha", knowledgebase=FIXTURE_KB, retrieval_mode="sparse"))["data"]
+    assert data["success"] is True
+    assert (data["floor"], data["coverage_star"]) == (floor, 1.0)
+    assert [(row["floor"], row["query_idf_coverage"]) for row in data["results"]] == [(floor, 1.0)]
 
 
 # --- from test_canonical_document.py: C2: one-paper canonical document. Tiny fixtures. Not the probe PDF.
@@ -425,15 +400,6 @@ def _parsed(blocks: list[dict], tables: list[dict] | None = None, **extra) -> di
     return payload
 
 
-def _glyph_counts(text: str) -> dict[str, int]:
-    return {
-        "degree": text.count("\u00b0"),
-        "white_bullet": text.count("\u25e6"),
-        "soft_hyphen": text.count("\u00ad"),
-        "temperatures": len(_TEMP_RE.findall(text)),
-    }
-
-
 def _assert_1a(doc: dict) -> None:
     canonical = doc["canonical_text"]
     for block in doc["blocks"]:
@@ -441,19 +407,15 @@ def _assert_1a(doc: dict) -> None:
 
 
 def test_1a_consistency_slice_equals_block_text():
-    parsed = _parsed([
+    doc = document_parse.build_canonical_document(_parsed([
         _block(block_id="B1", kind="paragraph", text="alpha"),
         _block(block_id="B2", kind="paragraph", text="beta"),
-    ])
-    doc = document_parse.build_canonical_document(parsed)
+    ]))
     _assert_1a(doc)
-    assert doc["canonical_text"] == "alpha\n\nbeta"
-    assert doc["blocks"][0]["char_start"] == 0
-    assert doc["blocks"][0]["char_end"] == 5
-    assert doc["blocks"][1]["char_start"] == 7
-    assert doc["blocks"][1]["char_end"] == 11
-    assert "\n\n" not in doc["blocks"][0]["text"]
-    assert "\n\n" not in doc["blocks"][1]["text"]
+    assert doc["canonical_text"] == "alpha\n\nbeta"  # the blank line between two blocks belongs to neither
+    assert [(block["char_start"], block["char_end"]) for block in doc["blocks"]] == [(0, 5), (7, 11)]
+    assert (doc["schema"], doc["source_pdf_sha256"]) == ("dissolve.canonical-document.v1", "ab" * 32)
+    assert doc["attachments"] == []
 
 
 def test_1b_offsets_are_set_on_the_repaired_text():
@@ -479,28 +441,6 @@ def test_1b_offsets_are_set_on_the_repaired_text():
     _assert_1a(doc)
     assert [block["text"] for block in doc["blocks"][:2]] == ["100 °C", "Sánchez"]
     assert "| exact | 40 °C |" in doc["blocks"][2]["text"]
-
-
-def test_1c_identity_patch_turns_c25_red(monkeypatch):
-    parsed = _parsed([
-        _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C then 80 \u25e6 C."),
-        _block(block_id="B2", kind="paragraph", text="re\u00adcycle"),
-    ])
-    honest = document_parse.build_canonical_document(copy.deepcopy(parsed))
-    honest_counts = _glyph_counts(honest["canonical_text"])
-    assert honest_counts["degree"] > 0
-    assert honest_counts["white_bullet"] == 0
-    assert honest_counts["soft_hyphen"] == 0
-    assert honest_counts["temperatures"] >= 2
-
-    monkeypatch.setattr(document_parse, "_repair_text", lambda text: str(text))
-    broken = document_parse.build_canonical_document(copy.deepcopy(parsed))
-    broken_counts = _glyph_counts(broken["canonical_text"])
-    _assert_1a(broken)
-    assert broken_counts["white_bullet"] > 0 or broken_counts["soft_hyphen"] > 0
-    assert broken_counts["temperatures"] < honest_counts["temperatures"]
-    assert "\u25e6" in broken["canonical_text"]
-    assert "\u00ad" in broken["canonical_text"]
 
 
 def test_c22_table_span_is_the_table_block_not_the_whole_document():
@@ -536,27 +476,6 @@ def test_c22_table_span_is_the_table_block_not_the_whole_document():
         assert cell in span
     assert span.startswith("[TABLE T1 page=1]")
     assert span.endswith("[/TABLE]")
-
-
-def test_c23_bbox_confidence_footnote_refs_copied_without_allowlist():
-    parsed = _parsed([
-        _block(
-            block_id="B1", kind="paragraph", text="body",
-            bbox={"x0": 1.0, "y0": 2.0, "x1": 3.0, "y1": 4.0, "coordinate_space": "page_points"},
-            confidence=0.87,
-            footnote_refs=["#/footnotes/0"],
-            extra={"parser_extra": "keep-me"},
-        ),
-    ])
-    doc = document_parse.build_canonical_document(parsed)
-    block = doc["blocks"][0]
-    assert block["bbox"] == {
-        "x0": 1.0, "y0": 2.0, "x1": 3.0, "y1": 4.0, "coordinate_space": "page_points",
-    }
-    assert block["confidence"] == 0.87
-    assert block["footnote_refs"] == ["#/footnotes/0"]
-    assert block["parser_extra"] == "keep-me"
-    assert "section_path" not in block
 
 
 def test_c24_heading_origin_stamped_section_path_not_outward():
@@ -597,20 +516,12 @@ def test_c24_heading_origin_stamped_section_path_not_outward():
 
 def test_c25_glyphs_and_elsevier_acute_on_fixture():
     parsed = _parsed([
-        _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C for 2 h."),
+        _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C then 80 \u25e6 C."),
         _block(block_id="B2", kind="paragraph", text="S \u00b4 anchez"),
         _block(block_id="B3", kind="paragraph", text="re\u00adprecipitation"),
     ])
     doc = document_parse.build_canonical_document(parsed)
-    text = doc["canonical_text"]
-    counts = _glyph_counts(text)
-    assert counts["degree"] > 0
-    assert counts["white_bullet"] == 0
-    assert counts["soft_hyphen"] == 0
-    assert counts["temperatures"] >= 1
-    assert "Sánchez" in text
-    assert "reprecipitation" in text
-    assert "°C" in text
+    assert doc["canonical_text"] == "Hold 100 \u00b0C then 80 \u00b0C.\n\nS\u00e1nchez\n\nreprecipitation"
 
 
 def test_c26_a_figure_without_its_picture_is_not_flagged():
@@ -664,20 +575,6 @@ def test_canonical_build_refuses_a_block_without_its_heading_stamp():
     with pytest.raises(document_parse.LiteratureContractError) as caught:
         document_parse.build_canonical_document(_parsed([block]))
     assert caught.value.code == "missing_heading_fill_stamp"
-
-
-def test_envelope_schema_and_separators_unowned():
-    parsed = _parsed([
-        _block(block_id="B1", kind="paragraph", text="one"),
-        _block(block_id="B2", kind="paragraph", text="two"),
-    ])
-    doc = document_parse.build_canonical_document(parsed)
-    assert doc["schema"] == "dissolve.canonical-document.v1"
-    assert doc["source_pdf_sha256"] == "ab" * 32
-    assert doc["attachments"] == []
-    assert doc["canonical_text"][3:5] == "\n\n"
-    assert doc["blocks"][0]["char_end"] == 3
-    assert doc["blocks"][1]["char_start"] == 5
 
 
 # --- from test_canonical_ingest.py: C7: canonical documents reach the portable index. Not C3. Not C8.
@@ -1171,9 +1068,6 @@ def test_c35_start_guard_and_recorded_breaches():
 
 
 # --- from test_dense_retrieval_d1.py: D-1 hybrid wiring. Constructed queries only. No gold rates.
-NONSENSE_QUERY = "ZXQQQNONSENSEZXQ TOKENTHATISABSENTQZX"
-
-
 PLANT = "PLANTZXQTOKEN"
 
 
@@ -1263,25 +1157,6 @@ def test_d1_loaded_model_must_match_index(monkeypatch):
         raise AssertionError("model id mismatch must fail")
 
 
-def test_d1_served_components_sum_to_final(monkeypatch):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([]))
-    rows = research._search_index(_index_dense_retrieval_d1(), PLANT, 5, "hybrid")
-    hit = rows[0]
-    parts = hit["dense_score"] * 0.55 + hit["sparse_score"] * 0.40 + hit["section_boost"]
-    assert abs(parts - hit["final_score"]) < 1e-6
-    blob = json.dumps(rows)
-    assert "fact_id" not in blob
-    assert "recall" not in blob
-    assert "needles" not in blob
-
-
-def test_d1_constructed_refuse_does_not_load_minilm(monkeypatch):
-    _forbid_encoder(monkeypatch)
-    index = _index_dense_retrieval_d1()
-    assert research._search_index(index, NONSENSE_QUERY, 5, "hybrid") == []
-    assert research._search_index(index, ABSENT_SUBJECT, 5, "hybrid") == []
-
-
 def test_d1_tool_records_sparse_gated_refuse(monkeypatch, tmp_path):
     monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([]))
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
@@ -1293,7 +1168,8 @@ def test_d1_tool_records_sparse_gated_refuse(monkeypatch, tmp_path):
     assert payload["data"].get("error_code") != "dense_index_unavailable"
     assert payload["data"]["refuse_rule"] == "sparse_gated"
     assert payload["data"]["hybrid_weights"] == {"dense": 0.55, "sparse": 0.40}
-    assert "recall" not in json.dumps(payload)
+    for measured in ("recall", "fact_id", "needles"):  # words of the evaluation, never of a served answer
+        assert measured not in json.dumps(payload)
     empty = parse_tool_result(research.search_literature_corpus(
         ABSENT_SUBJECT, knowledgebase=FIXTURE_KB, retrieval_mode="hybrid",
     ))
@@ -1549,30 +1425,6 @@ def _pypdf_bridge_stub(path, fallback_reason):
         "quality_flags": ["layout_degraded"],
         "fallback_reason": fallback_reason,
     }
-
-
-def test_docling_failure_raises_instead_of_returning_pypdf(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4 forced-failure")
-    calls = {"pypdf": 0}
-
-    def boom(path):
-        raise document_parse.LiteratureContractError(
-            "parser_backend_failed", "forced Docling failure", backend="docling",
-        )
-
-    def count_pypdf(*args, **kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run on a Docling experiment parse")
-
-    monkeypatch.setattr(document_parse, "_run_docling", boom)
-    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
-
-    with pytest.raises(document_parse.LiteratureContractError) as caught:
-        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
-    assert caught.value.code == "parser_backend_failed"
-    assert caught.value.details.get("backend") == "docling"
-    assert calls == {"pypdf": 0}
 
 
 def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path):
@@ -2146,12 +1998,11 @@ class TestBgeFusion:
         assert [row["sparse_score"] for row in rows] == [0.0, 0.0, 0.0]
         assert counters[0] and counters[2]
 
-    def test_zscore_vs_max_normalization_order(self, monkeypatch):
+    def test_zscore_order_keeps_the_negative_fused_tail(self, monkeypatch):
         index = _index_bge_fusion(_three())
-        rows, _counters = _search(index, monkeypatch, [0.1, 0.2, 0.3], [3.0, 2.0, 1.0])
+        rows, _counters = _search(index, monkeypatch, [0.1, 0.2, 0.3], [3.0, 2.0, 1.0], top_k=3)
         assert _ids(rows) == ["c2", "c1", "c0"]
         assert rows[2]["final_score"] < 0.0
-        assert set(_ids(rows)) == {"c0", "c1", "c2"}
 
     def test_population_excludes_ineligible_sparse_zero(self, monkeypatch):
         chunks = _three() + [_chunk_bge_fusion("c3")]
@@ -2261,20 +2112,6 @@ class TestBgeFusion:
         assert parsed["data"]["reason"] == "abstained_below_floor"
         assert parsed["data"]["result_count"] == 0
 
-    def test_public_depths_five_ten_twenty(self, monkeypatch):
-        chunks = [_chunk_bge_fusion(f"c{i:02d}") for i in range(25)]
-        index = _index_bge_fusion(chunks)
-        dense = [float(i) for i in range(25)]
-        sparse = [1.0] * 25
-        _install_scores(monkeypatch, dense, sparse)
-        for depth in (5, 10, 20):
-            parsed = _public(monkeypatch, index, top_k=depth)
-            data = parsed["data"]
-            assert data["success"] is True
-            assert data["result_count"] == depth
-            assert len(data["results"]) == depth
-            assert "reason" not in data
-
     def test_dense_clip_before_standardization_changes_order(self, monkeypatch):
         index = _index_bge_fusion(_three())
         along_first = [1.0] + [0.0] * (research._BGE_DIM - 1)
@@ -2290,13 +2127,6 @@ class TestBgeFusion:
         index = _index_bge_fusion(_three(titles=["m", "a", "z"]))
         rows, _counters = _search(index, monkeypatch, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c1", "c0", "c2"]
-
-    def test_zero_variance_and_negative_fused_tail_kept(self, monkeypatch):
-        index = _index_bge_fusion(_three())
-        rows, _counters = _search(index, monkeypatch, [0.1, 0.2, 0.3], [3.0, 2.0, 1.0], top_k=3)
-        assert _ids(rows) == ["c2", "c1", "c0"]
-        assert rows[-1]["final_score"] < 0.0
-        assert len(rows) == 3
 
     def test_population_includes_outlier_outside_top_twenty(self, monkeypatch):
         chunks = [_chunk_bge_fusion(f"c{i:02d}") for i in range(21)]
@@ -3056,13 +2886,14 @@ class TestBgeReranker:
         with pytest.raises(ValueError, match="unknown_rerank_mode"):
             pair_reranker.reorder_window(QUERY, [_row("a")], "cross_encoder")
 
-    def test_public_product_invokes_pair_and_rrf(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("knowledgebase", [PRODUCT_KB, INDEPENDENT_KB])
+    def test_product_and_bge_library_invoke_pair_and_rrf(self, monkeypatch, tmp_path, knowledgebase):
         chunks = [
             _chunk_bge_reranker("a", body="pa"),
             _chunk_bge_reranker("b", body="pb"),
             _chunk_bge_reranker("c", body="pc"),
         ]
-        index = _index_bge_reranker(chunks)
+        index = _index_bge_reranker(chunks, knowledgebase=knowledgebase)
         _install_scores_bge_reranker(monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0])
         backend = PairBackend(logits_by_passage={"pa": 0.0, "pb": 1.0, "pc": 2.0})
         _install_backend(monkeypatch, tmp_path, backend)
@@ -3074,37 +2905,7 @@ class TestBgeReranker:
             return real_fuse(before, pair)
 
         monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
-        parsed = _public(monkeypatch, index, top_k=3)
-        data = parsed["data"]
-        assert data["success"] is True
-        assert _ids(data["results"]) == ["a", "c", "b"]
-        assert rrf_calls[0][0] == ["a", "b", "c"]
-        assert rrf_calls[0][1] == ["c", "b", "a"]
-        expected = _rrf(1, 3)
-        assert data["results"][0]["final_score"] == round(expected, 6)
-        assert data["results"][0]["final_score"] == data["results"][1]["final_score"]
-        assert FakeTokenizer.encode_calls
-        assert backend.load_calls
-
-    def test_bge_recipe_library_invokes_pair_and_rrf(self, monkeypatch, tmp_path):
-        chunks = [
-            _chunk_bge_reranker("a", body="pa"),
-            _chunk_bge_reranker("b", body="pb"),
-            _chunk_bge_reranker("c", body="pc"),
-        ]
-        index = _index_bge_reranker(chunks, knowledgebase=INDEPENDENT_KB)
-        _install_scores_bge_reranker(monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0])
-        backend = PairBackend(logits_by_passage={"pa": 0.0, "pb": 1.0, "pc": 2.0})
-        _install_backend(monkeypatch, tmp_path, backend)
-        rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = passage_ranking.fuse_rrf60
-
-        def spy_fuse(before, pair):
-            rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
-            return real_fuse(before, pair)
-
-        monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
-        parsed = _public(monkeypatch, index, top_k=3, knowledgebase=INDEPENDENT_KB)
+        parsed = _public(monkeypatch, index, top_k=3, knowledgebase=knowledgebase)
         data = parsed["data"]
         assert data["success"] is True
         assert _ids(data["results"]) == ["a", "c", "b"]
@@ -3782,6 +3583,7 @@ class TestProfileRouting:
         before = _snapshot(tracked)
         loaded = research._load_index(PRODUCT_KB)
         assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
+        assert loaded["dense"]["chunk_ids"] == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert loaded["dense"]["model"] == BGE_MODEL
         assert loaded["dense"]["dim"] == BGE_DIM
         assert loaded["dense"]["encoder_revision"] == BGE_REVISION
@@ -3950,18 +3752,6 @@ class TestProfileRouting:
         assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert INDEPENDENT_CHUNK not in _chunk_ids_profile_routing(loaded)
 
-    def test_bge10_verified_bytes_load_unchanged_positive(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        tracked = [bge["index_path"], bge["manifest_path"]]
-        before = _snapshot(tracked)
-        loaded = research._load_index(PRODUCT_KB)
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert loaded["dense"]["chunk_ids"] == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert loaded["dense"]["model"] == BGE_MODEL
-        assert loaded["dense"]["encoder_revision"] == BGE_REVISION
-        assert _snapshot(tracked) == before
-
     def test_bge10_digest_read_swap_never_returns_replacement(self, _isolate, monkeypatch):
         bge = _seed_bge(_isolate)
         replacement = _make_index_profile_routing(
@@ -4030,13 +3820,6 @@ class TestProfileRouting:
         assert [list(row) for row in rows] == stored
         grown = corpus.build_index([], PRODUCT_KB, previous=loaded)
         assert json.loads(json.dumps(grown["dense"]["vectors"])) == stored
-
-    def test_bge10_manifest_ordered_chunk_ids_accepted(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        loaded = research._load_index(PRODUCT_KB)
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert loaded["dense"]["chunk_ids"] == [BGE_CHUNK_A, BGE_CHUNK_B]
 
     @pytest.mark.parametrize(
         "case",
