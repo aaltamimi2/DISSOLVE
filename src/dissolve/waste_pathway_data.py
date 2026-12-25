@@ -730,9 +730,12 @@ def build_stage_table(
             chosen["labor_cost_usd_per_employee_yr"] = base_labor * later_wash_labor_fraction
         return chosen or None
 
+    explored: set[frozenset[str]] = set()
+
     def explore(removed: frozenset[str]) -> None:
-        if len(removed) >= max_washes:
+        if len(removed) >= max_washes or removed in explored:  # what is left does not depend on the order of the washes
             return
+        explored.add(removed)
         _, masses = stream_after(feed, removed)
         for polymer in sorted(masses):
             try:

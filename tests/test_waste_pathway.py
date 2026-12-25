@@ -604,6 +604,25 @@ def test_a_wash_that_fails_is_filed_under_its_error_code_and_the_others_still_co
     assert all(item["reason"] == "no_simulation_result" and "no convergence in" in item["detail"] for item in failed.values())
 
 
+def test_a_stream_that_two_orders_of_washes_reach_is_screened_and_simulated_once(monkeypatch):
+    _stub_screens(monkeypatch)
+    asked = []
+
+    def run_stage(spec, **_):
+        asked.append(spec.key)
+        if spec.solvent != "toluene":
+            raise dl.StageUnavailable("no_simulation_result", "no convergence")
+        return dict(ROW)
+
+    monkeypatch.setattr(dl, "run_stage", run_stage)
+    feed = wp.Feed(20000.0, {"LDPE": 0.4, "PP": 0.3, "PET": 0.2, "EVOH": 0.1})
+    table = dl.build_stage_table(feed, solvents=["ethylene glycol", "toluene"], max_washes=3, include_shredder=False)
+    streams = [(tuple(item["removed_before"]), item["polymer"]) for item in table.screen_log]
+    assert len(streams) == len(set(streams)) == 4 + 4 * 3 + 6 * 2  # each polymer left after no, one or two washes
+    assert len(asked) == len(set(asked)) == 2 * len(streams)
+    assert len(table.washes) == len(table.failed) == len(streams)
+
+
 def test_the_agent_is_told_never_to_invent_a_feed():
     from dissolve import agent as agent_module
     assert "Never invent or assume a feed" in agent_module.SYSTEM_PROMPT
