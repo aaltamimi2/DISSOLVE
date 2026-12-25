@@ -8,9 +8,8 @@ corpus was built with.
 
 __version__ = "0.1"
 
-#: The release identity. Use this wherever the system names itself — CLI banner,
-#: provenance tags, subprocess user-agents, emitted artifacts. One constant so a
-#: rename is one edit, and so a v11 artifact is never mistaken for a v12 one.
+#: The release identity, used wherever the program names itself: CLI banner, provenance tags, user agents, saved
+#: sessions. The system prompt spells out its own name.
 RELEASE = "dissolve-v12-0.1"
 
 from .agent import BY_NAME, REGISTRY  # noqa: F401

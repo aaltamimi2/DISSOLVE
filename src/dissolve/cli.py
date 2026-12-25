@@ -21,9 +21,9 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 try:
-    import readline  # noqa: F401
-except ImportError:  # pragma: no cover
-    readline = None
+    import readline  # noqa: F401  line editing and history in the prompt, where Python was built with it
+except ImportError:
+    pass
 
 import duckdb
 from rich.console import Console
@@ -835,6 +835,10 @@ def _drop_incomplete_tool_round(messages: list) -> list:
         msgs = msgs[:start] + msgs[end:]
 
 
+def _home_dir(home: str | Path | None) -> Path:
+    return Path(home or os.getenv("DISSOLVE_HOME") or Path.home() / ".dissolve").expanduser().resolve()
+
+
 def doctor_report(
     home: str | Path | None = None, *, model_alias: str | None = None,
 ) -> dict[str, Any]:
@@ -923,8 +927,7 @@ def doctor_report(
 
     add("duckdb", "pass", duckdb.__version__)
 
-    base = Path(home or os.getenv("DISSOLVE_HOME") or Path.home() / ".dissolve").expanduser().resolve()
-    probe = base / "sessions" / f".doctor-{os.getpid()}"
+    probe = _home_dir(home) / "sessions" / f".doctor-{os.getpid()}"
     try:
         probe.parent.mkdir(parents=True, exist_ok=True)
         probe.write_text("dissolve-doctor", encoding="utf-8")
@@ -1005,14 +1008,13 @@ def print_doctor(report: dict[str, Any], console: Console) -> None:
 
 
 class _Store:
-    """Thin session files inside cli.py. Not a port of v11 persistence.py."""
+    """One session's files: session.json, rewritten after each turn, and transcript.jsonl, appended to."""
 
     def __init__(self, session_id: str | None = None, root: str | Path | None = None):
         self.session_id = session_id or uuid.uuid4().hex[:12]
         if not _SESSION_RE.fullmatch(self.session_id):
             raise ValueError("Session ID must be 3-64 letters, digits, underscores, or hyphens.")
-        base = Path(root or os.getenv("DISSOLVE_HOME") or Path.home() / ".dissolve")
-        self.directory = base.expanduser().resolve() / "sessions" / self.session_id
+        self.directory = _home_dir(root) / "sessions" / self.session_id
         self.state_path = self.directory / "session.json"
         self.transcript_path = self.directory / "transcript.jsonl"
 
@@ -1590,7 +1592,6 @@ class CliApp:
             {"role": "system", "content": _system_prompt(self.mode)},
         ]
         self._apply_mode_prompt()
-        self.last_result: TurnResult | None = None
         self.last_status = meta.get("last_status")
         self.last_tool_rounds = meta.get("last_tool_rounds")
         self.last_tool_calls = meta.get("last_tool_calls")
@@ -1614,12 +1615,7 @@ class CliApp:
             "mode": self.mode,
             "release": RELEASE,
         }
-        if self.last_result is not None:
-            meta["last_status"] = self.last_result.status
-            meta["last_tool_calls"] = len(self.last_result.tool_trace)
-            meta["last_tool_rounds"] = self.last_tool_rounds
-            meta["last_usage"] = self.last_usage
-        elif self.last_status is not None:
+        if self.last_status is not None:
             meta["last_status"] = self.last_status
             if self.last_tool_calls is not None:
                 meta["last_tool_calls"] = self.last_tool_calls
@@ -1681,18 +1677,13 @@ class CliApp:
         self.console.print_json(data=payload)
 
     def _show_cost(self) -> None:
-        status = self.last_result.status if self.last_result is not None else self.last_status
-        calls = (
-            len(self.last_result.tool_trace) if self.last_result is not None
-            else self.last_tool_calls
-        )
-        if status is None and calls is None:
+        if self.last_status is None and self.last_tool_calls is None:
             self.console.print("[dim]No model usage in this process yet.[/]")
             return
         self.console.print(
             f"Last turn: [bold]{self.last_tool_rounds} tool round(s)[/] · "
-            f"{calls if calls is not None else 0} tool call(s) · "
-            f"usage {json.dumps(self.last_usage, sort_keys=True)} · status {status}."
+            f"{self.last_tool_calls or 0} tool call(s) · "
+            f"usage {json.dumps(self.last_usage, sort_keys=True)} · status {self.last_status}."
         )
 
     def _print_tool_event(self, event: ToolEvent) -> None:
@@ -1735,7 +1726,6 @@ class CliApp:
         elif command == "/clear":
             self.session = _scrub_session(None)
             self.messages = [{"role": "system", "content": _system_prompt(self.mode)}]
-            self.last_result = None
             self.last_status = self.last_tool_rounds = self.last_tool_calls = self.last_usage = None
             self.process.clear()
             self._save()
@@ -1866,7 +1856,6 @@ class CliApp:
                 api_key_env=self.model_spec.env_var,
                 run_tool=self._run_tool if interactive else None,
             )
-        self.last_result = result
         self.last_status = result.status
         self.last_tool_calls = len(result.tool_trace)
         self.last_tool_rounds = result.tool_rounds

@@ -2,7 +2,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Local STRAP PDF corpus (~80 MB, currently untracked). Never commit.
+# Local STRAP PDF corpus (about 80 MB). Never commit.
 STRAP/
 
 # WSL/Windows download metadata. Every file fetched through a Windows browser
@@ -16,7 +16,8 @@ STRAP/
 # redistributed through this repo.
 *.pdf
 
-# Not published yet: the plastics process model and the live-TEA worker environment stay local.
+# Local only: the plastics process model and openCOSMO solvent surfaces, not published yet, and the live-TEA worker
+# environment that ./dissolve builds.
 /vendor/plastics
 /vendor/opencosmo-solvents
 /.venv-tea

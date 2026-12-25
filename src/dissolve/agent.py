@@ -251,7 +251,7 @@ def _first_page(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _rows_that_fit(rows)
 
 def result_read(
-    handle: str = "", offset: int = 0, limit: int = 20, page: str | None = None,
+    handle: str = "", offset: int = 0, limit: int = _PAGE, page: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(handle, str) or not handle.strip():
         return _refuse("unknown_handle", handle=handle)
@@ -382,9 +382,8 @@ def source_basis_for(name: str, data: dict[str, Any], kwargs: dict[str, Any]) ->
     if eng == "safety":
         if name == "fetch_solvent_safety_by_cid":
             return "pubchem_live"
-        if kwargs.get("include_pubchem") is True and _pubchem_contributed(data):
-            if not _snapshot_origin(data):
-                return "pubchem_live"
+        if kwargs.get("include_pubchem") is True and _pubchem_contributed(data) and not _snapshot_origin(data):
+            return "pubchem_live"
         return "safety_local"
     if eng == "tea":
         return _tea_basis(data)
@@ -437,7 +436,7 @@ def offered_literature_names(session: Any = None) -> frozenset[str]:
 
 def tea_switched_off() -> bool:
     """True where the deployment switches TEA off (DISSOLVE_WEB_DISABLE lists tea, as the hosted image does): there is
-    no live TEA engine, so evaluate_process is not offered and rank_landscape ranks planner routes only."""
+    no live TEA engine, so the tools that need one are not offered and rank_landscape ranks planner routes only."""
     return "tea" in {item.strip().casefold() for item in os.getenv("DISSOLVE_WEB_DISABLE", "").split(",")}
 
 
@@ -454,11 +453,8 @@ def _tea_call_switched_off(name: str, kwargs: dict[str, Any]) -> bool:
 
 
 def offered_tool_names(session: Any = None) -> frozenset[str]:
-    """Agent surface. Strip all six literature names, then add the mode map.
-
-    Scholarly is LITERATURE_SCHOLARLY_TOOLS, not "registry minus ingest".
-    Ingest is not a map key and is not in any map value. Where TEA is switched off, evaluate_process is not offered.
-    """
+    """The tools the model is offered: the registry without the literature tools, plus the ones this session's
+    /literature mode adds (never ingest), and without the tools that need live TEA where that is switched off."""
     names = {spec.name for spec in REGISTRY}
     names -= LITERATURE_AGENT_TOOLS
     names |= offered_literature_names(session)
@@ -517,7 +513,7 @@ def tool_schemas(session: Any = None) -> list[dict[str, Any]]:
         "description": "Page exact stored rows of a handle. Does not issue a second handle.",
         "parameters": {"type": "object", "properties": {
             "handle": {"type": "string"}, "offset": {"type": "integer", "default": 0},
-            "limit": {"type": "integer", "default": 20},
+            "limit": {"type": "integer", "default": _PAGE},
             "page": {"type": "string", "enum": ["steps", "top_k_sequences"]},
         }, "required": ["handle"]},
     }]
@@ -841,7 +837,7 @@ def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
         h = kwargs.get("handle")
         out = result_read(
             handle=h if isinstance(h, str) else "",
-            offset=kwargs.get("offset", 0), limit=kwargs.get("limit", 20),
+            offset=kwargs.get("offset", 0), limit=kwargs.get("limit", _PAGE),
             page=kwargs.get("page"),
         )
         token = h.strip() if isinstance(h, str) and h.strip() else None
