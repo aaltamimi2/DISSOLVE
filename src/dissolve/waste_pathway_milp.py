@@ -18,7 +18,6 @@ circularity (0 to 1) is maximized.
 
 from __future__ import annotations
 
-import itertools
 import math
 import shutil
 from dataclasses import dataclass, field, replace
@@ -134,7 +133,6 @@ class Economics:
     recovery_yield: float = 0.97
     transport_fixed_usd_per_t: float = 3.01
     transport_usd_per_t_mile: float = 0.07
-    strap_distance_mile: float = 0.0  # wash plant to feed source
     # The polymer a wash fails to recover stays in the waste stream and goes downstream with the residual. The published
     # model drops it instead (its residual subtracts the whole removed mass), which leaves part of the feed unaccounted.
     yield_loss_to_residual: bool = True
@@ -226,7 +224,6 @@ def category_scores(totals: Impacts, sales_usd: float, feed_t: float, bounds: Ci
 
 def evaluate_candidate(
     pathway: Pathway, technology: Technology, feed: Feed, economics: Economics, bounds: CircularityBounds,
-    weights: Mapping[str, float] = CATEGORY_WEIGHTS,
 ) -> Candidate:
     """Profit, emissions and circularity of one pathway followed by one downstream technology."""
     seen: set[str] = set()
@@ -235,7 +232,6 @@ def evaluate_candidate(
     transport = 0.0
     lost = 0.0
     totals = Impacts()
-    haul = economics.strap_distance_mile * economics.transport_usd_per_t_mile + economics.transport_fixed_usd_per_t
     for stage in pathway.stages:
         if stage.polymer in seen:
             raise ValueError(f"{stage.polymer} is removed twice in {pathway.label}")
@@ -249,7 +245,7 @@ def evaluate_candidate(
         sales += recovered * economics.polymer_price_usd_per_t.get(stage.polymer, 0.0)
         capex += stage.capex_usd_yr
         opex += stage.opex_usd_yr
-        transport += mass_in * haul
+        transport += mass_in * economics.transport_fixed_usd_per_t
         totals = totals + stage.impacts
         mass_in -= removed
     residual = max(0.0, mass_in) + (lost if economics.yield_loss_to_residual else 0.0)
@@ -260,36 +256,12 @@ def evaluate_candidate(
     transport += residual * (tech.distance_mile * economics.transport_usd_per_t_mile + economics.transport_fixed_usd_per_t)
     totals = totals + tech.impacts_per_t.scaled(residual)
     scores = category_scores(totals, sales, feed.tonnes_per_year, bounds)
-    circularity = sum(weights[name] * scores[name] for name in weights)
+    circularity = sum(weight * scores[name] for name, weight in CATEGORY_WEIGHTS.items())
     return Candidate(
         pathway=pathway, technology=tech, profit_usd=sales - capex - opex - transport, emissions_t=totals.gwp_t,
         sales_usd=sales, capex_usd=capex, opex_usd=opex, transport_usd=transport, residual_t=residual, totals=totals,
         scores=scores, circularity=circularity,
     )
-
-
-def pathways_from_stage_table(
-    stage_table: Mapping[tuple[int, str, str], WashStage], feed: Feed, max_washes: int | None = None,
-) -> list[Pathway]:
-    """Every wash sequence a stage table allows, including the empty one.
-
-    The table is keyed by (wash number from 1, polymer, solvent) and holds a wash's cost and impacts when they do not
-    depend on what was removed earlier. A polymer is removed at most once and only polymers in the feed are washed.
-    Pathways whose costs do depend on the history are built directly as Pathway objects instead.
-    """
-    polymers = sorted({polymer for (_, polymer, _) in stage_table if polymer in feed.fractions})
-    longest = min(max_washes if max_washes is not None else len(polymers), len(polymers))
-    found = [Pathway()]
-    for length in range(1, longest + 1):
-        for order in itertools.permutations(polymers, length):
-            options = [
-                [stage_table[(wash, polymer, solvent)] for (w, p, solvent) in stage_table if w == wash and p == polymer]
-                for wash, polymer in enumerate(order, start=1)
-            ]
-            if any(not choice for choice in options):
-                continue
-            found.extend(Pathway(stages=tuple(combo)) for combo in itertools.product(*options))
-    return found
 
 
 def full_recovery_sales_usd(feed: Feed, economics: Economics) -> float:
@@ -370,19 +342,15 @@ class PathwayProblem:
     @classmethod
     def build(
         cls, pathways: Sequence[Pathway], technologies: Sequence[Technology], feed: Feed, economics: Economics,
-        bounds: CircularityBounds | None = None, weights: Mapping[str, float] = CATEGORY_WEIGHTS,
+        bounds: CircularityBounds | None = None,
     ) -> "PathwayProblem":
         bounds = bounds or default_bounds(pathways, technologies, feed, economics)
         technologies = list(technologies)
         candidates = [
-            evaluate_candidate(pathway, tech, feed, economics, bounds, weights)
+            evaluate_candidate(pathway, tech, feed, economics, bounds)
             for pathway in pathways for tech in applicable_technologies(pathway, technologies, feed, economics)
         ]
         return cls(feed=feed, economics=economics, bounds=bounds, candidates=candidates)
-
-
-def _better(a: float, b: float, maximize: bool) -> bool:
-    return a > b if maximize else a < b
 
 
 # When two pathways tie on the objective, the next metrics decide, in this order, so a tie never hides a better pathway:
@@ -444,10 +412,9 @@ def solver_name() -> str | None:
 
 def solve_milp(
     candidates: Sequence[Candidate], objective: str, limits: Mapping[str, tuple[str, float]] | None = None,
-    solver: str | None = None,
 ) -> tuple[Candidate | None, str]:
     """Select one candidate by MILP. Returns (candidate, solver used); the solver is "enumeration" without Pyomo."""
-    name = solver or solver_name()
+    name = solver_name()
     if name is None:
         return enumerate_optimum(candidates, objective, limits), "enumeration"
     import pyomo.environ as pyo

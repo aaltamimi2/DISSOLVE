@@ -23,7 +23,7 @@ from typing import Any, Callable, Mapping, NamedTuple, Sequence
 from . import safety, tea, thermodynamics
 from .waste_pathway_milp import Economics, Feed, Impacts, Pathway, Technology, WashStage
 
-# Defaults of the published case study (Munoz-Briones et al.), kept as named values so a caller can override them.
+# Defaults of the published case study (Munoz-Briones et al.).
 DEFAULT_POLYMER_PRICES_USD_PER_T = {"LDPE": 1173.0, "HDPE": 1173.0, "PET": 1380.0, "NYLON6": 2800.0, "EVOH": 8100.0}
 RECOVERY_YIELD = 0.97  # STRAP wash yield in the case study; recovered mass is feed x fraction x yield
 RENEWABLE_ENERGY_SHARE = 0.12  # the case study's washes carry exactly 12% renewable energy (grid mix)
@@ -374,15 +374,15 @@ class _WashCondition(NamedTuple):
 def _lowest_dissolving_conditions(
     screen: Callable[..., str], solvent_scope: str, polymers: tuple[str, ...], polymer: str, solvents: tuple[str, ...],
     temperature_min_c: float, temperature_max_c: float, temperature_step_c: float, min_solubility_pct: float,
-    max_retained_pct: float, boiling_margin_c: float, above_c: float | None,
+    max_retained_pct: float, above_c: float | None,
 ) -> Mapping[str, _WashCondition | None]:
     """Each solvent that dissolves ``polymer`` and leaves the rest of ``polymers``, with the lowest temperature above
     ``above_c`` where it does so (None: only at or below ``above_c``).
 
     The screen reports each solvent only at its single best-gap temperature, which can fall outside the retention limit
-    although a lower temperature clears it, so every grid temperature is screened. That sweep is most of the time a pathway
-    request takes and does not depend on the feed's composition, so it is remembered for the next request. ``screen`` and
-    ``solvent_scope`` are arguments because the answer depends on them.
+    although a lower temperature clears it, so every grid temperature is screened. That sweep is most of the time a
+    pathway request takes and does not depend on the feed's composition, so it is remembered for the next request.
+    ``screen`` and ``solvent_scope`` are arguments because the answer depends on them.
     """
     lowest: dict[str, _WashCondition | None] = {}
     temperature = float(temperature_min_c)
@@ -401,7 +401,7 @@ def _lowest_dissolving_conditions(
             target, retained = item.get("target_solubility_pct"), item.get("max_off_target_solubility_pct")
             if target is None or retained is None or float(target) < min_solubility_pct or float(retained) > max_retained_pct:
                 continue  # the screen's own retained_intact flag uses the engine's 1 wt% level, not the caller's limit
-            if margin is not None and float(margin) < boiling_margin_c:
+            if margin is not None and float(margin) < BOILING_MARGIN_C:
                 continue
             found = _WashCondition(str(item["solvent"]), float(item["temperature_c"]), target, retained,
                                    item.get("limiting_off_target_polymer"), item.get("selectivity_pct"), margin)
@@ -415,16 +415,15 @@ def stage_options(
     feed: Feed, removed: frozenset[str], polymer: str, solvents: Sequence[str], *, max_options: int,
     temperature_min_c: float = 25.0, temperature_max_c: float = 160.0, temperature_step_c: float = 5.0,
     min_solubility_pct: float = MIN_SOLUBILITY_PCT, max_retained_pct: float = MAX_RETAINED_PCT,
-    boiling_margin_c: float = BOILING_MARGIN_C, precipitation_temperature_c: float | None = None,
-    max_precipitated_pct: float = MAX_PRECIPITATED_PCT, avoid_danger_solvents: bool = False,
+    precipitation_temperature_c: float | None = None, avoid_danger_solvents: bool = False,
 ) -> _Options:
     """Solvents and temperatures that take ``polymer`` out of the stream left after ``removed``.
 
-    A condition within ``boiling_margin_c`` of the solvent's boiling point is dropped. When ``precipitation_temperature_c``
-    is given the wash must be a dissolve-then-precipitate cycle: it dissolves above that temperature and the polymer stays at
-    or below ``max_precipitated_pct`` wt% in solution once cooled to it; each solvent then keeps the lowest dissolution
-    temperature that clears every test (the cheapest to heat). Solvents are ranked by the gap between the target and the
-    most soluble retained polymer.
+    A condition within ``BOILING_MARGIN_C`` of the solvent's boiling point is dropped. When
+    ``precipitation_temperature_c`` is given the wash must be a dissolve-then-precipitate cycle: it dissolves above that
+    temperature and the polymer stays at or below ``MAX_PRECIPITATED_PCT`` wt% in solution once cooled to it; each solvent
+    then keeps the lowest dissolution temperature that clears every test (the cheapest to heat). Solvents are ranked by
+    the gap between the target and the most soluble retained polymer.
     """
     mass_in, masses = stream_after(feed, removed)
     if polymer not in masses or len(masses) < 2:
@@ -433,9 +432,9 @@ def stage_options(
         raise StageUnavailable("thermodynamic_screen_failed",
                                "feed_mass_fractions contains an unknown polymer or invalid value")
     conditions = _lowest_dissolving_conditions(
-        thermodynamics.screen_polymer_separation, thermodynamics.resolve_solvent_scope()[0], tuple(sorted(masses)), polymer,
-        tuple(solvents), temperature_min_c, temperature_max_c, temperature_step_c, min_solubility_pct, max_retained_pct,
-        boiling_margin_c, precipitation_temperature_c)
+        thermodynamics.screen_polymer_separation, thermodynamics.resolve_solvent_scope()[0], tuple(sorted(masses)),
+        polymer, tuple(solvents), temperature_min_c, temperature_max_c, temperature_step_c, min_solubility_pct,
+        max_retained_pct, precipitation_temperature_c)
     left_dissolved: dict[str, float] = {}
     if precipitation_temperature_c is not None and conditions:
         left_dissolved = precipitated_pct(polymer, sorted(conditions), precipitation_temperature_c)
@@ -446,7 +445,7 @@ def stage_options(
     melting = solvent_melting_points_c()
     for name, condition in conditions.items():
         if precipitation_temperature_c is not None:
-            if left_dissolved.get(name) is None or left_dissolved[name] > max_precipitated_pct:
+            if left_dissolved.get(name) is None or left_dissolved[name] > MAX_PRECIPITATED_PCT:
                 continue  # the polymer would stay in solution on cooling: the wash would recover little of it
             mp = melting.get(thermodynamics.resolve_solvent(name) or "")
             if mp is not None and mp > precipitation_temperature_c:
@@ -549,8 +548,7 @@ def clear_shredder_rows() -> None:
     _SHREDDER_ROWS.clear()
 
 
-def run_shredder(capacity_t: float, *, confirm_live_tea: bool, energy_case: str = "C1",
-                 overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def run_shredder(capacity_t: float, *, confirm_live_tea: bool, energy_case: str = "C1") -> dict[str, Any]:
     """Cost of shredding ``capacity_t`` tonnes a year of film: MSP, capital, operating cost, energy and emissions per kg.
 
     One live simulation of the shredder alone, repeated from this session's earlier run when the capacity and the TEA
@@ -558,8 +556,7 @@ def run_shredder(capacity_t: float, *, confirm_live_tea: bool, energy_case: str 
     """
     spec = StageSpec(frozenset(), "LDPE", "Toluene", 110.0, float(capacity_t), 60.0)  # the shredder processes the whole feed
     public = process_config(spec, energy_case=energy_case, overrides={
-        "labor_cost_usd_per_employee_yr": SHREDDER_LABOR_USD_PER_YR, "solvent_price_usd_per_kg": 0.0,
-        **dict(overrides or {})})
+        "labor_cost_usd_per_employee_yr": SHREDDER_LABOR_USD_PER_YR, "solvent_price_usd_per_kg": 0.0})
     internal = tea._scenario_config(public, require_complete_twelve=True)
     internal["_job"] = "shredder"
     key = json.dumps(internal, sort_keys=True, default=str)
@@ -598,8 +595,7 @@ def capital_recovery_factor(interest: float, years: float) -> float:
 
 
 def wash_stage_from_row(
-    spec: StageSpec, row: Mapping[str, Any], *, recovery_yield: float = RECOVERY_YIELD,
-    renewable_share: float = RENEWABLE_ENERGY_SHARE, shredder: Mapping[str, Any] | None = None,
+    spec: StageSpec, row: Mapping[str, Any], *, shredder: Mapping[str, Any] | None = None,
     shared_capital_fraction: float = 0.0,
 ) -> tuple[WashStage, str]:
     """Annual capex, opex and impacts of one simulated wash, and where its recovery came from.
@@ -620,7 +616,7 @@ def wash_stage_from_row(
     if fraction is not None and 0.5 <= fraction <= 1.0:
         source = "simulated"
     else:
-        fraction, source = recovery_yield, "assumed"
+        fraction, source = RECOVERY_YIELD, "assumed"
     product_kg = spec.mass_in_t * spec.target_mass_percent / 100.0 * fraction * 1000.0
     energy = float(row["total_energy_mj_per_kg"]) * product_kg
     shredded_kg = spec.mass_in_t * 1000.0 if shredder else 0.0
@@ -637,7 +633,7 @@ def wash_stage_from_row(
         opex_usd_yr=float(row["aoc_usd_per_yr"]) * share,
         temperature_c=spec.temperature_c, recovered_fraction=fraction,
         impacts=Impacts(
-            energy_mj=energy, renewable_mj=renewable_share * energy,
+            energy_mj=energy, renewable_mj=RENEWABLE_ENERGY_SHARE * energy,
             water_withdrawn_m3=float(row.get("water_consumed_m3_per_yr") or 0.0) * share,
             water_recycled_m3=float(row.get("water_circulated_m3_per_yr") or 0.0) * share,
             waste_kg=waste_kg * share, disposal_t=waste_kg * share / 1000.0,
@@ -648,10 +644,8 @@ def wash_stage_from_row(
 
 def build_stage_table(
     feed: Feed, *, max_washes: int = 2, max_options: int = 3, solvents: Sequence[str] | None = None,
-    confirm_live_tea: bool = False, energy_case: str = "C1", overrides: Mapping[str, Any] | None = None,
-    recovery_yield: float = RECOVERY_YIELD, renewable_share: float = RENEWABLE_ENERGY_SHARE,
-    on_stage: Callable[[StageSpec], None] | None = None, plant_capacity_t: float | None = None,
-    max_precipitated_pct: float = MAX_PRECIPITATED_PCT, avoid_danger_solvents: bool = False, include_shredder: bool = False,
+    confirm_live_tea: bool = False, energy_case: str = "C1", plant_capacity_t: float | None = None,
+    avoid_danger_solvents: bool = False, include_shredder: bool = False,
     later_wash_labor_fraction: float = 1.0, later_wash_shared_capital_fraction: float = 0.0, **thermo_limits: float,
 ) -> StageTable:
     """Screen and cost every wash a sequence of up to ``max_washes`` could contain.
@@ -670,13 +664,13 @@ def build_stage_table(
     if plant_capacity_t is not None and plant_capacity_t < feed.tonnes_per_year:
         raise ValueError(f"a shared plant must be at least as large as the feed it washes ({feed.tonnes_per_year:g} t/yr)")
     pool = list(solvents) if solvents is not None else admitted_solvents()
-    cooling_c = float((overrides or {}).get("precipitation_temperature_c", default_precipitation_temperature_c(energy_case)))
+    cooling_c = default_precipitation_temperature_c(energy_case)
     table = StageTable()
     shredder_price: float | None = None
     if include_shredder:
         try:
             table.shredder = run_shredder(plant_capacity_t or feed.tonnes_per_year, confirm_live_tea=confirm_live_tea,
-                                          energy_case=energy_case, overrides=overrides)
+                                          energy_case=energy_case)
             shredder_price = table.shredder["msp_usd_per_kg"]
         except StageUnavailable as error:
             if error.kind == "live_tea_cost_confirmation_required":
@@ -684,13 +678,12 @@ def build_stage_table(
             else:
                 table.shredder_error = f"{error.kind}: {error.detail}"
 
-    base_labor = float((overrides or {}).get("labor_cost_usd_per_employee_yr",
-                                              tea.first_run_sheet_defaults(energy_case=energy_case)["labor_cost_usd_per_employee_yr"]))
+    base_labor = float(tea.first_run_sheet_defaults(energy_case=energy_case)["labor_cost_usd_per_employee_yr"])
 
     def stage_overrides(spec: StageSpec) -> Mapping[str, Any] | None:
         """One wash's own settings: its feedstock price (the shredder's MSP for a first wash, zero for a later one) and, for a
         later wash, the share of the flat labor charge it carries."""
-        chosen = dict(overrides or {})
+        chosen: dict[str, float] = {}
         if include_shredder:
             if spec.removed_before:
                 chosen["feedstock_price_usd_per_kg"] = 0.0
@@ -707,8 +700,8 @@ def build_stage_table(
         for polymer in sorted(masses):
             try:
                 options = stage_options(feed, removed, polymer, pool, max_options=max_options,
-                                        precipitation_temperature_c=cooling_c, max_precipitated_pct=max_precipitated_pct,
-                                        avoid_danger_solvents=avoid_danger_solvents, **thermo_limits)
+                                        precipitation_temperature_c=cooling_c, avoid_danger_solvents=avoid_danger_solvents,
+                                        **thermo_limits)
                 specs = [replace(spec, plant_capacity_t=plant_capacity_t) for spec in options]
                 if options.screened:
                     table.screen_log.append({"removed_before": sorted(removed), "polymer": polymer, "pool": options.pool,
@@ -728,8 +721,6 @@ def build_stage_table(
                     costed = True
                     continue
                 try:
-                    if on_stage:
-                        on_stage(spec)
                     row = run_stage(spec, confirm_live_tea=confirm_live_tea, energy_case=energy_case, overrides=stage_overrides(spec))
                 except StageUnavailable as error:
                     if error.kind == "live_tea_cost_confirmation_required":
@@ -741,8 +732,7 @@ def build_stage_table(
                                              "removed_before": sorted(removed), "reason": error.kind, "detail": error.detail})
                     continue
                 table.stages[spec.key], table.recovery_sources[spec.key] = wash_stage_from_row(
-                    spec, row, recovery_yield=recovery_yield, renewable_share=renewable_share,
-                    shredder=table.shredder if not spec.removed_before else None,
+                    spec, row, shredder=table.shredder if not spec.removed_before else None,
                     shared_capital_fraction=later_wash_shared_capital_fraction if spec.removed_before else 0.0)
                 table.feedstock_prices[spec.key] = float(row.get("feedstock_price_usd_per_kg") or 0.0)
                 table.specs[spec.key] = spec
@@ -779,8 +769,8 @@ def pathways_from_table(table: StageTable, feed: Feed, max_washes: int = 2) -> l
     return found
 
 
-def default_economics(feed: Feed, prices: Mapping[str, float] | None = None, *, recovery_yield: float = RECOVERY_YIELD,
-                      strap_distance_mile: float = 0.0, residual_resale_fraction: float = 1.0) -> Economics:
+def default_economics(feed: Feed, prices: Mapping[str, float] | None = None, *,
+                      residual_resale_fraction: float = 1.0) -> Economics:
     """Prices for the feed's polymers: the case study's defaults, overridden by the caller's (keyed by any polymer label)."""
     merged = {p: DEFAULT_POLYMER_PRICES_USD_PER_T.get(p, 0.0) for p in feed.fractions}
     for name, value in (prices or {}).items():
@@ -792,7 +782,7 @@ def default_economics(feed: Feed, prices: Mapping[str, float] | None = None, *, 
         merged[identity] = float(value)
     if not 0.0 <= float(residual_resale_fraction) <= 1.0:
         raise ValueError("residual_resale_price_fraction must be between 0 and 1")
-    return Economics(polymer_price_usd_per_t=merged, recovery_yield=recovery_yield, strap_distance_mile=strap_distance_mile,
+    return Economics(polymer_price_usd_per_t=merged, recovery_yield=RECOVERY_YIELD,
                      residual_resale_fraction=float(residual_resale_fraction))
 
 

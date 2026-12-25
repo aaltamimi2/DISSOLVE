@@ -128,6 +128,18 @@ def test_stage_mass_balance_follows_what_was_removed():
     assert mass == pytest.approx(3200.0) and set(masses) == {"PET", "NYLON6", "EVOH"}
 
 
+def test_a_stage_table_expands_to_every_wash_sequence_it_costs():
+    first, later = frozenset(), frozenset({"LDPE"})
+    keys = [(first, "LDPE", "Toluene"), (first, "EVOH", "Glycol"), (later, "EVOH", "Glycol"), (later, "EVOH", "DMSO"),
+            (frozenset({"EVOH"}), "LDPE", "Toluene")]
+    table = dl.StageTable(stages={key: wp.WashStage(key[1], key[2], 1.0, 1.0) for key in keys})
+    assert [p.label for p in dl.pathways_from_table(table, FEED, 1)] == ["no wash", "LDPE/Toluene", "EVOH/Glycol"]
+    assert [p.label for p in dl.pathways_from_table(table, FEED, 2)] == [
+        "no wash", "LDPE/Toluene", "LDPE/Toluene > EVOH/Glycol", "LDPE/Toluene > EVOH/DMSO", "EVOH/Glycol",
+        "EVOH/Glycol > LDPE/Toluene"]  # a sequence uses the wash costed for the stream it receives, one per polymer
+    assert [p.label for p in dl.pathways_from_table(dl.StageTable(), FEED, 2)] == ["no wash"]
+
+
 def _stub_table(pending=False):
     stage = wp.WashStage("EVOH", "Ethylene glycol", 2.0e6, 0.6e6, wp.Impacts(energy_mj=1e6, gwp_t=500.0), 120.0)
     table = dl.StageTable()

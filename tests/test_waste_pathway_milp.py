@@ -99,26 +99,14 @@ def test_wash_rules_reject_a_repeated_or_absent_polymer():
 
 
 def _problem():
-    stage_table = {
-        (1, "PE", "Tetrachloroethylene"): PE_PCE,
-        (1, "EVOH", "Pyridazine"): EVOH_PYR,
-        (2, "EVOH", "gamma-butyrolactone"): EVOH_GBL,
-        (2, "EVOH", "Pyridazine"): EVOH_PYR,
-        (2, "PE", "Tetrachloroethylene"): PE_PCE,
-    }
-    paths = wp.pathways_from_stage_table(stage_table, FEED)
+    paths = [wp.Pathway(stages) for stages in (
+        (), (EVOH_PYR,), (PE_PCE,), (EVOH_PYR, PE_PCE), (PE_PCE, EVOH_GBL), (PE_PCE, EVOH_PYR))]
     return paths, wp.PathwayProblem.build(paths, [LANDFILL, INCINERATION, GASIFICATION], FEED, ECON, bounds=BOUNDS)
 
 
-def test_stage_table_expands_to_every_allowed_wash_sequence():
+def test_a_problem_pairs_every_wash_sequence_with_every_technology():
     paths, problem = _problem()
-    labels = {p.label for p in paths}
-    assert "no wash" in labels
-    assert "PE/Tetrachloroethylene" in labels and "EVOH/Pyridazine" in labels
-    assert "PE/Tetrachloroethylene > EVOH/gamma-butyrolactone" in labels
-    assert "EVOH/Pyridazine > PE/Tetrachloroethylene" in labels
-    assert not any(label.count("EVOH") > 1 or label.count("PE/") > 1 for label in labels)  # one removal per polymer
-    assert len(problem.candidates) == len(paths) * 3
+    assert [c.label for c in problem.candidates] == [f"{p.label} + {key}" for p in paths for key in ("lf", "we", "gas_er")]
 
 
 @pytest.mark.parametrize("objective", ["max_profit", "min_emissions", "max_circularity"])
