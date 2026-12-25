@@ -53,7 +53,7 @@ def _dissolves_every_polymer(
 ) -> Optional[dict[str, dict[str, Any]]]:
     """Each polymer's stored solubility when all of them reach the minimum at this temperature, else None."""
     evidence = {polymer: thermo.get_solubility_result(polymer, solvent, temperature) for polymer in polymers}
-    if all(result.get("available") and float(result["solubility_pct"]) >= minimum_wt_pct for result in evidence.values()):
+    if all(item.get("available") and float(item["solubility_pct"]) >= minimum_wt_pct for item in evidence.values()):
         return evidence
     return None
 
@@ -92,9 +92,9 @@ def _threshold_crossing(
         low_t, low_value = numeric[index - 1]
         high_t, high_value = numeric[index]
         if low_value < threshold <= high_value:
-            # The crossing lies between two stored nodes; a temperature between them is an interpolation the grid
-            # cannot back (LDPE in toluene read 61.16 °C, where no state exists). Report the first node below the
-            # threshold on cooling, where the polymer has precipitated, and the bracket (review finding A04-R1).
+            # The crossing lies between two stored nodes, and a temperature between them is an interpolation the grid
+            # cannot back. Report the first node below the threshold on cooling, where the polymer has precipitated,
+            # and the bracket.
             return {
                 "temperature_c": low_t,
                 "bracket_c": [low_t, high_t],
@@ -476,7 +476,8 @@ def screen_precipitation_order(
             "Use a positive precipitation proxy below the dissolution threshold and nonnegative ordering and recovery windows.",
         )
     available_solvents = thermo.get_available_solvents()
-    requested_solvents, unknown_solvents = _grid_solvents([str(item) for item in solvents or sorted(available_solvents)])
+    requested_solvents, unknown_solvents = _grid_solvents(
+        [str(item) for item in solvents or sorted(available_solvents)])
     if unknown_solvents:
         raise _unknown_solvents(unknown_solvents[:1])
     _require_solvents_in_scope(requested_solvents)

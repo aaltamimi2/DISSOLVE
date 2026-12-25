@@ -1,4 +1,4 @@
-"""Adaptive multi-stage separation capability and its isolated specialist."""
+"""Plan a route that takes a mixed feed apart, one polymer at a time."""
 
 from __future__ import annotations
 
@@ -223,9 +223,8 @@ def _min_stage_g_score(steps: Any) -> float | None:
 
 
 def route_step_summary(route: dict[str, Any]) -> dict[str, Any]:
-    """Each step in order with its temperature, and whether any step's value sits on the 100 wt% ceiling. A route
-    ranking named only the peak temperature, so four of five routes were given without step temperatures, and an
-    answer that had said every route depends on a capped value stopped saying it."""
+    """Each step in order with its temperature, and whether any step's value sits on the 100 wt% ceiling. With
+    only a peak temperature per route, answers left out the step temperatures and the capped values."""
     steps = [item for item in route.get("steps") or [] if isinstance(item, dict)]
     return {
         "route_steps": [{

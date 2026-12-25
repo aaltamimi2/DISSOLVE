@@ -1,4 +1,9 @@
-"""Read the safety headings of a PubChem compound record, fetched live or kept from a pull."""
+"""Read the safety headings of a PubChem compound record, fetched live or kept from a pull.
+
+The snapshot builder (safety_snapshot.py) and the live cards share these readers, so a value means the same thing
+whichever way it arrived. Each string keeps the source PubChem names for it, so a value can be checked against the other
+sources.
+"""
 
 from __future__ import annotations
 
@@ -91,13 +96,6 @@ def _strings(node: Any) -> list[str]:
         for value in node:
             values.extend(_strings(value))
     return list(dict.fromkeys(re.sub(r"\s+", " ", value).strip() for value in values if value))
-
-
-# --- PubChem heading readers. The snapshot builder (safety_snapshot.py) and live cards share them, so a value means
-# the same thing whichever way it arrived. Each string keeps the source PubChem names for it, so a value can be
-# checked against the other sources. Fixed 2026-09-25 after an audit of all 987 snapshot solvents: a hyphen was read
-# as a minus sign ("95-96 °F" became -96 °F), the lowest value of every source was kept even when only one source
-# said it, and vapour-pressure and exposure-limit formats were missed.
 
 
 def _source_strings(payload: Any) -> list[tuple[str, str]]:
@@ -209,7 +207,7 @@ def _flash_point_reading(pairs: list[tuple[str, str]], tolerance_c: float = 3.0)
     One value per (source, string, method), a range giving its lower end. Class-definition text is set aside, and
     bounds ("above 200 °F") count only when nothing else exists. With no plain value, text saying the solvent does
     not burn makes it non-flammable (the CHEM21 guide scores that safety 1); a flammable gas or an explosive is named
-    as such. Scored on the CHEM21 guide's 62 published flash points: 59 in the right band (54 before the fix).
+    as such. Scored on the CHEM21 guide's 62 published flash points: 59 in the right band.
 
     A lower closed-cup value then replaces that reading, never a higher one, when ICSC or NIOSH gives it or a second
     source confirms it within 3 °C: open-cup values run high (acetonitrile read 5.6 °C from four open-cup sources

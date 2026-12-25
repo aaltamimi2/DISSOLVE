@@ -5,12 +5,12 @@
 
 RAW holds one JSON line per compound: {cid, solvent_name, cas_number, headings: {heading: {ok, failure_class,
 attempts, payload}}}. The pull of 987 solvents taken 2026-08-28 is ~/dissolve-v12-audit/safety/_pull_checkpoint.v2.jsonl
-(38 MB, kept out of the repo). Every field is read by safety._pubchem_fields, the readers live safety cards use, so
-a snapshot value and a live value mean the same thing.
+(38 MB, kept out of the repo). Every field is read by pubchem_readers._pubchem_fields, as in the live
+safety cards, so a snapshot value and a live value mean the same thing.
 
 The build adds the peroxide-former table (data/peroxide_formers.v1.json) and each solvent's CHEM21 Safety, Health
 and Environment scores, computed once here so answers read them instead of recomputing them. `check` applies the
-gates an audit of every field asked for on 2026-09-25 and exits non-zero when one fails.
+release gates and exits non-zero when one fails.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ EU_CLASSIFICATION = Path(str(files("dissolve").joinpath("data/eu_classification.
 # classification found" (in ECHA, but no usable entry) the status is withheld, so the untested default applies.
 _REACH_RULE_BASES = frozenset({"EU classification", "not classified in the EU"})
 CHEM21_GUIDE = Path(str(files("dissolve").joinpath("data/chem21_guide.v1.json")))
-MIN_GUIDE_FLASH_BANDS = 59  # of the guide's 62 numeric flash points; the audit's rule scored 59 (v2 stored 54)
+MIN_GUIDE_FLASH_BANDS = 59  # of the guide's 62 numeric flash points
 THERMODYNAMICS = Path(str(files("dissolve").joinpath("data/thermodynamics.duckdb")))
 FLAMMABILITY_CODES = frozenset({"H220", "H221", "H222", "H223", "H224", "H225", "H226", "H228", "H241", "H242",
                                 "H250", "H251", "H252", "H260", "H261"})
@@ -221,6 +221,8 @@ def build(raw: Path, out: Path, fetched_at_utc: str) -> str:
             [row["cas"], row["name"], json.dumps(row["pubchem_cids"]), row["peroxide_class"], row["class_basis"],
              row["vumc"], row["prudent_practices_2011"], row["illinois_drs"], row["class_entry_rules"],
              row["eu_euh019"], row["lists_disagree"], row["structural_alert"], row["confidence"], row["evidence"]])
+    # These texts are part of the content digest, so the function names in them stay as the snapshot was built with; the
+    # functions are in pubchem_readers.py and chem21.py now.
     metadata = {
         "schema": "dissolve.pubchem-safety-snapshot.v3",
         "fetched_at_utc": fetched_at_utc,

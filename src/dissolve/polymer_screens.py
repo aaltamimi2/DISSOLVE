@@ -297,9 +297,8 @@ def _rank_screen_candidates(
     default_shortlist: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Sort and annotate one candidate population without changing its scope (order: _screen_order). 100 wt%
-    ceilings keep their places, and as many of the next resolved rows that meet the threshold follow them: five
-    ceilings used to fill the shortlist, and the answer then had no resolved value to lead with (the prompt shows a
-    capped option after the resolved ones; review finding A03-R2)."""
+    ceilings keep their places, and as many of the next resolved rows that meet the threshold follow them, so that the
+    answer has a resolved value to lead with (the prompt shows a capped option after the resolved ones)."""
     ranked_all = sorted(candidates, key=_screen_order)
     ranked = ranked_all[:limit]
     ceilings = sum(1 for item in ranked if item.get("is_clipped") is True)
@@ -795,7 +794,7 @@ def screen_polymer_separation(
 
     Choose this for broad solvent discovery, or for one/many-polymer
     dissolution selectivity over a temperature range.  Omit ``top_k`` to keep
-    the historical shortlist (5 solvents for one polymer, 3 per target
+    the default shortlist (5 solvents for one polymer, 3 per target
     otherwise).  An explicit value is honoured in the raw payload; the compact
     may show fewer and then sets ``ranked_candidates_truncated`` and
     ``ranked_candidates_total``.

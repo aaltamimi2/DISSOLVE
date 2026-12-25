@@ -1,4 +1,4 @@
-"""Merged solvent-safety tools, terminal artifacts, and isolated specialist."""
+"""A solvent's safety data: the stored sources, the profile built from them, the cards and the comparison."""
 
 from __future__ import annotations
 
@@ -26,9 +26,8 @@ from .session import candidate_evidence, current_tool_session, resolve_candidate
 _ASSET = Path(str(files("dissolve").joinpath("data/safety.duckdb")))
 _ASSET_SHA256 = "88ce0d09ac28de17045702a8a283de6610b5fe1ab33aa5f90bf6e98edfd75a74"
 _LOCAL = threading.local()
-# v3 (2026-09-25, rebuilt 2026-09-26): the same 2026-08-28 PubChem pull with the corrected readers, the peroxide-former
-# table, stored CHEM21 scores, and the EU classification v2 (every lead-registrant record for the substance itself)
-# plus the lower-only closed-cup flash point (python -m dissolve.safety_snapshot build). Its content digest is
+# The PubChem pull of 2026-08-28 with the peroxide-former table, the EU classification v2 and stored CHEM21 scores,
+# built by python -m dissolve.safety_snapshot build. Its content digest is
 # ebc5303cddbf2c7ce8a152a4ad530c8345be7265485fd8b7ceb5cdee103f3303.
 _SNAPSHOT_SHA256 = (
     "320a77f59c33ea5cc2b50be2d9308382bab404c40c9eae981a1ef438207a930f"
@@ -73,9 +72,6 @@ def _refuse_snapshot(tool: str, error: SafetySnapshotRefuse) -> str:
     return tool_error(
         tool, error.message, error_code=error.error_code, **error.data,
     )
-
-
-# Preserve source positions for the remaining identity-ratcheted regex sites.
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -195,7 +191,7 @@ def _gscore(name: str, cas_number: str = "") -> dict[str, Any]:
 
 # Published GreenSolventDB rows (green_solvent.source_row) for grid solvents that the name/CAS lookup cannot find:
 # the source lists them under another name, or with a CAS field that is wrong or was converted to a date. Each row's
-# structure was checked against the grid entry's COSMO geometry (2026-12-01). The pins apply only where the lookup
+# structure was checked against the grid entry's COSMO geometry. The pins apply only where the lookup
 # finds nothing, so no score it finds is ever replaced.
 _REVIEWED_GSCORE_ROWS: dict[str, tuple[int, str]] = {
     "n-hexadecane": (5710, "published as n-Hexadecane; its CAS field (15716-08-2) belongs to hexadecane-d34"),
@@ -714,9 +710,8 @@ def _row(profile: dict[str, Any]) -> dict[str, Any]:
         "ghs_pictograms_without_retained_statement": (
             pictograms_without_statement
         ),
-        # Collection is already bounded at the PubChem adapter.  Do not create
-        # three contradictory safety cards by slicing those bounded facts again
-        # in reporter/insertion order: that order is not hazard importance.
+        # The PubChem readers already bound these lists. Cutting them again would drop entries in the order the sources
+        # list them, which says nothing about how severe they are.
         "key_hazard_statements": hazard_statements,
         "occupational_exposure_limits": list(
             profile.get("occupational_exposure_limits", []),
@@ -970,11 +965,8 @@ def _model_row(row: dict[str, Any]) -> dict[str, Any]:
     compact = dict(row)
     compact.pop("provenance", None)
     compact["source_families"] = _model_source_families(row)
-    # Hazard statements and toxicity values are already collection-bounded.
-    # Preserve them in full; first-seen PubChem order is reporter frequency,
-    # not severity.  Biodegradation is a different evidence class, so keep its
-    # historical display bound with explicit cardinality instead of reusing a
-    # hazard policy for it.
+    # Hazard statements and toxicity values stay in full: PubChem's order is how often a source reports them, not how
+    # severe they are. Biodegradation notes are not hazards, so two are shown and the total is named.
     compact["key_hazard_statements"] = [
         str(value) for value in compact.get("key_hazard_statements", [])
     ]

@@ -398,9 +398,8 @@ def screen_cool_then_reheat_getter(
     polymer, named solvent, and three explicit setpoints.  The canonical
     octane/LDPE/PP reference may omit its three setpoints and getter
     disposition; a catalog search and every other identity must state all
-    four explicitly.  Returned capacities come from the centralized D3
-    grid-first thermodynamic seam and do not prove cloud points, phase
-    fractions, recovery, purity, or a mass balance.
+    four explicitly.  Returned capacities are stored grid values and do not
+    prove cloud points, phase fractions, recovery, purity, or a mass balance.
     """
     supplied = _Cycle(
         recovered_polymer, sacrificial_getter_polymer, getter_disposition, solvent,

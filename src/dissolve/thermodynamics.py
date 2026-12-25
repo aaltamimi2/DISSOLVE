@@ -1,4 +1,7 @@
-"""Compact, deterministic thermodynamic kernel for DISSOLVE."""
+"""Stored solubility values, polymer and solvent names, solvent properties, and the boiling-point rule.
+
+Lookup only: a solubility exists at a stored grid node, or it is refused.
+"""
 
 from __future__ import annotations
 
@@ -59,7 +62,7 @@ POLYMER_IDENTITIES: dict[str, dict[str, tuple[str, ...] | str]] = {
     "PC": {"aliases": ("polycarbonate",)},
     "PE": {
         "aliases": ("polyethylene",),
-        # Owner rule (2026-09-23): PE means LDPE across the whole agent unless the user names HDPE.
+        # PE means LDPE across the whole agent unless the user names HDPE.
         "thermodynamic_members": ("LDPE",),
         "point_default": "LDPE",
     },
@@ -95,9 +98,9 @@ POLYMER_IDENTITIES: dict[str, dict[str, tuple[str, ...] | str]] = {
     "POLYURETHANES": {
         # The grid stores one polyurethane row, labelled PU, with 78 solvents
         # against the other polymers' 990. Registering PU as this family's one
-        # represented member keeps the family framing v11 chose while making the
-        # stored values reachable; a PU answer is a thinner claim than an LDPE
-        # answer and the coverage field says so.
+        # represented member keeps the family framing while making the stored
+        # values reachable; a PU answer is a thinner claim than an LDPE answer
+        # and the coverage field says so.
         "aliases": ("polyurethane", "polyurethanes", "PU family", "PU"),
         "thermodynamic_members": ("PU",),
         "identity_kind": "family", "hsp_family": "polyurethanes",
@@ -151,13 +154,13 @@ POLYMER_ALIASES = {
     for identity in POLYMER_IDENTITIES
     for alias in _identity_aliases(identity)
 }
-# Source-system labels that identify an existing grid solvent but are not
-# present in the V12-0 alias table. This label is used by the committed Zhou
-# workbook and by the legacy GSK/BioSTEAM registry for methyl ethyl ketone.
+# Source labels that identify a grid solvent but are not in the alias table: the Zhou workbook and the GSK/BioSTEAM
+# registry use this one for methyl ethyl ketone.
 SOURCE_SOLVENT_ALIASES = {"2-butanone": "butanone"}
 
 _ASSET = Path(str(files("dissolve").joinpath("data/thermodynamics.duckdb")))
-# 2026-12-01: dimethylmethylphosphonate's CAS corrected (765-79-6 -> 756-79-6); see thermodynamic_metadata.
+# The asset carries one corrected CAS number, dimethylmethylphosphonate's (756-79-6, not 765-79-6); see its
+# thermodynamic_metadata table.
 _ASSET_SHA256 = "02a2f6ec8aa6845bf6016ee8e85f4f60120243e08352b0bd076990d37f366b69"
 _LOCAL = threading.local()
 _QUERY_SOLVENT_SCOPE: ContextVar[tuple[str, str] | None] = ContextVar(
@@ -262,13 +265,8 @@ def _resolve_registered_composite_identity(
 
 @lru_cache(maxsize=1)
 def _usable_grid_pairs() -> frozenset[tuple[str, str]]:
-    """Pairs holding at least one valid stored value. This is the roster.
-
-    v12: what the system says it has is what the grid actually holds. v11
-    derived both rosters from ``solubility_coefficients``, so measured grid
-    pairs missing from that table were invisible — which is why PU and 205
-    solvents could not be reached.
-    """
+    """Pairs holding at least one valid stored value: what the system says it has is what the grid holds. (The table
+    solubility_coefficients names fewer solvents and lacks PU.)"""
     return frozenset(
         pair for pair, record in _grid_pairs().items()
         if record["valid_points"]
@@ -613,7 +611,7 @@ def _solvent_rows() -> dict[str, int]:
 def _solubility_table(polymer: str) -> Any:
     """One stored polymer's values as a read-only numpy array: a row per catalog solvent, a column per grid node, NaN
     where the grid holds no usable value. A screen of the whole catalog reads this instead of one record per cell."""
-    import numpy as np
+    import numpy as np  # inside the functions that need it: it would slow every start of the program
 
     rows = _solvent_rows()
     columns = {node: column for column, node in enumerate(_grid_nodes())}
@@ -652,19 +650,9 @@ def _nearest_nodes(temperature: float) -> list[float]:
 
 
 def _temperature_grid(start: float, end: float, step: float, strict: bool = False) -> list[float]:
-    """Return the stored grid nodes inside the requested bounds. Every range sweep goes through here.
-
-    v12: a sweep may only visit temperatures the grid holds. v11 anchored the
-    sweep to ``start`` and stepped from there, so a bound one degree off a node
-    produced a list of temperatures with no stored value — every point
-    interpolated. With interpolation gone those points return nothing, and a
-    screen that evaluated nothing reported "no candidate qualified" rather than
-    "nothing was evaluable".
-
-    Snapping is inward only: every temperature returned is a node with a stored
-    value, and none lies outside the requested bounds. An empty result is the
-    caller's cue to refuse, which every call site already does.
-    """
+    """The stored grid nodes inside the requested bounds, the only temperatures a sweep may visit; every sweep goes
+    through here. Stepping from the bound itself would land between nodes, where nothing is stored, and a screen that
+    evaluated nothing would read as "no candidate qualified". An empty result is the caller's cue to refuse."""
     if end < start:
         return []
     lower, upper = float(start), float(end)
@@ -897,7 +885,7 @@ def get_boiling_point(solvent: str) -> Optional[float]:
     return _property(solvent, "boiling_point_c")
 
 
-# --- tools: Model-selectable deterministic thermodynamic tools.
+# --- the boiling-point rule, shared by every screen
 
 
 def _atmospheric_exclusion_counts() -> dict[str, int]:
@@ -975,9 +963,8 @@ def _atmospheric_filter_policy_name(
 
 
 def pressure_basis(require_atmospheric: Optional[bool]) -> str:
-    """Say in words which pressure a result assumed. require_atmospheric is echoed as sent, and an echoed null (the
-    1 atm default) was read by agents as 'pressure allowed' (2026-10-15 benchmark: 4 of 6 failed answers to one
-    question said pressure was allowed while every condition above a boiling point had been excluded)."""
+    """Say in words which pressure a result assumed. require_atmospheric is echoed as sent, and agents read an
+    echoed null (the 1 atm default) as 'pressure allowed'."""
     if require_atmospheric is False:
         return ("Pressure allowed: conditions at or above a solvent's normal boiling point were kept "
                 "(liquid under pressure).")

@@ -346,7 +346,8 @@ def screen_green_solvent_candidates(
         raise _InputError("invalid_feed", "At least one feed polymer is required.")
     if target_polymer is None:  # one polymer is its own target; several need it named
         if len(feed_polymers) > 1:
-            raise _InputError("invalid_input", "Name the target_polymer to dissolve when there are several feed polymers.")
+            raise _InputError(
+                "invalid_input", "Name the target_polymer to dissolve when there are several feed polymers.")
         target_polymer = str(feed_polymers[0])
     polymers, unsupported = _grid_polymers([str(supplied) for supplied in feed_polymers])
     _require_point_polymer(target_polymer, "target_polymer")
@@ -463,7 +464,8 @@ def screen_green_solvent_candidates(
         best_result_is_weak=not ranked,
         provenance={
             "thermodynamics": "thermodynamics.duckdb",
-            "g_score_sources": "; ".join(sorted({str(row["g_score_source"]) for row in eligible if row["g_score_source"]})),
+            "g_score_sources": "; ".join(
+                sorted({str(row["g_score_source"]) for row in eligible if row["g_score_source"]})),
         },
         solvent_catalog_provenance=thermo.get_solvent_catalog_provenance(),
         artifact={
@@ -486,7 +488,7 @@ _COMPARED_FIELDS = (
 
 
 class _GScoreRule:
-    """Replace the stage with the worst safety screen by the comparable solvent with the highest G-score above its own."""
+    """Replace the stage with the worst safety screen by the comparable solvent of the highest G-score above its own."""
 
     aim = "higher sourced G-score"
     worst_stage_basis = {
