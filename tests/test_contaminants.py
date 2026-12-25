@@ -2994,6 +2994,39 @@ def test_a_failed_job_never_reads_as_successful(tmp_path, kind, error, error_cod
         assert seen["error_code"] == error_code.format(kind)
 
 
+_STAND_IN_ORCA = """import pathlib, re, sys
+name = sys.argv[1]
+text = pathlib.Path(name).read_text()
+if "COSMORS" in text:
+    pathlib.Path(name.replace(".inp", ".solute.orcacosmo")).write_text("a surface\\n")
+else:
+    atoms = re.search(r"\\* xyz 0 1\\n(.*?)\\*", text, re.S).group(1)
+    print("CARTESIAN COORDINATES (ANGSTROEM)\\n" + "-" * 33 + "\\n" + atoms)
+    print("FINAL SINGLE POINT ENERGY      -154.700000000000")
+    print({ending!r})
+"""
+
+
+@pytest.mark.parametrize("ending, converged", [
+    ("***        THE OPTIMIZATION HAS CONVERGED     ***", True),
+    ("The optimization did not converge but reached the maximum number of optimization cycles.", False),
+])
+def test_a_geometry_that_did_not_converge_gives_no_surface(tmp_path, monkeypatch, obabel, ending, converged):
+    """The whole job with a stand-in ORCA that exits 0 either way."""
+    orca = tmp_path / "orca"
+    orca.write_text(f"#!{sys.executable}\n" + _STAND_IN_ORCA.format(ending=ending))
+    orca.chmod(0o755)
+    monkeypatch.setenv("ORCA_BIN", str(orca))
+    artifacts, jobs = tmp_path / "surfaces", tmp_path / "jobs"
+    record = cl.submit_solute_dft_job("CCO", jobs_dir=jobs, artifacts_dir=artifacts, background=False)
+    assert record["status"] == ("done" if converged else "failed"), record["error"]
+    assert record["success"] is converged
+    assert bool(cl.orca_solute_cosmo_path(record["inchikey"], artifacts_dir=artifacts)) is converged
+    if not converged:
+        assert record["error_code"] == "solute_dft_failed"
+        assert "ORCA optimisation did not converge" in record["error"]
+
+
 def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path, monkeypatch):
     slots = tmp_path / "slots"
     waiting = threading.Event()

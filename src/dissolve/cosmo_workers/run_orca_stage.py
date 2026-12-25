@@ -80,8 +80,9 @@ def main() -> int:
         return 1
 
     text = opt_out.read_text(errors="ignore")
-    if not cl.orca_converged(text):
-        print("    WARNING: optimisation did not report convergence", file=sys.stderr)
+    if not cl.orca_converged(text):  # an exit code of 0 does not say so
+        print("    ORCA optimisation did not converge", file=sys.stderr)
+        return 1
     optimised = cl.parse_orca_optimised_geometry(text)
     xyz_out = cl.write_xyz(optimised, work / f"{args.tag}.opt.xyz", comment=f"{args.tag} optimised")
     print(f"    energy {cl.parse_orca_final_energy(text):.9f} Eh")
