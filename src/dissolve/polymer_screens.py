@@ -139,13 +139,14 @@ class _DirectionGrid:
         self.target_values = target_values = _solubility_values(target, solvents, temperatures)
         self.off_target_values = [_solubility_values(polymer, solvents, temperatures) for polymer in self.others]
 
-        stored = target_values > 0  # False for NaN: no usable value there
+        target_stored = stored = target_values > 0  # False for NaN: no usable value there
         for values in self.off_target_values:
             stored = stored & ~np.isnan(values)
         self.screened_conditions = int(stored.sum())
         boiling_points = np.array([[math.nan if (value := get_boiling_point(solvent)) is None else value]
                                    for solvent in solvents]).reshape(-1, 1)
         self.exclusions = _atmospheric_exclusion_counts()
+        self.exclusions["excluded_for_missing_retained_value"] = int((target_stored & ~stored).sum())
         allowed = stored
         for reason, excluded in (
             ("excluded_for_missing_boiling_point", np.isnan(boiling_points)),

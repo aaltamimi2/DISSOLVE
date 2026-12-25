@@ -261,6 +261,11 @@ def _green_candidate(
     if exclusion is not None:
         left_out[exclusion].add(solvent)
         return None
+    if thermo.has_solubility_pair(request.target, solvent_key) and not all(
+        thermo.has_solubility_pair(polymer, solvent_key) for polymer in request.retained
+    ):
+        atmospheric_exclusions["excluded_for_missing_retained_value"] += 1
+        return None
     boiling = thermo.get_boiling_point(solvent_key)
     temperature = None
     excluded = _excluded_at_every_temperature(temperatures, boiling, request.require_atmospheric)

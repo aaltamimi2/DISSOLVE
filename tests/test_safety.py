@@ -385,8 +385,9 @@ _SUBSTITUTION_IDENT_QUERY = dict(
 # (max_retained_pct, default 3 wt%): this query's candidates and recommendation are unchanged; the payload gains the
 # limit and its words in selection_basis, and with max_retained_pct=None it hashes to the previous pin.
 # Re-pinned 2026-10-15 (explore branch) for pressure_basis, as above.
+# 27 conditions without a stored PP value are counted as excluded_for_missing_retained_value.
 _SUBSTITUTION_IDENT_SHA256 = (
-    "c5ebc1ddc1a4b9caef5b8d1087e3209197a53bf54c7e01d074930f418cb79a6f"
+    "829d86c17bc4ed9efbfc03319f7ca391717e0c990a96847b05b2526b64e092c2"
 )
 
 

@@ -15,7 +15,7 @@ from guards import forbid_live_tea as _forbid_live
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, analysis, tea, tea_ranking
-from dissolve import polymer_screens, thermodynamics as thermo
+from dissolve import green_screens, polymer_screens, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -957,3 +957,13 @@ def test_every_catalog_solvent_has_its_own_published_name():
     """A screen publishes one row per solvent, and rows with equal scores are ordered by this name."""
     names = [thermo.canonical_solvent_name(solvent).casefold() for solvent in thermo._available_solvents()]
     assert len(set(names)) == len(names)
+
+
+def test_a_solvent_without_a_value_for_a_retained_polymer_is_counted():
+    # PU has stored values in 78 of the 990 solvents, LDPE in all of them at all 28 temperatures.
+    data = _data(polymer_screens.screen_polymer_separation(feed_polymers=["LDPE", "PU"], target_polymers=["LDPE"]))
+    assert data["screened_conditions"] == 1947
+    assert data["excluded_for_missing_retained_value"] == 990 * 28 - 1947
+    green = _data(green_screens.screen_green_solvent_candidates(feed_polymers=["LDPE", "PU"], target_polymer="LDPE"))
+    assert green["excluded_for_missing_retained_value"] == 349  # of the solvents green enough, a count of solvents
+    assert green["excluded_no_qualifying_condition_count"] == 3
