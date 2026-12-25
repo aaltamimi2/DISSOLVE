@@ -1544,6 +1544,14 @@ def test_polymer_solvent_t_as_process_config_is_still_incomplete():
 KEY = "max_stage_specific_volume_l_per_kg"
 
 
+@pytest.fixture(autouse=True)
+def _fresh_density_table():
+    """No test sees the density table that another test loaded, perhaps under a planted digest."""
+    tea._density_table.cache_clear()
+    yield
+    tea._density_table.cache_clear()
+
+
 def _data_specific_volume_rerank(raw):
     return parse_tool_result(raw)["data"]
 
@@ -1556,7 +1564,6 @@ def test_objective_registered_lower_is_better_and_alias_resolves():
 
 
 def test_table_loads_and_digest_is_checked_not_trusted(monkeypatch):
-    tea._density_table.cache_clear()
     table = tea._density_table()
     assert table["digest"] == tea._DENSITY_TABLE_CONTENT_DIGEST
     assert table["by_key"]["toluene"]["rho_effective_kg_m3"] == pytest.approx(862.3, abs=1.0)
@@ -1566,11 +1573,9 @@ def test_table_loads_and_digest_is_checked_not_trusted(monkeypatch):
     with pytest.raises(tea.DensityTableRefuse) as err:
         tea._density_table()
     assert err.value.error_code == "density_table_digest_mismatch"
-    tea._density_table.cache_clear()
 
 
 def test_aggregator_takes_worst_stage_and_refuses_unsupported_solvents():
-    tea._density_table.cache_clear()
     v_tol = tea._planner_route_metric({"steps": [{"solvent": "toluene"}]}, KEY)
     v_ccl4 = tea._planner_route_metric({"steps": [{"solvent": "ccl4"}]}, KEY)
     assert v_ccl4 == pytest.approx(1000 / 1583.7, rel=1e-3)
@@ -1584,7 +1589,6 @@ def test_aggregator_takes_worst_stage_and_refuses_unsupported_solvents():
 
 def test_unsupported_route_sorts_last_and_is_listed():
     """MUST-FIRE: without the None-sorts-last contract a solid-only route would lead."""
-    tea._density_table.cache_clear()
     routes = [
         {"rank": 1, "steps": [{"solvent": "naphthalene"}]},   # solid at 25 C -> None
         {"rank": 2, "steps": [{"solvent": "toluene"}]},
@@ -1601,7 +1605,6 @@ def test_unsupported_route_sorts_last_and_is_listed():
 
 
 def test_live_sort_stamps_proxy_disclosure_and_still_refuses_economics():
-    tea._density_table.cache_clear()
     session = new_session()
     with bind_tool_session(session):
         plan = _data_specific_volume_rerank(separation.plan_multistage_separation(

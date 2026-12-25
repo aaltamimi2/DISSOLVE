@@ -12,12 +12,24 @@ import standin_tea
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
-FEED = wp.Feed(8000.0, {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1})
+FRACTIONS = {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}
+REQUEST = {"feed_mass_fractions": FRACTIONS, "feed_tonnes_per_year": 8000}
+FEED = wp.Feed(8000.0, FRACTIONS)
 ROW = {
     "tci_usd": 46_000_000.0, "aoc_usd_per_yr": 1_200_000.0, "gwp_kg_co2e_per_kg": 0.5, "total_energy_mj_per_kg": 5.0,
     "water_consumed_m3_per_yr": 1000.0, "water_circulated_m3_per_yr": 80_000.0, "waste_generated_kg_per_yr": 12_000.0,
     "finance_interest": 0.08, "finance_years": 10.0, "engine_mode": "live",
 }
+
+
+@pytest.fixture(autouse=True)
+def _nothing_simulated_yet():
+    """Washes and shredders already simulated in this session are kept in the module: a test starts with none."""
+    dl.clear_stage_rows()
+    dl.clear_shredder_rows()
+    yield
+    dl.clear_stage_rows()
+    dl.clear_shredder_rows()
 
 
 def _spec(polymer="LDPE", solvent="p-Xylene", removed=frozenset(), mass_in=8000.0, percent=60.0, plant=None):
@@ -158,8 +170,7 @@ def _stub_table(pending=False):
 
 def _call(monkeypatch, table, **kwargs):
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: table)
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
-    return json.loads(tool.optimize_waste_pathway(**{**base, **kwargs}))
+    return json.loads(tool.optimize_waste_pathway(**{**REQUEST, **kwargs}))
 
 
 def test_the_tool_stops_and_asks_before_simulating(monkeypatch):
@@ -187,9 +198,8 @@ def test_a_deployment_limit_refuses_a_request_that_needs_more_live_simulations(m
 
     monkeypatch.setenv(dl.LIVE_RUN_LIMIT_ENV, "2")
     monkeypatch.setattr(dl, "build_stage_table", build)
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
     for confirm in (None, True):
-        out = json.loads(tool.optimize_waste_pathway(**base, confirm_live_tea=confirm))["data"]
+        out = json.loads(tool.optimize_waste_pathway(**REQUEST, confirm_live_tea=confirm))["data"]
         assert out["error_code"] == "live_tea_run_limit" and out["simulations_needed"] == 3 and out["simulations_allowed"] == 2
         assert "at most 2 per request" in out["error"] and "local DISSOLVE install" in out["error"]
     assert builds == [False, False]  # the washes were only counted, never simulated
@@ -204,10 +214,9 @@ def test_within_the_deployment_limit_the_tool_asks_and_then_simulates(monkeypatc
 
     monkeypatch.setenv(dl.LIVE_RUN_LIMIT_ENV, "2")
     monkeypatch.setattr(dl, "build_stage_table", build)
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
-    asked = json.loads(tool.optimize_waste_pathway(**base))["data"]
+    asked = json.loads(tool.optimize_waste_pathway(**REQUEST))["data"]
     assert asked["error_code"] == "live_tea_cost_confirmation_required"
-    done = json.loads(tool.optimize_waste_pathway(**base, confirm_live_tea=True))["data"]
+    done = json.loads(tool.optimize_waste_pathway(**REQUEST, confirm_live_tea=True))["data"]
     assert done["success"] is True and builds == [False, False, True]
 
 
@@ -311,7 +320,6 @@ def test_costable_solvents_follow_the_active_solvent_scope(monkeypatch):
 
 
 def test_the_same_wash_is_simulated_once_per_session(monkeypatch):
-    dl.clear_stage_rows()
     calls = []
 
     def fake_evaluate(**kwargs):
@@ -325,7 +333,6 @@ def test_the_same_wash_is_simulated_once_per_session(monkeypatch):
     assert calls == ["Ethylene glycol"] and second == {**first, "session_reused": True} and "session_reused" not in first
     dl.run_stage(_spec("EVOH", "Ethylene glycol", mass_in=8000.0, percent=10.0, plant=20_000.0), confirm_live_tea=True)
     assert len(calls) == 2  # a different plant is a different simulation
-    dl.clear_stage_rows()
 
 
 def test_caller_supplied_circularity_bounds_fix_the_scale(monkeypatch):
@@ -349,10 +356,9 @@ def test_the_agent_receives_the_pathway_not_a_refusal(monkeypatch):
     """The harness refuses a result over 8 KB that has no primary row list; this tool's must reach the model."""
     from dissolve.session import bind_tool_session
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: _stub_table())
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
     with bind_tool_session({}):
-        optimum = agent.dispatch("optimize_waste_pathway", **base)
-        front = agent.dispatch("optimize_waste_pathway", pareto="emissions_vs_profit", **base)
+        optimum = agent.dispatch("optimize_waste_pathway", **REQUEST)
+        front = agent.dispatch("optimize_waste_pathway", pareto="emissions_vs_profit", **REQUEST)
     assert optimum["available"] is True and optimum["source_basis"] == "tea_live"
     data = optimum["data"]
     assert data["selected"]["pathway"].startswith("EVOH/Ethylene glycol")
@@ -445,9 +451,7 @@ def test_the_tool_refuses_a_price_for_a_polymer_not_in_the_feed_and_a_too_small_
     out = _call(monkeypatch, _stub_table(), polymer_prices_usd_per_t={"PVC": 100})
     assert out["data"]["success"] is False and out["data"]["error_code"] == "invalid_input"
     monkeypatch.undo()
-    real = json.loads(tool.optimize_waste_pathway(
-        feed_mass_fractions={"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, feed_tonnes_per_year=8000,
-        shared_plant_capacity_mt_per_yr=1000))
+    real = json.loads(tool.optimize_waste_pathway(**REQUEST, shared_plant_capacity_mt_per_yr=1000))
     assert real["data"]["error_code"] == "invalid_input" and "at least as large" in real["data"]["error"]
 
 
@@ -476,10 +480,9 @@ def test_inputs_are_validated_before_the_user_is_asked_to_confirm_simulations(mo
     """A typo must not cost minutes of simulation before it is reported."""
     calls = []
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: calls.append(1) or _stub_table(pending=True))
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
     for bad in ({"polymer_prices_usd_per_t": {"PVC": 900}}, {"downstream_distances_mile": {"airport": 5}},
                 {"circularity_upper_bounds": {"energy_mj": 1.0}}):
-        out = json.loads(tool.optimize_waste_pathway(**base, **bad))
+        out = json.loads(tool.optimize_waste_pathway(**REQUEST, **bad))
         assert out["data"]["error_code"] == "invalid_input", bad
     assert calls == []  # no screening or simulation was even set up
 
@@ -500,12 +503,11 @@ def test_a_single_polymer_feed_says_there_is_nothing_to_separate(monkeypatch):
 def test_solvent_names_are_matched_in_any_common_spelling_and_unmatched_ones_are_reported(monkeypatch):
     seen = {}
     monkeypatch.setattr(dl, "build_stage_table", lambda feed, **k: seen.setdefault("pool", k["solvents"]) and _stub_table())
-    base = {"feed_mass_fractions": {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}, "feed_tonnes_per_year": 8000}
-    out = json.loads(tool.optimize_waste_pathway(**base, solvents=["toluene", "ethylene glycol", "Xylene", "unobtainium acid"]))["data"]
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, solvents=["toluene", "ethylene glycol", "Xylene", "unobtainium acid"]))["data"]
     resolved = {dl.thermodynamics.resolve_solvent(n) for n in seen["pool"]}
     assert resolved == {dl.thermodynamics.resolve_solvent(n) for n in ("toluene", "ethylene glycol", "xylene")}
     assert any("'unobtainium acid' is not recognized" in w for w in out["warnings"])
-    gone = json.loads(tool.optimize_waste_pathway(**base, solvents=["tetrachloroethylene"]))["data"]
+    gone = json.loads(tool.optimize_waste_pathway(**REQUEST, solvents=["tetrachloroethylene"]))["data"]
     assert gone["error_code"] == "no_costable_solvents" and gone["notes"]
 
 
@@ -865,7 +867,6 @@ def test_a_screen_reports_how_it_narrowed_the_solvent_pool(monkeypatch):
 
 
 def test_the_stage_table_logs_each_screen_and_marks_reused_washes(monkeypatch):
-    dl.clear_stage_rows()
     screens = {120.0: [_row("ethylene glycol", 12.0, 1.0), _row("toluene", 30.0, 2.0)]}
     monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(screens))
     monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
@@ -880,7 +881,6 @@ def test_the_stage_table_logs_each_screen_and_marks_reused_washes(monkeypatch):
     assert again.session_reused == set(again.stages) and len(again.stages) == len(first.stages)  # nothing simulated again
     log = {(x["polymer"], tuple(x["removed_before"])): x for x in again.screen_log}
     assert all(set(x) >= {"pool", "passed_solubility", "passed", "costed"} for x in log.values())
-    dl.clear_stage_rows()
 
 
 def test_the_result_carries_a_work_summary_with_counts_that_add_up(monkeypatch, tmp_path):
@@ -934,7 +934,6 @@ def test_the_agent_is_told_to_answer_what_was_done_from_the_work_summary():
 
 
 def test_a_reused_wash_keeps_the_run_time_of_its_own_simulation(monkeypatch):
-    dl.clear_stage_rows()
     clock = iter([100.0, 112.5])  # the one live run took 12.5 s
     monkeypatch.setattr(dl.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(dl.tea, "evaluate_process", lambda **k: json.dumps(
@@ -943,7 +942,6 @@ def test_a_reused_wash_keeps_the_run_time_of_its_own_simulation(monkeypatch):
     first = dl.run_stage(spec, confirm_live_tea=True)
     again = dl.run_stage(spec, confirm_live_tea=False)
     assert first["wall_seconds"] == pytest.approx(12.5) and again["wall_seconds"] == pytest.approx(12.5) and again["session_reused"]
-    dl.clear_stage_rows()
 
 
 def test_the_result_says_which_downstream_technologies_have_a_recorded_capital_cost(monkeypatch):
@@ -1014,7 +1012,6 @@ def _worker_result(msp=0.192):
 
 
 def test_the_shredder_is_a_stand_alone_job_with_its_own_crew_and_the_whole_throughput(tea_engine):
-    dl.clear_shredder_rows()
     tea_engine.run = lambda config, timeout: _worker_result()
     row = dl.run_shredder(8000.0, confirm_live_tea=True)
     (config,) = tea_engine.sent
@@ -1024,11 +1021,9 @@ def test_the_shredder_is_a_stand_alone_job_with_its_own_crew_and_the_whole_throu
     # emissions: the shredder's electricity per kg times the governed grid factor, with the model's own figure kept beside it
     assert row["grid_electricity_gwp_kg_co2e_per_mj"] == 0.197
     assert row["gwp_kg_co2e_per_kg"] == pytest.approx(5_272_000.0 / 8_000_000.0 * 0.197) and row["gwp_model_kg_co2e_per_kg"] == 0.2003
-    dl.clear_shredder_rows()
 
 
 def test_a_shredder_run_is_repeated_from_the_session_and_needs_confirmation_otherwise(tea_engine):
-    dl.clear_shredder_rows()
     tea_engine.run = lambda config, timeout: _worker_result()
     with pytest.raises(dl.StageUnavailable) as stop:
         dl.run_shredder(8000.0, confirm_live_tea=False)
@@ -1038,16 +1033,13 @@ def test_a_shredder_run_is_repeated_from_the_session_and_needs_confirmation_othe
     assert len(tea_engine.sent) == 1 and again == {**first, "session_reused": True}
     dl.run_shredder(12000.0, confirm_live_tea=True)
     assert len(tea_engine.sent) == 2  # another capacity is another shredder
-    dl.clear_shredder_rows()
 
 
 def test_a_failed_shredder_run_is_reported_with_its_reason(tea_engine):
-    dl.clear_shredder_rows()
     tea_engine.run = lambda config, timeout: {"success": False, "error_type": "shredder_run_failed", "error": "no MSP"}
     with pytest.raises(dl.StageUnavailable) as stop:
         dl.run_shredder(8000.0, confirm_live_tea=True)
     assert stop.value.kind == "shredder_run_failed" and "no MSP" in stop.value.detail
-    dl.clear_shredder_rows()
 
 
 def _record_feedstock_prices(monkeypatch, shredder):
@@ -1133,16 +1125,14 @@ def test_the_result_reports_the_shredder_and_the_tool_passes_the_choice_on(monke
     table.shredder = dict(SHREDDER_ROW)
     seen = {}
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: seen.update(k) or table)
-    out = json.loads(tool.optimize_waste_pathway(feed_mass_fractions={"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1},
-                                                 feed_tonnes_per_year=8000))["data"]
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST))["data"]
     assert seen["include_shredder"] is True  # on by default
     block = out["shredder"]
     assert block["included"] and block["costed"] and block["msp_usd_per_kg_shredded_film"] == 0.19
     assert block["feedstock_price_first_wash_usd_per_kg"] == 0.19 and block["feedstock_price_later_washes_usd_per_kg"] == 0.0
     assert out["work_summary"]["simulations"]["shredder_runs"] == 1
     assert "shredding" in out["assumptions"]
-    off = json.loads(tool.optimize_waste_pathway(feed_mass_fractions={"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1},
-                                                 feed_tonnes_per_year=8000, include_shredder=False))["data"]
+    off = json.loads(tool.optimize_waste_pathway(**REQUEST, include_shredder=False))["data"]
     assert seen["include_shredder"] is False and off["shredder"]["included"] is False
 
 
@@ -1218,8 +1208,7 @@ def test_the_result_states_whether_a_shared_site_was_assumed(monkeypatch):
     assert default["site_sharing"]["convention"].startswith("published") and "multi_wash_costs" in default["assumptions"]
     seen = {}
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: seen.update(k) or _stub_table())
-    out = json.loads(tool.optimize_waste_pathway(feed_mass_fractions={"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1},
-                                                 feed_tonnes_per_year=8000, later_wash_labor_fraction=0.0,
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, later_wash_labor_fraction=0.0,
                                                  later_wash_shared_capital_fraction=0.35))["data"]
     assert seen["later_wash_labor_fraction"] == 0.0 and seen["later_wash_shared_capital_fraction"] == 0.35
     assert out["site_sharing"]["convention"].startswith("assumed") and out["site_sharing"]["later_wash_shared_capital_fraction"] == 0.35
