@@ -568,7 +568,7 @@ def screen_precipitation_order(
         opposite_order_examples=[] if selected else opposite[:limit],
         opposite_order_example_count=len(opposite),
         no_matching_order=not selected,
-        requested_direction_found=bool(matching or narrow),
+        requested_direction_found=any(item["ordering_matches_request"] for item in candidates),
         include_full_feed_order=request.full_feed_order,
         full_feed_proxy_order_candidates=[_full_feed_order_summary(item) for item in full_feed[:limit]],
         full_feed_proxy_order_candidate_count=len(full_feed),

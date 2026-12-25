@@ -15,7 +15,7 @@ from guards import forbid_live_tea as _forbid_live
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, analysis, tea, tea_ranking
-from dissolve import getter_cycle, green_screens, polymer_screens, thermodynamics as thermo
+from dissolve import getter_cycle, green_screens, polymer_screens, precipitation_order, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -985,3 +985,16 @@ def test_a_getter_search_that_can_evaluate_no_polymer_is_refused(changed, reason
     refusal = _data(getter_cycle.screen_cool_then_reheat_getter(**search | changed))
     assert (refusal["success"], refusal["error_code"]) == (False, "unsupported_process_cycle")
     assert [state["reason"] for state in refusal["missing_or_invalid_states"]] == [reason]
+
+
+def test_an_order_dropped_only_by_the_recovery_window_was_found():
+    def screen(**limits):
+        return _data(precipitation_order.screen_precipitation_order(
+            ["PP", "LDPE"], "PP", "LDPE", solvent_scope="all", **limits))
+
+    free = screen()
+    narrowed = screen(min_recovery_window_c=200)  # wider than the whole grid, so no solvent has it
+    assert free["candidate_solvent_count"] == 100 and narrowed["candidate_solvent_count"] == 0
+    assert narrowed["excluded_for_recovery_window"] == narrowed["evaluated_candidate_count"]
+    assert free["requested_direction_found"] is narrowed["requested_direction_found"] is True
+    assert screen(solvents=[narrowed["opposite_order_examples"][0]["solvent"]])["requested_direction_found"] is False
