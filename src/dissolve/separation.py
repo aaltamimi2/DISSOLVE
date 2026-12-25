@@ -9,9 +9,11 @@ from typing import Any, Literal, NamedTuple, Optional, Sequence
 from . import contaminant_removal
 from . import contaminant_workbook as contaminant_screens
 from . import thermodynamics as thermo
-from .contracts import parse_tool_result, tool_error, tool_success
+from .contracts import tool_error, tool_success
 from .session import current_tool_session
 from .thermodynamics import (
+    ScreenRequest,
+    TargetScreen,
     _answers_refusals,
     _atmospheric_exclusion_counts,
     _excluded_at_every_temperature,
@@ -27,7 +29,8 @@ from .thermodynamics import (
     _unknown_solvents,
     _with_solvent_scope,
     normalize_feed_composition,
-    screen_polymer_separation,
+    read_screen_request,
+    screen_target,
 )
 
 
@@ -1326,316 +1329,109 @@ _STAGE_COPY_KEYS = (
 )
 
 
-class _PlannerKnobError(Exception):
-    def __init__(self, message: str, error_code: str, **detail: Any) -> None:
-        super().__init__(message)
-        self.error_code = error_code
-        self.detail = detail
-
-
 def _planner_int(value: Any, *, code: str, field: str) -> int:
-    if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
-        raise _PlannerKnobError(
-            f"{field} must be an integer.", error_code=code, field=field, requested=value,
-        )
-    try:
-        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-            number = int(value.strip())
-        else:
-            number = int(value)
-    except (TypeError, ValueError):
-        raise _PlannerKnobError(
-            f"{field} must be an integer.", error_code=code, field=field, requested=value,
-        ) from None
-    return number
+    if not isinstance(value, bool) and not (isinstance(value, float) and not value.is_integer()):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            pass
+    raise _InputError(code, f"{field} must be an integer.", field=field, requested=value)
 
 
-def _session_planner_default() -> dict[str, Any] | None:
-    record = current_tool_session()
-    if not isinstance(record, dict):
-        return None
-    stored = record.get(_PLANNER_SESSION_KEY)
-    return stored if isinstance(stored, dict) and stored else None
+class _Branching(NamedTuple):
+    """Which of a target's qualifying solvents each split follows up: the best few, all, or those within a window of
+    selectivity points of the best."""
+
+    rule: Literal["count", "window"]
+    breadth: Optional[int | Literal["all"]]
+    window_pct: Optional[float]
+    origin: str
+
+    @property
+    def shortlist(self) -> Optional[int]:
+        """How many solvents per target to ask a screen for; None is its default, enough for the best one."""
+        if self.breadth == 1:
+            return None
+        return self.breadth if isinstance(self.breadth, int) else _PLANNER_STAGE_CAP
+
+    @property
+    def token(self) -> Optional[str]:
+        return "all" if self.breadth == "all" else None
 
 
-def _all_token(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().casefold() == "all"
-
-
-def _resolve_branch_selector(
-    *,
-    breadth: Any,
-    branch_rule: Any,
-    selectivity_window_pct: Any,
-    origin: str,
-) -> dict[str, Any]:
-    rule_raw = None if branch_rule is None else str(branch_rule).strip().casefold()
-    if rule_raw is None or rule_raw == "":
-        rule = "count"
-    elif rule_raw in {"count", "window"}:
-        rule = rule_raw
-    else:
-        raise _PlannerKnobError(
-            "branch_rule must be count or window.",
-            error_code="invalid_branch_rule",
-            requested=branch_rule,
-        )
-    window_present = selectivity_window_pct is not None
-    breadth_present = breadth is not None
-    if rule == "count" and window_present:
-        raise _PlannerKnobError(
-            "selectivity_window_pct applies on branch_rule=window.",
-            error_code="not_applicable_in_branch_rule",
-            branch_rule=rule,
-            inapplicable_fields=["selectivity_window_pct"],
-        )
-    if rule == "window" and breadth_present:
-        raise _PlannerKnobError(
-            "breadth applies on branch_rule=count.",
-            error_code="not_applicable_in_branch_rule",
-            branch_rule=rule,
-            inapplicable_fields=["breadth"],
+def _read_branching(breadth: Any, branch_rule: Any, selectivity_window_pct: Any, origin: str) -> _Branching:
+    rule = "count" if branch_rule is None else str(branch_rule).strip().casefold() or "count"
+    if rule not in {"count", "window"}:
+        raise _InputError("invalid_branch_rule", "branch_rule must be count or window.", requested=branch_rule)
+    if rule == "count" and selectivity_window_pct is not None:
+        raise _InputError(
+            "not_applicable_in_branch_rule", "selectivity_window_pct applies on branch_rule=window.",
+            branch_rule=rule, inapplicable_fields=["selectivity_window_pct"],
         )
     if rule == "window":
-        if not window_present:
-            raise _PlannerKnobError(
-                "branch_rule=window requires selectivity_window_pct.",
-                error_code="missing_selectivity_window",
+        if breadth is not None:
+            raise _InputError(
+                "not_applicable_in_branch_rule", "breadth applies on branch_rule=count.",
+                branch_rule=rule, inapplicable_fields=["breadth"],
             )
+        if selectivity_window_pct is None:
+            raise _InputError("missing_selectivity_window", "branch_rule=window requires selectivity_window_pct.")
         try:
             window = float(selectivity_window_pct)
         except (TypeError, ValueError):
-            raise _PlannerKnobError(
-                "selectivity_window_pct must be a positive finite number.",
-                error_code="invalid_selectivity_window",
-                requested=selectivity_window_pct,
-            ) from None
+            window = math.nan
         if not math.isfinite(window) or window <= 0:
-            raise _PlannerKnobError(
-                "selectivity_window_pct must be a positive finite number.",
-                error_code="invalid_selectivity_window",
+            raise _InputError(
+                "invalid_selectivity_window", "selectivity_window_pct must be a positive finite number.",
                 requested=selectivity_window_pct,
             )
-        return {
-            "branch_rule": "window",
-            "breadth": None,
-            "stage_branch_token": None,
-            "selectivity_window_pct": window,
-            "screen_top_k": _PLANNER_STAGE_CAP,
-            "need_wide_shortlist": True,
-            "breadth_origin": origin,
-        }
-    if _all_token(breadth):
-        return {
-            "branch_rule": "count",
-            "breadth": "all",
-            "stage_branch_token": "all",
-            "selectivity_window_pct": None,
-            "screen_top_k": _PLANNER_STAGE_CAP,
-            "need_wide_shortlist": True,
-            "breadth_origin": origin,
-        }
-    if not breadth_present:
-        requested = _PLANNER_BUILT_IN_BREADTH
-        return {
-            "branch_rule": "count",
-            "breadth": requested,
-            "stage_branch_token": None,
-            "selectivity_window_pct": None,
-            "screen_top_k": None,
-            "need_wide_shortlist": requested > 1,
-            "breadth_origin": origin,
-        }
+        return _Branching(rule, None, window, origin)
+    if isinstance(breadth, str) and breadth.strip().casefold() == "all":
+        return _Branching(rule, "all", None, origin)
+    if breadth is None:
+        return _Branching(rule, _PLANNER_BUILT_IN_BREADTH, None, origin)
     count = _planner_int(breadth, code="invalid_breadth", field="breadth")
     if count < 1:
-        raise _PlannerKnobError(
-            "breadth must be a positive integer 1–50 or all.",
-            error_code="invalid_breadth",
-            requested=breadth,
-            cap=_PLANNER_STAGE_CAP,
+        raise _InputError(
+            "invalid_breadth", "breadth must be a positive integer 1–50 or all.",
+            requested=breadth, cap=_PLANNER_STAGE_CAP,
         )
     if count > _PLANNER_STAGE_CAP:
-        raise _PlannerKnobError(
-            f"breadth exceeds the stage-branch cap of {_PLANNER_STAGE_CAP}.",
-            error_code="stage_branch_exceeds_cap",
-            requested=count,
-            cap=_PLANNER_STAGE_CAP,
+        raise _InputError(
+            "stage_branch_exceeds_cap", f"breadth exceeds the stage-branch cap of {_PLANNER_STAGE_CAP}.",
+            requested=count, cap=_PLANNER_STAGE_CAP,
         )
-    return {
-        "branch_rule": "count",
-        "breadth": count,
-        "stage_branch_token": None,
-        "selectivity_window_pct": None,
-        "screen_top_k": None if count == 1 else count,
-        "need_wide_shortlist": count > 1,
-        "breadth_origin": origin,
-    }
+    return _Branching(rule, count, None, origin)
 
 
-def _resolve_planner_search(
-    *,
-    breadth: Any,
-    branch_rule: Any,
-    selectivity_window_pct: Any,
-    top_k_routes: Any,
-) -> dict[str, Any]:
-    query_selector = any(
-        value is not None for value in (breadth, branch_rule, selectivity_window_pct)
-    )
-    if query_selector:
-        selector = _resolve_branch_selector(
-            breadth=breadth,
-            branch_rule=branch_rule,
-            selectivity_window_pct=selectivity_window_pct,
-            origin="query",
+def _choose_branching(breadth: Any, branch_rule: Any, selectivity_window_pct: Any) -> _Branching:
+    """From the call, else the chat's /breadth setting, else built in."""
+    if any(value is not None for value in (breadth, branch_rule, selectivity_window_pct)):
+        return _read_branching(breadth, branch_rule, selectivity_window_pct, "query")
+    record = current_tool_session()
+    stored = record.get(_PLANNER_SESSION_KEY) if isinstance(record, dict) else None
+    if isinstance(stored, dict) and stored:
+        return _read_branching(
+            stored.get("breadth"), stored.get("branch_rule"), stored.get("selectivity_window_pct"), "session_default",
         )
-    else:
-        stored = _session_planner_default()
-        if stored is not None:
-            selector = _resolve_branch_selector(
-                breadth=stored.get("breadth"),
-                branch_rule=stored.get("branch_rule"),
-                selectivity_window_pct=stored.get("selectivity_window_pct"),
-                origin="session_default",
-            )
-        else:
-            selector = _resolve_branch_selector(
-                breadth=None,
-                branch_rule=None,
-                selectivity_window_pct=None,
-                origin="built_in",
-            )
+    return _read_branching(None, None, None, "built_in")
+
+
+def _read_beam(top_k_routes: Any) -> int:
+    """How many routes to keep at every split and to publish."""
     if top_k_routes is None:
-        selector["top_k_routes"] = _PLANNER_BUILT_IN_BEAM
-        selector["beam_origin"] = "built_in"
-        return selector
-    beam = _planner_int(
-        top_k_routes, code="invalid_numeric_input", field="top_k_routes",
-    )
+        return _PLANNER_BUILT_IN_BEAM
+    beam = _planner_int(top_k_routes, code="invalid_numeric_input", field="top_k_routes")
     if beam < 1:
-        raise _PlannerKnobError(
-            "top_k_routes must be a positive integer.",
-            error_code="invalid_numeric_input",
-            requested=top_k_routes,
+        raise _InputError(
+            "invalid_numeric_input", "top_k_routes must be a positive integer.", requested=top_k_routes,
         )
     if beam > _PLANNER_BEAM_CAP:
-        raise _PlannerKnobError(
-            f"top_k_routes exceeds the planner beam cap of {_PLANNER_BEAM_CAP}.",
-            error_code="planner_beam_exceeds_cap",
-            requested=beam,
-            cap=_PLANNER_BEAM_CAP,
+        raise _InputError(
+            "planner_beam_exceeds_cap", f"top_k_routes exceeds the planner beam cap of {_PLANNER_BEAM_CAP}.",
+            requested=beam, cap=_PLANNER_BEAM_CAP,
         )
-    selector["top_k_routes"] = beam
-    selector["beam_origin"] = "query"
-    return selector
-
-
-def _candidate_viable(
-    candidate: Any, min_target: float, min_selectivity: float, max_retained: float | None = None,
-) -> bool:
-    """A stage the planner may take: the target dissolves enough, the gap is wide enough and, under a retained
-    limit, no polymer left behind dissolves above it (a missing value fails the limit)."""
-    if not isinstance(candidate, dict):
-        return False
-    try:
-        target_value = float(candidate.get("target_solubility_pct") or 0.0)
-        selectivity = float(candidate.get("selectivity_pct") or 0.0)
-        retained = candidate.get("max_off_target_solubility_pct")
-        retained = None if retained is None else float(retained)
-    except (TypeError, ValueError):
-        return False
-    if max_retained is not None and (retained is None or retained > max_retained):
-        return False
-    return target_value >= min_target and selectivity >= min_selectivity
-
-
-def _ranked_for_target(screen_data: dict[str, Any], target: str) -> list[dict[str, Any]]:
-    rows = [
-        item for item in (screen_data.get("ranked_candidates") or [])
-        if isinstance(item, dict) and item.get("dissolved_polymer") == target
-    ]
-
-    def sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
-        rank = item.get("rank")
-        try:
-            rank_n = int(rank)
-        except (TypeError, ValueError):
-            rank_n = 10**9
-        try:
-            selectivity = -float(item.get("selectivity_pct") or -math.inf)
-        except (TypeError, ValueError):
-            selectivity = math.inf
-        return (rank_n, selectivity, str(item.get("solvent") or ""))
-
-    rows.sort(key=sort_key)
-    return rows
-
-
-def _select_split_branches(
-    *,
-    screen_data: dict[str, Any],
-    target: str,
-    selector: dict[str, Any],
-    min_target: float,
-    min_selectivity: float,
-    max_retained: float | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    token = selector.get("stage_branch_token")
-    rule = selector["branch_rule"]
-    if rule == "count" and selector["breadth"] == 1 and token is None:
-        directions = {
-            item.get("dissolved_polymer"): item.get("best_candidate")
-            for item in screen_data.get("screened_directions", [])
-            if isinstance(item, dict)
-        }
-        candidate = directions.get(target)
-        kept = (
-            [candidate] if _candidate_viable(candidate, min_target, min_selectivity, max_retained)
-            else []
-        )
-        return kept, {
-            "stage_branch_requested": 1,
-            "stage_branch_supplied": len(kept),
-            "stage_branch_token": None,
-            "window_truncated_to_screen_cap": False,
-        }
-    viable = [
-        item for item in _ranked_for_target(screen_data, target)
-        if _candidate_viable(item, min_target, min_selectivity, max_retained)
-    ]
-    truncated = False
-    if rule == "window":
-        requested: Any = selector["selectivity_window_pct"]
-        if not viable:
-            kept = []
-        else:
-            try:
-                best = float(viable[0].get("selectivity_pct") or 0.0)
-                window = float(selector["selectivity_window_pct"])
-            except (TypeError, ValueError):
-                kept = []
-            else:
-                kept = [
-                    item for item in viable
-                    if float(item.get("selectivity_pct") or 0.0) >= best - window
-                ]
-                if len(kept) > _PLANNER_STAGE_CAP:
-                    kept = kept[:_PLANNER_STAGE_CAP]
-                    truncated = True
-    elif token == "all":
-        requested = "all"
-        kept = viable[:_PLANNER_STAGE_CAP]
-        truncated = len(viable) > _PLANNER_STAGE_CAP
-    else:
-        requested = int(selector["breadth"])
-        kept = viable[:requested]
-    stamp = {
-        "stage_branch_requested": requested,
-        "stage_branch_supplied": len(kept),
-        "stage_branch_token": token,
-        "window_truncated_to_screen_cap": truncated,
-    }
-    return kept, stamp
+    return beam
 
 
 def _route_step_kind(item: dict[str, Any]) -> str:
@@ -1747,13 +1543,214 @@ def _ranked_path_index(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return index
 
 
-def _requested_contaminants(value: Any) -> list[str]:
-    if value is None:
-        return []
-    return contaminant_screens._items(value)
+class _PlanRequest(NamedTuple):
+    """What the planner was asked, checked and with its defaults filled in."""
+
+    names: list[str]
+    composition: Optional[dict[str, float]]
+    lower: Optional[float]
+    upper: Optional[float]
+    strict_maximum: bool
+    step_c: float
+    require_atmospheric: Optional[bool]
+    min_target: float
+    min_selectivity: float
+    max_retained: Optional[float]
+    branching: _Branching
+    beam: int
+
+
+class _RoutePlanner:
+    """Takes a feed apart one polymer at a time: screens what is left in the stream, dissolves each polymer in turn
+    with its best solvents, and keeps the best routes for every set of polymers left."""
+
+    def __init__(self, request: _PlanRequest) -> None:
+        self.request = request
+        self.screen_requests: dict[tuple[str, ...], ScreenRequest] = {}
+        self.exclusions = _atmospheric_exclusion_counts()
+        self.first_stage: list[dict[str, Any]] = []
+        self.solved: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+
+    def routes(self) -> list[dict[str, Any]]:
+        """The best routes for the whole feed, best first."""
+        return self.solve(tuple(sorted(self.request.names)))
+
+    def branches(self, subset: tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
+        """For each polymer still in the stream, the solvents to follow up for dissolving it away from the others."""
+        asked = self.request
+        request = self.screen_requests[subset] = read_screen_request(
+            list(subset), asked.lower, asked.upper, list(subset),
+            strict_maximum=asked.strict_maximum, temperature_step_c=asked.step_c,
+            require_atmospheric=asked.require_atmospheric, max_retained_pct=asked.max_retained,
+            top_k=asked.branching.shortlist,
+        )
+        branches = {}
+        for target in subset:
+            screen = screen_target(request, target)
+            branches[target] = self.viable(screen)
+            for reason, count in screen.exclusions.items():
+                self.exclusions[reason] += count
+        return branches
+
+    def viable(self, screen: TargetScreen) -> list[dict[str, Any]]:
+        """The solvents to follow up for one target. Each dissolves the target enough, with a wide enough gap and,
+        under a retained limit, without dissolving a polymer left behind above it."""
+        asked, branching = self.request, self.request.branching
+        viable = [
+            row for row in screen.shortlist
+            if row["target_solubility_pct"] >= asked.min_target
+            and row["selectivity_pct"] >= asked.min_selectivity
+            and (asked.max_retained is None or row["max_off_target_solubility_pct"] <= asked.max_retained)
+        ]
+        if branching.breadth == 1:
+            return [row for row in viable if row is screen.best]
+        # Solvents at the 100 wt% ceiling share a rank, so they come together, ordered by selectivity.
+        viable.sort(key=lambda row: (row["rank"], -row["selectivity_pct"], row["solvent"]))
+        if branching.rule == "window" and viable:
+            floor = viable[0]["selectivity_pct"] - branching.window_pct
+            viable = [row for row in viable if row["selectivity_pct"] >= floor]
+        return viable
+
+    def solve(self, subset: tuple[str, ...]) -> list[dict[str, Any]]:
+        if subset not in self.solved:
+            routes = self.split(subset) if len(subset) > 1 else [self.finish(True, [], subset[0], [])]
+            self.solved[subset] = sorted(routes, key=self.score, reverse=True)[:self.request.beam]
+        return self.solved[subset]
+
+    def split(self, subset: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Every route that starts by dissolving one of these polymers; one unresolved route when there is none."""
+        branching = self.request.branching
+        routes = []
+        for target, branches in self.branches(subset).items():
+            if branches and len(subset) == len(self.request.names):
+                self.first_stage.append({
+                    "target_polymer": target,
+                    "items": [
+                        {
+                            "target_polymer": target,
+                            "solvent": row["solvent"],
+                            "dissolution_temperature_c": row["temperature_c"],
+                            "thermo_rank": rank,
+                        }
+                        for rank, row in enumerate(branches, 1)
+                    ],
+                })
+            retained = tuple(polymer for polymer in subset if polymer != target)
+            for row in branches:
+                stage = {
+                    "dissolved_polymer": target,
+                    "polymer": target,
+                    "retained_polymers": list(retained),
+                    **{key: row.get(key) for key in _STAGE_COPY_KEYS},
+                    "selectivity_unit": "percentage_points",
+                    "stage_branch_requested": (
+                        branching.breadth if branching.rule == "count" else branching.window_pct
+                    ),
+                    "stage_branch_supplied": len(branches),
+                    "stage_branch_token": branching.token,
+                    # The screen stops at the cap itself, so a window that holds more is not noticed here.
+                    "window_truncated_to_screen_cap": False,
+                }
+                routes += [
+                    self.finish(
+                        tail["complete"], [stage, *tail["steps"]], tail["final_residue"],
+                        list(tail["unresolved_polymers"]), failure_reason=tail.get("failure_reason"),
+                    )
+                    for tail in self.solve(retained)
+                ]
+        return routes or [self.finish(False, [], None, list(subset), failure_reason="no_viable_next_partition")]
+
+    def finish(
+        self, complete: bool, steps: list[dict[str, Any]], residue: Optional[str], unresolved: list[str],
+        **failure: Optional[str],
+    ) -> dict[str, Any]:
+        return finish_route({
+            "complete": complete, "steps": steps, "final_residue": residue, "unresolved_polymers": unresolved,
+            **failure,
+        }, feed_polymers=self.request.names)
+
+    def score(self, route: dict[str, Any]) -> tuple[float, ...]:
+        """Complete routes first, then the most polymers resolved, the widest worst gap, the least dissolved of what
+        should stay, the highest worst solubility and the lowest peak temperature."""
+        return (
+            float(route["complete"]),
+            float(len(self.request.names) - len(route["unresolved_polymers"])),
+            float(route["bottleneck_selectivity_pct"] or -math.inf),
+            -float(route["cumulative_off_target_burden_wt_pct_sum"]),
+            float(route["bottleneck_target_solubility_pct"] or -math.inf),
+            -float(route["peak_temperature_c"] or math.inf),
+        )
+
+
+def _read_plan_request(
+    feed_polymers: Any, feed_mass_fractions: Any, temperature_min_c: Any, temperature_max_c: Any,
+    strict_maximum: Any, temperature_step_c: Any, require_atmospheric: Any, min_target_solubility_pct: Any,
+    min_selectivity_pct: Any, max_retained_pct: Any, breadth: Any, branch_rule: Any, selectivity_window_pct: Any,
+    top_k_routes: Any,
+) -> _PlanRequest:
+    if not isinstance(feed_polymers, (list, tuple)):
+        raise _InputError("invalid_feed_polymers", "feed_polymers must be a list.")
+    names, unsupported = _feed_names(feed_polymers)
+    if unsupported:
+        raise _InputError(
+            "unknown_polymer", "Unsupported feed polymer(s): " + ", ".join(unsupported),
+            unsupported_polymers=unsupported, available_polymers=sorted(thermo.get_available_polymers()),
+        )
+    if len(names) < 2:
+        raise _InputError(
+            "insufficient_feed_polymers", "A route requires at least two distinct polymers.", polymers=names,
+        )
+    composition = normalize_feed_composition(feed_mass_fractions, names)
+    try:
+        step_c = float(temperature_step_c)
+        min_target, min_selectivity = float(min_target_solubility_pct), float(min_selectivity_pct)
+        max_retained, lower, upper = (
+            None if value is None else float(value)
+            for value in (max_retained_pct, temperature_min_c, temperature_max_c)
+        )
+    except (TypeError, ValueError):
+        raise _InputError(
+            "invalid_numeric_input", "Temperature, threshold, and route-count inputs must be numeric.",
+        ) from None
+    branching = _choose_branching(breadth, branch_rule, selectivity_window_pct)
+    beam = _read_beam(top_k_routes)
+    if not all(
+        math.isfinite(value) for value in (step_c, min_target, min_selectivity, max_retained, lower, upper)
+        if value is not None
+    ):
+        raise _InputError("non_finite_numeric_input", "Temperature and threshold inputs must be finite.")
+    if max_retained is not None and max_retained < 0:
+        raise _InputError("invalid_max_retained_pct", "max_retained_pct must be a finite wt% of at least 0.")
+    if step_c <= 0 or min_target < 0 or min_selectivity < 0:
+        raise _InputError(
+            "invalid_route_parameters", "Temperature step must be positive and thresholds nonnegative.",
+        )
+    if lower is not None and upper is not None and upper < lower:
+        raise _InputError("invalid_temperature_range", "temperature_max_c must be at least temperature_min_c.")
+    # Without a stored temperature inside the bounds every screen below would refuse, and "nothing was evaluable"
+    # would read as "these polymers could not be separated".
+    nodes = thermo._grid_nodes()
+    if not _temperature_grid(
+        nodes[0] if lower is None else lower, nodes[-1] if upper is None else upper, step_c, bool(strict_maximum),
+    ):
+        nearest = (
+            max((node for node in nodes if lower is None or node <= lower), default=None),
+            min((node for node in nodes if upper is None or node >= upper), default=None),
+        )
+        raise _InputError(
+            "empty_temperature_grid", "No stored temperature node lies inside the requested bounds.",
+            temperature_min_c=lower, temperature_max_c=upper,
+            nearest_stored_nodes_c=[node for node in nearest if node is not None],
+        )
+    return _PlanRequest(
+        names=names, composition=composition, lower=lower, upper=upper, strict_maximum=bool(strict_maximum),
+        step_c=step_c, require_atmospheric=require_atmospheric, min_target=min_target,
+        min_selectivity=min_selectivity, max_retained=max_retained, branching=branching, beam=beam,
+    )
 
 
 @_with_solvent_scope
+@_answers_refusals
 def plan_multistage_separation(
     feed_polymers: list[str],
     temperature_min_c: Optional[float] = None,
@@ -1792,332 +1789,125 @@ def plan_multistage_separation(
     ``breadth`` is per-split branching m. ``top_k_routes`` is published beam B.
     Omit both to use ``/breadth`` session default then built-in m=1, B=5.
     """
-    tool = "plan_multistage_separation"
-    if not isinstance(feed_polymers, (list, tuple)):
-        return tool_error(
-            tool, "feed_polymers must be a list.", error_code="invalid_feed_polymers"
-        )
-    names, unsupported = _feed_names(feed_polymers)
-    if unsupported:
-        return tool_error(
-            tool, "Unsupported feed polymer(s): " + ", ".join(unsupported),
-            error_code="unknown_polymer", unsupported_polymers=unsupported,
-            available_polymers=sorted(thermo.get_available_polymers()),
-        )
-    if len(names) < 2:
-        return tool_error(
-            tool, "A route requires at least two distinct polymers.",
-            error_code="insufficient_feed_polymers", polymers=names,
-        )
-    try:
-        composition = normalize_feed_composition(feed_mass_fractions, names)
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
-    numeric: dict[str, Any] = {
-        "temperature_step_c": temperature_step_c,
-        "min_target_solubility_pct": min_target_solubility_pct,
-        "min_selectivity_pct": min_selectivity_pct,
-    }
-    if max_retained_pct is not None:
-        numeric["max_retained_pct"] = max_retained_pct
-    if temperature_min_c is not None:
-        numeric["temperature_min_c"] = temperature_min_c
-    if temperature_max_c is not None:
-        numeric["temperature_max_c"] = temperature_max_c
-    try:
-        numeric = {key: float(value) for key, value in numeric.items()}
-    except (TypeError, ValueError):
-        return tool_error(tool, "Temperature, threshold, and route-count inputs must be numeric.", error_code="invalid_numeric_input")
-    try:
-        selector = _resolve_planner_search(
-            breadth=breadth,
-            branch_rule=branch_rule,
-            selectivity_window_pct=selectivity_window_pct,
-            top_k_routes=top_k_routes,
-        )
-    except _PlannerKnobError as error:
-        return tool_error(tool, str(error), error_code=error.error_code, **error.detail)
-    top_k_routes = int(selector["top_k_routes"])
-    if not all(math.isfinite(value) for value in numeric.values()):
-        return tool_error(tool, "Temperature and threshold inputs must be finite.", error_code="non_finite_numeric_input")
-    step_c = numeric["temperature_step_c"]
-    min_target = numeric["min_target_solubility_pct"]
-    min_selectivity = numeric["min_selectivity_pct"]
-    max_retained = numeric.get("max_retained_pct")
-    if max_retained is not None and max_retained < 0:
-        return tool_error(tool, "max_retained_pct must be a finite wt% of at least 0.",
-                          error_code="invalid_max_retained_pct")
-    lower, upper = numeric.get("temperature_min_c"), numeric.get("temperature_max_c")
-    if step_c <= 0 or min_target < 0 or min_selectivity < 0:
-        return tool_error(tool, "Temperature step must be positive and thresholds nonnegative.", error_code="invalid_route_parameters")
-    if lower is not None and upper is not None and upper < lower:
-        return tool_error(tool, "temperature_max_c must be at least temperature_min_c.", error_code="invalid_temperature_range")
+    request = _read_plan_request(
+        feed_polymers, feed_mass_fractions, temperature_min_c, temperature_max_c, strict_maximum, temperature_step_c,
+        require_atmospheric, min_target_solubility_pct, min_selectivity_pct, max_retained_pct, breadth, branch_rule,
+        selectivity_window_pct, top_k_routes,
+    )
+    names, branching = request.names, request.branching
 
-    # Refuse before planning if no stored temperature node lies inside the
-    # bounds. Without this the recursion below calls screen_polymer_separation,
-    # which correctly refuses with empty_temperature_grid, and then reads
-    # ["data"] off the refusal — turning "nothing was evaluable" into
-    # "these polymers could not be separated".
-    stored_nodes = thermo._grid_nodes()
-    if not _temperature_grid(
-        lower if lower is not None else stored_nodes[0],
-        upper if upper is not None else stored_nodes[-1],
-        step_c, bool(strict_maximum),
-    ):
-        return tool_error(
-            tool,
-            "No stored temperature node lies inside the requested bounds.",
-            error_code="empty_temperature_grid",
-            temperature_min_c=lower, temperature_max_c=upper,
-            nearest_stored_nodes_c=[
-                node for node in (
-                    max((n for n in stored_nodes if lower is None or n <= lower), default=None),
-                    min((n for n in stored_nodes if upper is None or n >= upper), default=None),
-                ) if node is not None
-            ],
-        )
-
-    # Contaminants are assessed whenever they are named; there is no session setting (owner, 2026-10-05). A stored
-    # contaminant_mode in an old chat is never read. Unsupported names never stop the separation.
-    requested_contaminants = _requested_contaminants(contaminants)
+    # Contaminants are assessed whenever they are named; unsupported names never stop the separation.
+    requested_contaminants = contaminant_screens._items(contaminants)
     route_token = contaminant_screens._key(contaminant_route) if isinstance(contaminant_route, str) else None
     if route_token not in contaminant_removal.ROUTES:
-        return tool_error(
-            tool,
-            "contaminant_route must be auto, strap or wash.",
-            error_code="invalid_contaminant_route",
-            requested=contaminant_route,
+        raise _InputError(
+            "invalid_contaminant_route", "contaminant_route must be auto, strap or wash.", requested=contaminant_route,
         )
     if route_token != "auto" and not requested_contaminants:
-        return tool_error(
-            tool,
-            "A requested contaminant_route needs the contaminants it removes.",
-            error_code="contaminant_route_without_contaminants",
-            requested=contaminant_route,
+        raise _InputError(
+            "contaminant_route_without_contaminants",
+            "A requested contaminant_route needs the contaminants it removes.", requested=contaminant_route,
         )
     supported_contaminants: list[str] = []
     contaminant_request: dict[str, Any] = {}
     if requested_contaminants:
         supported_contaminants, contaminant_request = contaminant_removal.resolve_request(requested_contaminants)
 
-    screens: dict[tuple[str, ...], dict[str, Any]] = {}
-    solved: dict[tuple[str, ...], list[dict[str, Any]]] = {}
-    root_subset = tuple(sorted(names))
-    stage1_shortlists: list[dict[str, Any]] = []
-
-    def screen(subset: tuple[str, ...]) -> dict[str, Any]:
-        if subset not in screens:
-            kwargs: dict[str, Any] = dict(
-                feed_polymers=list(subset),
-                temperature_min_c=lower,
-                temperature_max_c=upper,
-                target_polymers=list(subset),
-                strict_maximum=bool(strict_maximum),
-                temperature_step_c=step_c,
-                require_atmospheric=require_atmospheric,
-                max_retained_pct=max_retained,
-            )
-            if selector["need_wide_shortlist"] and selector["screen_top_k"] is not None:
-                kwargs["top_k"] = int(selector["screen_top_k"])
-            screens[subset] = parse_tool_result(
-                screen_polymer_separation(**kwargs)
-            )["data"]
-        return screens[subset]
-
-    def finish(route: dict[str, Any]) -> dict[str, Any]:
-        return finish_route(route, feed_polymers=names)
-
-    def score(route: dict[str, Any]) -> tuple[float, ...]:
-        return (
-            float(bool(route.get("complete"))),
-            float(len(names) - len(route.get("unresolved_polymers", []))),
-            float(route.get("bottleneck_selectivity_pct") or -math.inf),
-            -float(
-                route["cumulative_off_target_burden_wt_pct_sum"]
-                if route.get("cumulative_off_target_burden_wt_pct_sum") is not None
-                else math.inf
-            ),
-            float(route.get("bottleneck_target_solubility_pct") or -math.inf),
-            -float(route.get("peak_temperature_c") or math.inf),
-        )
-
-    def solve(subset: tuple[str, ...]) -> list[dict[str, Any]]:
-        if subset in solved:
-            return solved[subset]
-        if len(subset) == 1:
-            solved[subset] = [finish({
-                "complete": True, "steps": [], "final_residue": subset[0],
-                "unresolved_polymers": [],
-            })]
-            return solved[subset]
-        result = screen(subset)
-        if result.get("success") is not True:
-            solved[subset] = [finish({
-                "complete": False, "steps": [], "final_residue": None,
-                "unresolved_polymers": list(subset),
-                "failure_reason": result.get("error_code") or "subset_screen_failed",
-            })]
-            return solved[subset]
-        routes: list[dict[str, Any]] = []
-        for target in subset:
-            branches, branch_stamp = _select_split_branches(
-                screen_data=result,
-                target=target,
-                selector=selector,
-                min_target=min_target,
-                min_selectivity=min_selectivity,
-                max_retained=max_retained,
-            )
-            if subset == root_subset and branches:
-                items = []
-                for rank, candidate in enumerate(branches, 1):
-                    if not isinstance(candidate, dict):
-                        continue
-                    items.append({
-                        "target_polymer": target,
-                        "solvent": candidate.get("solvent"),
-                        "dissolution_temperature_c": candidate.get(
-                            "temperature_c"
-                        ),
-                        "thermo_rank": rank,
-                    })
-                if items:
-                    stage1_shortlists.append({
-                        "target_polymer": target,
-                        "items": items,
-                    })
-            retained = tuple(item for item in subset if item != target)
-            for candidate in branches:
-                stage = {
-                    "dissolved_polymer": target,
-                    "polymer": target,
-                    "retained_polymers": list(retained),
-                    **{key: candidate.get(key) for key in _STAGE_COPY_KEYS},
-                    "selectivity_unit": "percentage_points",
-                    **branch_stamp,
-                }
-                for tail in solve(retained):
-                    routes.append(finish({
-                        "complete": bool(tail.get("complete")),
-                        "steps": [stage, *tail.get("steps", [])],
-                        "final_residue": tail.get("final_residue"),
-                        "unresolved_polymers": list(tail.get("unresolved_polymers", [])),
-                        "failure_reason": tail.get("failure_reason"),
-                    }))
-        if not routes:
-            routes = [finish({
-                "complete": False, "steps": [], "final_residue": None,
-                "unresolved_polymers": list(subset),
-                "failure_reason": "no_viable_next_partition",
-            })]
-        solved[subset] = sorted(routes, key=score, reverse=True)[:top_k_routes]
-        return solved[subset]
-
-    routes = sorted(solve(root_subset), key=score, reverse=True)[:top_k_routes]
+    planner = _RoutePlanner(request)
+    routes = planner.routes()
     removal_summary: dict[str, Any] | None = None
-    if requested_contaminants and supported_contaminants:
+    if supported_contaminants:
         # The best separation is assessed as found; removal never re-ranks or reshapes it beyond a wash step.
         steps, removal_summary = contaminant_removal.assess(
             routes[0], feed=names, supported=supported_contaminants, request=contaminant_request,
-            requested_route=route_token, maximum=upper, strict_maximum=bool(strict_maximum), step_c=step_c,
+            requested_route=route_token, maximum=request.upper, strict_maximum=request.strict_maximum,
+            step_c=request.step_c,
         )
-        if steps != routes[0].get("steps"):
+        if steps != routes[0]["steps"]:
             routes[0] = finish_route({**routes[0], "steps": steps}, feed_polymers=names)
     elif requested_contaminants:
         removal_summary = contaminant_removal.unsupported_summary(contaminant_request, requested_route=route_token)
     for rank, route in enumerate(routes, 1):
         route["rank"] = rank
-        route["min_stage_g_score"] = _min_stage_g_score(route.get("steps"))
-    best = routes[0]
-    runner_up = routes[1] if len(routes) > 1 else None
-    threshold_margin = (
-        None if best.get("bottleneck_selectivity_pct") is None
-        else float(best["bottleneck_selectivity_pct"]) - min_selectivity
-    )
-    root_screen = screens.get(root_subset, {})
-    atmospheric_exclusions = _atmospheric_exclusion_counts()
-    for result in screens.values():
-        for reason in atmospheric_exclusions:
-            atmospheric_exclusions[reason] += int(result.get(reason, 0))
-    temperature_scope = _temperature_scope(temperature_min_c is not None, temperature_max_c is not None)
-    complete_route_count = sum(bool(route.get("complete")) for route in routes)
+        route["min_stage_g_score"] = _min_stage_g_score(route["steps"])
+    complete_route_count = sum(route["complete"] for route in routes)
     if require_complete_routes is True and complete_route_count == 0:
-        return tool_error(
-            tool,
-            "No complete ranked path was published.",
-            error_code="incomplete_ranked_paths",
-            complete_route_count=0,
-            published_route_count=len(routes),
+        raise _InputError(
+            "incomplete_ranked_paths", "No complete ranked path was published.",
+            complete_route_count=0, published_route_count=len(routes),
         )
+
+    best = routes[0]
+    runner_up = routes[1] if len(routes) > 1 else {}
+    threshold_margin = (
+        None if best["bottleneck_selectivity_pct"] is None
+        else float(best["bottleneck_selectivity_pct"]) - request.min_selectivity
+    )
+    feed_screen = planner.screen_requests[tuple(sorted(names))]
+    temperature_scope = _temperature_scope(temperature_min_c is not None, temperature_max_c is not None)
     return tool_success(
-        tool,
+        "plan_multistage_separation",
         analysis_type="multistage_separation_route",
         polymers=names,
-        feed_mass_fractions=composition,
-        temperature_min_c=root_screen.get("temperature_min_c", lower),
-        temperature_max_c=root_screen.get("temperature_max_c", upper),
-        strict_maximum=bool(strict_maximum),
-        temperature_step_c=step_c,
+        feed_mass_fractions=request.composition,
+        temperature_min_c=feed_screen.temperature_min_c,
+        temperature_max_c=feed_screen.temperature_max_c,
+        strict_maximum=request.strict_maximum,
+        temperature_step_c=request.step_c,
         temperature_scope=temperature_scope,
         # In plain words, as the screen says it: with no temperature in the question each step is at its own best
-        # grid temperature, so the answer must say so (review finding A04-R2).
+        # grid temperature, so the answer must say so.
         temperature_basis=(
             ("not stated" if temperature_scope == "full_stored_grid_domain" else "range")
             + ": each step at its own best grid temperature between "
-            + f"{float(root_screen.get('temperature_min_c', lower)):g} and "
-            + f"{float(root_screen.get('temperature_max_c', upper)):g} °C"
+            + f"{feed_screen.temperature_min_c:g} and {feed_screen.temperature_max_c:g} °C"
         ),
         require_atmospheric=require_atmospheric, pressure_basis=thermo.pressure_basis(require_atmospheric),
-        **atmospheric_exclusions,
-        min_target_solubility_pct=min_target,
-        min_selectivity_pct=min_selectivity,
-        max_retained_pct=max_retained,
+        **planner.exclusions,
+        min_target_solubility_pct=request.min_target,
+        min_selectivity_pct=request.min_selectivity,
+        max_retained_pct=request.max_retained,
         stage_rule=(
-            f"each stage: target >= {min_target:g} wt%, gap >= {min_selectivity:g} points"
-            + ("" if max_retained is None else f", every polymer left behind <= {max_retained:g} wt%")
+            f"each stage: target >= {request.min_target:g} wt%, gap >= {request.min_selectivity:g} points"
+            + (
+                "" if request.max_retained is None
+                else f", every polymer left behind <= {request.max_retained:g} wt%"
+            )
         ),
         solubility_unit="wt_pct_solution_concentration",
         selectivity_unit="percentage_points",
-        breadth_origin=selector["breadth_origin"],
-        beam_origin=selector["beam_origin"],
-        branch_rule=selector["branch_rule"],
-        breadth=selector["breadth"],
-        stage_branch_token=selector.get("stage_branch_token"),
+        breadth_origin=branching.origin,
+        beam_origin="built_in" if top_k_routes is None else "query",
+        branch_rule=branching.rule,
+        breadth=branching.breadth,
+        stage_branch_token=branching.token,
         stage_branch_cap=_PLANNER_STAGE_CAP,
-        selectivity_window_pct=selector.get("selectivity_window_pct"),
-        top_k_routes=top_k_routes,
+        selectivity_window_pct=branching.window_pct,
+        top_k_routes=request.beam,
         beam_cap=_PLANNER_BEAM_CAP,
-        complete=bool(best.get("complete")),
-        best_sequence=best.get("sequence", []),
-        steps=best.get("steps", []),
-        solvent_mapping=best.get("solvent_mapping", {}),
-        final_residue=best.get("final_residue"),
-        unresolved_polymers=best.get("unresolved_polymers", []),
-        bottleneck_selectivity_pct=best.get("bottleneck_selectivity_pct"),
-        bottleneck_target_solubility_pct=best.get("bottleneck_target_solubility_pct"),
-        cumulative_off_target_burden_wt_pct_sum=best.get(
-            "cumulative_off_target_burden_wt_pct_sum"
-        ),
+        complete=best["complete"],
+        best_sequence=best["sequence"],
+        steps=best["steps"],
+        solvent_mapping=best["solvent_mapping"],
+        final_residue=best["final_residue"],
+        unresolved_polymers=best["unresolved_polymers"],
+        bottleneck_selectivity_pct=best["bottleneck_selectivity_pct"],
+        bottleneck_target_solubility_pct=best["bottleneck_target_solubility_pct"],
+        cumulative_off_target_burden_wt_pct_sum=best["cumulative_off_target_burden_wt_pct_sum"],
         cumulative_off_target_burden_unit="sum_of_stage_off_target_wt_pct_values",
-        runner_up_sequence=None if runner_up is None else runner_up.get("sequence"),
-        runner_up_steps=None if runner_up is None else runner_up.get("steps"),
-        runner_up_cumulative_off_target_burden_wt_pct_sum=(
-            None if runner_up is None
-            else runner_up.get("cumulative_off_target_burden_wt_pct_sum")
-        ),
-        best_result_is_marginal=bool(
-            best.get("complete") and threshold_margin is not None
-            and 0.0 <= threshold_margin < 0.01
+        runner_up_sequence=runner_up.get("sequence"),
+        runner_up_steps=runner_up.get("steps"),
+        runner_up_cumulative_off_target_burden_wt_pct_sum=runner_up.get("cumulative_off_target_burden_wt_pct_sum"),
+        best_result_is_marginal=(
+            best["complete"] and threshold_margin is not None and 0.0 <= threshold_margin < 0.01
         ),
         threshold_margin_pct=threshold_margin,
-        peak_temperature_c=best.get("peak_temperature_c"),
+        peak_temperature_c=best["peak_temperature_c"],
         top_k_sequences=routes,
         ranked_path_index=_ranked_path_index(routes),
-        stage1_shortlists=stage1_shortlists,
+        stage1_shortlists=planner.first_stage,
         complete_route_count=complete_route_count,
-        subset_screens_evaluated=len(screens),
+        subset_screens_evaluated=len(planner.screen_requests),
         warnings=[
             "Modeled solubility is wt% solution concentration, not feed recovery or product purity.",
             "A 100 wt% value is a clipped model ceiling, not a precise prediction.",
