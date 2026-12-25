@@ -352,74 +352,43 @@ _PRECIPITATION_FORMATS = frozenset({"constant", "drop"})
 _PRECIPITATION_CONFIGURATIONS = frozenset({
     "integrated heat transfer", "solvent mixing",
 })
-# Unreached @parameter baselines after load_model. They move MSP; they join
-# the serve key the same way the flowsheet switches do. Existing cache
-# records do not carry them and are projected at these running values.
-_IRR_DEFAULT = 0.10
-_INCOME_TAX_DEFAULT = 0.21
-_OPERATING_DAYS_DEFAULT = 350.4
 _MAX_OPERATING_DAYS = 366.0
-_LABOR_BURDEN_DEFAULT = 0.90
-_FINANCE_INTEREST_DEFAULT = 0.08
-_FINANCE_YEARS_DEFAULT = 10
-_FINANCE_FRACTION_DEFAULT = 0.0
-_STARTUP_MONTHS_DEFAULT = 3
-_STARTUP_FOCFRAC_DEFAULT = 1
-_STARTUP_VOCFRAC_DEFAULT = 0.75
-_STARTUP_SALESFRAC_DEFAULT = 0.5
-_WC_OVER_FCI_DEFAULT = 0.05
-_WAREHOUSE_DEFAULT = 0.04
-_SITE_DEVELOPMENT_DEFAULT = 0.09
-_ADDITIONAL_PIPING_DEFAULT = 0.045
-_PRORATABLE_COSTS_DEFAULT = 0.10
-_FIELD_EXPENSES_DEFAULT = 0.10
-_CONSTRUCTION_DEFAULT = 0.20
-_CONTINGENCY_DEFAULT = 0.4
-_OTHER_INDIRECT_COSTS_DEFAULT = 0.10
-_PROPERTY_INSURANCE_DEFAULT = 0.007
-_MAINTENANCE_DEFAULT = 0.03
-_DEPRECIATION_DEFAULT = "MACRS7"
-_DURATION_DEFAULT = (2025, 2055)
-_CONSTRUCTION_SCHEDULE_DEFAULT = (0.08, 0.60, 0.32)
-_STEAM_POWER_DEPRECIATION_DEFAULT = "MACRS20"
-_LANG_FACTOR_DEFAULT = None
 _DEPRECIATION_SCHEDULE_PREFIXES = ("MACRS", "SL", "DDB", "SYD")
 # BioSTEAM TEA.depreciation_schedules MACRS keys (U.S. IRS Pub 946).
 _MACRS_IMPLEMENTED_YEARS = frozenset({3, 5, 7, 10, 15, 20})
-_FEEDSTOCK_PRICE_USD_PER_KG = 0.01
-_CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT = 50.0
-_NATURAL_GAS_PRICE_USD_PER_M3 = 4.73 * 35.3146667 / 1e3
+_NATURAL_GAS_PRICE_USD_PER_M3 = tea_worker._NATURAL_GAS_PRICE_USD_PER_M3
+_STEAM_POWER_DEPRECIATION_DEFAULT = tea_worker._STEAM_POWER_DEPRECIATION_DEFAULT
+# The financial and operating coefficients and the values the worker runs them at when none is given. Each of them
+# moves the selling price, so each is part of the serve key; a stored plant that lacks them ran at these values.
 _COEFFICIENT_DEFAULTS = {
-    "irr": _IRR_DEFAULT,
-    "income_tax": _INCOME_TAX_DEFAULT,
-    "operating_days": _OPERATING_DAYS_DEFAULT,
-    "labor_burden": _LABOR_BURDEN_DEFAULT,
-    "finance_interest": _FINANCE_INTEREST_DEFAULT,
-    "finance_years": _FINANCE_YEARS_DEFAULT,
-    "finance_fraction": _FINANCE_FRACTION_DEFAULT,
-    "startup_months": _STARTUP_MONTHS_DEFAULT,
-    "startup_FOCfrac": _STARTUP_FOCFRAC_DEFAULT,
-    "startup_VOCfrac": _STARTUP_VOCFRAC_DEFAULT,
-    "startup_salesfrac": _STARTUP_SALESFRAC_DEFAULT,
-    "WC_over_FCI": _WC_OVER_FCI_DEFAULT,
-    "warehouse": _WAREHOUSE_DEFAULT,
-    "site_development": _SITE_DEVELOPMENT_DEFAULT,
-    "additional_piping": _ADDITIONAL_PIPING_DEFAULT,
-    "proratable_costs": _PRORATABLE_COSTS_DEFAULT,
-    "field_expenses": _FIELD_EXPENSES_DEFAULT,
-    "construction": _CONSTRUCTION_DEFAULT,
-    "contingency": _CONTINGENCY_DEFAULT,
-    "other_indirect_costs": _OTHER_INDIRECT_COSTS_DEFAULT,
-    "property_insurance": _PROPERTY_INSURANCE_DEFAULT,
-    "maintenance": _MAINTENANCE_DEFAULT,
-    "duration": _DURATION_DEFAULT,
-    "depreciation": _DEPRECIATION_DEFAULT,
-    "construction_schedule": _CONSTRUCTION_SCHEDULE_DEFAULT,
-    "lang_factor": _LANG_FACTOR_DEFAULT,
-    "feedstock_price_usd_per_kg": _FEEDSTOCK_PRICE_USD_PER_KG,
-    "centrifuged_plastic_solvent_content_pct": (
-        _CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT
-    ),
+    "irr": tea_worker._IRR_DEFAULT,
+    "income_tax": tea_worker._INCOME_TAX_DEFAULT,
+    "operating_days": tea_worker._OPERATING_DAYS_DEFAULT,
+    "labor_burden": tea_worker._LABOR_BURDEN_DEFAULT,
+    "finance_interest": tea_worker._FINANCE_INTEREST_DEFAULT,
+    "finance_years": tea_worker._FINANCE_YEARS_DEFAULT,
+    "finance_fraction": tea_worker._FINANCE_FRACTION_DEFAULT,
+    "startup_months": tea_worker._STARTUP_MONTHS_DEFAULT,
+    "startup_FOCfrac": tea_worker._STARTUP_FOCFRAC_DEFAULT,
+    "startup_VOCfrac": tea_worker._STARTUP_VOCFRAC_DEFAULT,
+    "startup_salesfrac": tea_worker._STARTUP_SALESFRAC_DEFAULT,
+    "WC_over_FCI": tea_worker._WC_OVER_FCI_DEFAULT,
+    "warehouse": tea_worker._WAREHOUSE_DEFAULT,
+    "site_development": tea_worker._SITE_DEVELOPMENT_DEFAULT,
+    "additional_piping": tea_worker._ADDITIONAL_PIPING_DEFAULT,
+    "proratable_costs": tea_worker._PRORATABLE_COSTS_DEFAULT,
+    "field_expenses": tea_worker._FIELD_EXPENSES_DEFAULT,
+    "construction": tea_worker._CONSTRUCTION_DEFAULT,
+    "contingency": tea_worker._CONTINGENCY_DEFAULT,
+    "other_indirect_costs": tea_worker._OTHER_INDIRECT_COSTS_DEFAULT,
+    "property_insurance": tea_worker._PROPERTY_INSURANCE_DEFAULT,
+    "maintenance": tea_worker._MAINTENANCE_DEFAULT,
+    "duration": tea_worker._DURATION_DEFAULT,
+    "depreciation": tea_worker._DEPRECIATION_DEFAULT,
+    "construction_schedule": tea_worker._CONSTRUCTION_SCHEDULE_DEFAULT,
+    "lang_factor": tea_worker._LANG_FACTOR_DEFAULT,
+    "feedstock_price_usd_per_kg": tea_worker._FEEDSTOCK_PRICE_USD_PER_KG,
+    "centrifuged_plastic_solvent_content_pct": tea_worker._CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT,
 }
 _INHERIT_OPTIONAL_KEYS = (
     *_FLOWSHEET_SWITCH_FIELDS,
@@ -2584,11 +2553,6 @@ def confirmation_sheet_not_on_this_instance_label(
     return f"not on this instance (energy_case={energy})"
 
 
-_ENERGY_CASE_BUNDLE = {
-    "C1": {"facilities": True, "turbogenerator": True},
-    "C2": {"facilities": False, "turbogenerator": False},
-    "C3": {"facilities": True, "turbogenerator": False},
-}
 _DERIVED_FROM_ENERGY_CASE = "derived from energy_case"
 
 
@@ -2600,7 +2564,7 @@ def confirmation_sheet_derived_energy_case_rows(
     Not independent knobs. Not a ranking.
     """
     energy = str((buffer or {}).get("energy_case") or "C1").upper()
-    bundle = _ENERGY_CASE_BUNDLE.get(energy)
+    bundle = tea_worker._ENERGY.get(energy)
     if bundle is None:
         return ()
     return (
