@@ -813,6 +813,24 @@ def test_epsilon_not_applicable_on_process_rows(monkeypatch, tmp_path):
     assert data["error_code"] == "not_applicable_in_source"
 
 
+def _held_mismatches(held, asked):
+    basis = {"field_role": {field: {"role": "held", "value": value} for field, value in held.items()}}
+    return tea_campaigns.held_field_mismatches(basis, asked)["mismatches"]
+
+
+@pytest.mark.parametrize("held, asked, same", [
+    (3.0, 3, True), (3.0, 3.5, False), (None, "", True), ("", "", True), (None, 3.0, False), (3.0, "", False)])
+def test_a_held_lang_factor_is_compared_as_a_number_and_blank_only_matches_blank(held, asked, same):
+    assert (_held_mismatches({"lang_factor": held}, {"lang_factor": asked}) == []) is same
+
+
+@pytest.mark.parametrize("held, asked, delta", [
+    (0.1, 0.25, 0.15), (55, "60", 5.0), (False, 1, None), (True, 0.0, None), ([2025, 2055], 30, None), (None, 3.0, None)])
+def test_a_mismatch_has_a_difference_only_between_two_numbers(held, asked, delta):
+    (mismatch,) = _held_mismatches({"irr": held}, {"irr": asked})
+    assert mismatch["delta"] == ({"campaign": held, "requested": asked} if delta is None else pytest.approx(delta))
+
+
 def test_one_usable_row_is_landscape_too_small(monkeypatch, tmp_path):
     definition = _minimal_definition()
     canonical = tea_campaigns.canonical_json_digest(definition)

@@ -73,7 +73,7 @@ def _held_values_equal(field: str, campaign: Any, requested: Any) -> bool:
                 str(item or "").upper() == campaign_s for item in requested
             )
         return campaign_s == str(requested or "").upper()
-    if field == "lang_factor":
+    if field == "lang_factor" and (campaign in (None, "") or requested in (None, "")):  # blank: no factor
         return campaign in (None, "") and requested in (None, "")
     if isinstance(campaign, (list, tuple)) or isinstance(requested, (list, tuple)):
         try:
@@ -106,23 +106,20 @@ def _held_values_equal(field: str, campaign: Any, requested: Any) -> bool:
 
 
 def _delta(field: str, campaign: Any, requested: Any) -> dict[str, Any]:
+    """One mismatch: the difference when both values are numbers, else the two values side by side."""
     numeric = isinstance(campaign, (int, float)) and not isinstance(campaign, bool)
     try:
         requested_number = float(requested)
-        numeric = numeric or not isinstance(requested, bool)
+        numeric = numeric and not isinstance(requested, bool)
     except (TypeError, ValueError):
-        requested_number = None
         numeric = False
     payload: dict[str, Any] = {
         "field": field,
         "campaign_value": campaign,
         "requested_value": requested,
     }
-    if numeric and requested_number is not None:
-        try:
-            payload["delta"] = requested_number - float(campaign)
-        except (TypeError, ValueError):
-            payload["delta"] = None
+    if numeric:
+        payload["delta"] = requested_number - float(campaign)
     else:
         payload["delta"] = {
             "campaign": campaign,
