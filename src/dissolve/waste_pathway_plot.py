@@ -33,6 +33,7 @@ TECH = {"lf": "landfill", "we": "incineration", "py": "pyrolysis", "gas_er": "ga
 # Validated categorical slots 1 and 2 of the dataviz palette; the dominated candidates are a recessive neutral.
 INK, INK2, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#8a8985", "#e4e3df", "#fcfcfb"
 FRONT, ANSWER, DOMINATED = "#2a78d6", "#eb6834", "#c9c8c3"
+DEFAULT_LIMITS = {"min_solubility_pct": 10.0, "max_retained_pct": 3.0, "max_solvents_per_stage": 3}  # a request saves its own only when they differ
 LIST_WIDTH = 50  # characters per line of the route list under a panel
 
 
@@ -201,6 +202,7 @@ def summary_rows(data: dict[str, Any]) -> list[tuple[str, int, str, str]]:
     pool, sims, routes, cands = w["solvent_pool"], w["simulations"], w["routes"], w["candidates"]
     fronts = list(w["fronts"].values())
     screens = w["screens"]
+    kept = data.get("screen_limits", DEFAULT_LIMITS)["max_solvents_per_stage"]
     by_washes = ", ".join(f"{n} with {k} wash{'es' if k != '1' else ''}" for k, n in routes["by_number_of_washes"].items())
     return [
         ("Solvents in scope", pool["costable_in_scope"], str(pool["costable_in_scope"]),
@@ -208,7 +210,7 @@ def summary_rows(data: dict[str, Any]) -> list[tuple[str, int, str, str]]:
          f"{pool['costable_outside_scope']} lie outside the \u201c{pool['scope']}\u201d scope"),
         ("Clear the thermodynamic screen", sum(x["passed"] for x in screens), str(sum(x["passed"] for x in screens)),
          "solvent options for a polymer in a stream, over every wash the feed allows"),
-        ("Costed (best 3 per polymer and stream)", sum(x["costed"] for x in screens), str(sum(x["costed"] for x in screens)),
+        (f"Costed (best {kept} per polymer and stream)", sum(x["costed"] for x in screens), str(sum(x["costed"] for x in screens)),
          "each one needs its own process simulation"),
         ("BioSTEAM process runs", sims["washes_costed"] + sims.get("shredder_runs", 0), str(sims["washes_costed"] + sims.get("shredder_runs", 0)),
          f"{sims['live_simulations']} live simulations ({sims['simulated_in_this_call']} run in this call, "
@@ -231,11 +233,14 @@ def screen_lines(data: dict[str, Any]) -> list[str]:
     return lines
 
 
-SCREEN_KEY = ("dissolves: target at least 10 wt%, other polymers at most 3 wt%,",
-              "  at least 10 \u00b0C below boiling, at some temperature",
-              "+cools: and the target falls out of solution on cooling,",
-              "  the solvent stays liquid, and (if asked) is not Danger-rated",
-              "costed: the best 3 by selectivity, each simulated")
+def screen_key(data: dict[str, Any]) -> list[str]:
+    limits = data.get("screen_limits", DEFAULT_LIMITS)
+    return [f"dissolves: target at least {limits['min_solubility_pct']:g} wt%, "
+            f"other polymers at most {limits['max_retained_pct']:g} wt%,",
+            "  at least 10 \u00b0C below boiling, at some temperature",
+            "+cools: and the target falls out of solution on cooling,",
+            "  the solvent stays liquid, and (if asked) is not Danger-rated",
+            f"costed: the best {limits['max_solvents_per_stage']} by selectivity, each simulated"]
 
 
 def effort_lines(data: dict[str, Any]) -> list[str]:
@@ -288,7 +293,7 @@ def draw_summary(data: dict[str, Any], out: Path) -> None:
     y = 1.0
     side.text(0, y, "Screen, per polymer and stream", fontsize=9, color=INK, fontweight="bold", va="top", transform=side.transAxes)
     y = block(y - 0.04, screen_lines(data), 7.2, 1.5, color=INK2, family="monospace")
-    y = block(y - 0.02, list(SCREEN_KEY), 6.6, 1.4, color=MUTED, family="monospace")
+    y = block(y - 0.02, screen_key(data), 6.6, 1.4, color=MUTED, family="monospace")
     side.text(0, y - 0.04, "Effort", fontsize=9, color=INK, fontweight="bold", va="top", transform=side.transAxes)
     wrapped = [row for line in effort_lines(data) for row in textwrap.wrap(f"\u2022 {line}", 62, subsequent_indent="   ")]
     block(y - 0.09, wrapped, 7.8, 1.55, color=INK2)

@@ -616,6 +616,21 @@ def test_a_wash_that_fails_is_filed_under_its_error_code_and_the_others_still_co
     assert all(item["reason"] == "no_simulation_result" and "no convergence in" in item["detail"] for item in failed.values())
 
 
+def test_the_answer_and_its_figure_data_state_the_limits_used(monkeypatch, tmp_path):
+    monkeypatch.setenv("DISSOLVE_PATHWAY_RESULTS_DIR", str(tmp_path))
+
+    def answer(**limits):
+        out = _call(monkeypatch, _stub_table(), **limits)["data"]
+        return out["assumptions"]["washes"], json.loads(Path(out["figure_data_file"]).read_text())
+
+    said, saved = answer(min_solubility_pct=12.5, max_retained_pct=1, max_solvents_per_stage=2)
+    assert "reaches 12.5 wt% in the solvent" in said and "at or below 1 wt%, and" in said
+    assert saved["screen_limits"] == {"min_solubility_pct": 12.5, "max_retained_pct": 1.0, "max_solvents_per_stage": 2}
+    said, saved = answer()
+    assert "reaches 10 wt% in the solvent" in said and "at or below 3 wt%, and" in said
+    assert "screen_limits" not in saved  # the figure code knows the defaults
+
+
 def test_a_stream_that_two_orders_of_washes_reach_is_screened_and_simulated_once(monkeypatch):
     _stub_screens(monkeypatch)
     asked = []

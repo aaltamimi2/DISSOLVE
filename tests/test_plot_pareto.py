@@ -118,6 +118,16 @@ def test_the_summary_stages_follow_the_work_in_order_with_counts_from_the_reques
     assert "1 with 0 washes, 2 with 1 wash, 2 with 2 washes" in rows[4][3]
 
 
+def test_the_summary_states_the_limits_of_the_request():
+    asked = {**DATA, "work_summary": SUMMARY,
+             "screen_limits": {"min_solubility_pct": 7.5, "max_retained_pct": 1.0, "max_solvents_per_stage": 5}}
+    assert plot.summary_rows(asked)[2][0] == "Costed (best 5 per polymer and stream)"
+    key = plot.screen_key(asked)
+    assert key[0] == "dissolves: target at least 7.5 wt%, other polymers at most 1 wt%," and "the best 5 by" in key[-1]
+    key = plot.screen_key(DATA)
+    assert key[0] == "dissolves: target at least 10 wt%, other polymers at most 3 wt%," and "the best 3 by" in key[-1]
+
+
 def test_the_screen_table_names_each_stream_and_flags_a_polymer_nothing_dissolves():
     lines = plot.screen_lines({**DATA, "work_summary": SUMMARY})
     assert lines[1].startswith("LDPE (whole stream)") and lines[3].startswith("EVOH (after LDPE removed)")

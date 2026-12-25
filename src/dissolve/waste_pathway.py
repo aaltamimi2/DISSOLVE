@@ -36,9 +36,9 @@ _ASSUMPTIONS = {
                    "substitutability runs from zero to the sales of recovering every polymer in the feed",
     "solvent_state": "a solvent whose melting point (PubChem) is above the process's cooling temperature is excluded; a "
                      "solvent with no melting point on file is not checked",
-    "washes": "a wash dissolves one polymer; a wash qualifies only if the target reaches 10 wt% in the solvent, every polymer "
-              "left in the stream stays at or below 3 wt%, and the target falls to 1 wt% or less once cooled to the process's "
-              "precipitation temperature (and is dissolved above it)",
+    "washes": "a wash dissolves one polymer; a wash qualifies only if the target reaches {min_solubility_pct:g} wt% in the "
+              "solvent, every polymer left in the stream stays at or below {max_retained_pct:g} wt%, and the target falls to 1 "
+              "wt% or less once cooled to the process's precipitation temperature (and is dissolved above it)",
     "purity": "the retention limit is a screening criterion: at the process model's solvent-to-polymer ratio it does not "
               "guarantee purity (see retained_pickup_upper_bound_pct_of_product); no product purity is predicted",
     "resale": "after at least one wash, a residual that is a single priced polymer can be sold as that resin (at "
@@ -120,7 +120,7 @@ def _candidate_row(cand: milp.Candidate) -> dict[str, Any]:
 
 
 def _save_figure_data(problem: milp.PathwayProblem, fronts: Fronts, optima: Optima, common: dict[str, Any],
-                      selected: milp.Candidate | None, selected_for: str) -> str | None:
+                      limits: dict[str, Any], selected: milp.Candidate | None, selected_for: str) -> str | None:
     """Write every candidate pathway and the three exact fronts of this request, for scripts/plot_pareto.py.
 
     The file is the plain result of the request being answered (all candidates, not just the top few), so a user or the
@@ -147,6 +147,7 @@ def _save_figure_data(problem: milp.PathwayProblem, fronts: Fronts, optima: Opti
         "work_summary": common.get("work_summary"),
         "wash_comparison": common.get("wash_comparison"),
         "warnings": common.get("warnings"),
+        **({} if limits == plotting.DEFAULT_LIMITS else {"screen_limits": limits}),
     })
 
 
@@ -542,9 +543,11 @@ def optimize_waste_pathway(
                                                  residual_resale_fraction=float(residual_resale_price_fraction))
         distances = _distances(location_scenario, downstream_distances_mile)
         bounds = _upper_bounds(circularity_upper_bounds)
+        limits = {"min_solubility_pct": float(min_solubility_pct), "max_retained_pct": float(max_retained_pct),
+                  "max_solvents_per_stage": int(max_solvents_per_stage)}
         table = _costed_table(partial(
-            data_layer.build_stage_table, feed, max_washes=int(max_washes), max_options=int(max_solvents_per_stage), solvents=pool,
-            energy_case=energy_case, min_solubility_pct=float(min_solubility_pct), max_retained_pct=float(max_retained_pct),
+            data_layer.build_stage_table, feed, max_washes=int(max_washes), max_options=limits["max_solvents_per_stage"], solvents=pool,
+            energy_case=energy_case, min_solubility_pct=limits["min_solubility_pct"], max_retained_pct=limits["max_retained_pct"],
             plant_capacity_t=float(shared_plant_capacity_mt_per_yr) if shared_plant_capacity_mt_per_yr else None,
             avoid_danger_solvents=bool(avoid_danger_solvents), include_shredder=bool(include_shredder),
             later_wash_labor_fraction=float(later_wash_labor_fraction),
@@ -595,14 +598,15 @@ def optimize_waste_pathway(
                          "costable_solvents_outside_scope": data_layer.solvents_outside_scope()},
         "polymers_with_no_admissible_wash": sorted({item["polymer"] for item in table.no_option}),
         "washes_that_failed": table.failed, "warnings": warnings,
-        "assumptions": _ASSUMPTIONS, "downstream_data_notes": data_layer.DOWNSTREAM_NOTES,
+        "assumptions": {**_ASSUMPTIONS, "washes": _ASSUMPTIONS["washes"].format(**limits)},
+        "downstream_data_notes": data_layer.DOWNSTREAM_NOTES,
         "seconds": round(time.monotonic() - started, 1),
     }
     front = fronts[pareto] if pareto else None
     best = None if pareto else optima[objective]["candidate"]
     if best is None and not pareto:
         return tool_error(tool, "no feasible pathway", error_code="no_feasible_pathway", **common)
-    common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, best,
+    common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, limits, best,
                                                    f"pareto={pareto}" if pareto else f"objective={objective}")
     if draw_plot:
         common.update(_render_figure(common["figure_data_file"]))
