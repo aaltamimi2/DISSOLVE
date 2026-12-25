@@ -524,7 +524,16 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
     assert payload["selection"]["solvent_count"] == 69
     assert app.handle_command("/clear") is False
     assert app.session["solvent_scope"] == {"scope": "common"}  # a new session screens the curated solvents
-    assert "handle_command" not in inspect.getsource(app.ask)
+    asked = []
+
+    def model_turn(query, **_kwargs):
+        asked.append(query)
+        return agent.TurnResult(answer="ok", status="completed", tool_trace=[], turn_record="")
+
+    monkeypatch.setattr("dissolve.cli.run_turn", model_turn)
+    app.ask("/solvents all")  # a question is never read as a command
+    assert asked == ["/solvents all"]
+    assert app.session["solvent_scope"] == {"scope": "common"}
 
 
 def test_a_session_can_live_in_a_store_the_caller_supplies(tmp_path, monkeypatch):

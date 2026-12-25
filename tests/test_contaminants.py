@@ -6,6 +6,8 @@ import inspect
 import io
 import json
 import math
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +21,7 @@ import pytest
 from guards import block_conformers, block_processes
 from rich.console import Console
 
-from dissolve import contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking
+from dissolve import agent, contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking
 from dissolve import contaminants as C
 from dissolve import cosmo_logp as cl
 from dissolve.cli import (
@@ -271,12 +273,11 @@ def _data(raw: str) -> dict:
 
 
 def test_lookup_is_the_table_and_the_parser_is_gone():
-    source = Path(contaminants.__file__).read_text()
-    assert "_TRAILING_SHORT_NAME" not in source
-    assert "_name_aliases" not in source
-    assert r"\(([^)]+)\)\s*$" not in source
-    assert "import re" not in source
-    assert "FROM contaminant_aliases" in source
+    for row in _rows():
+        assert contaminants._expand([row[0]])[0] == [row[2]]  # every alias of the table, and nothing derived from one:
+    invented = ["a new phthalate (DEHP)", "(DEHP)", "di-(2-ethylhexyl) phthalate"]
+    assert not {_key(name) for name in invented} & {row[0] for row in _rows()}
+    assert contaminants._expand(invented)[:2] == ([], invented)
     assert not hasattr(contaminants, "_TRAILING_SHORT_NAME")
     assert not hasattr(contaminants, "_name_aliases")
     supported, unsupported, families, _uncovered = contaminants._expand(
@@ -297,8 +298,7 @@ def test_lookup_is_the_table_and_the_parser_is_gone():
     parameters = inspect.signature(separation.plan_multistage_separation).parameters
     assert "contaminants" in parameters and "contaminant_route" in parameters
     assert "contaminant_mode" not in parameters  # no setting and no mode argument (owner, 2026-10-05)
-    planner = Path(separation.__file__).read_text()
-    assert "def plan_multistage_separation_with_contaminants" not in planner
+    assert not hasattr(separation, "plan_multistage_separation_with_contaminants")
 
 
 def test_eight_shorts_and_hfpo_catalog_rows_serve_the_basis():
@@ -405,7 +405,16 @@ def test_old_setting_commands_print_the_note_and_store_nothing(tmp_path, monkeyp
         assert app.handle_command(text) is False
     assert "contaminant_mode" not in app.session
     assert buf.getvalue().count("Contaminant removal has no setting") == 6
-    assert "handle_command" not in inspect.getsource(app.ask)
+    asked = []
+
+    def model_turn(query, **_kwargs):
+        asked.append(query)
+        return agent.TurnResult(answer="ok", status="completed", tool_trace=[], turn_record="")
+
+    monkeypatch.setattr(cli, "run_turn", model_turn)
+    app.ask("/contaminant strap")  # a question is never read as a command
+    assert asked == ["/contaminant strap"]
+    assert buf.getvalue().count("Contaminant removal has no setting") == 6
     for gone in ("_contaminant_picker_options", "_format_contaminant_default", "_last_contaminant_screen"):
         assert not hasattr(cli, gone)
     assert not hasattr(CliApp, "_pick_contaminant_mode") and not hasattr(CliApp, "_run_contaminant_compare")
@@ -1004,11 +1013,29 @@ def _ldpe_step(payload: dict, *, others: set[str] | None = None) -> dict:
     )
 
 
-def test_no_parallel_planner():
-    source = Path(separation.__file__).read_text()
-    assert "def plan_multistage_separation_with_contaminants" not in source
-    assert "contaminant_removal.assess" in inspect.getsource(separation.plan_multistage_separation)
-    assert "strap_at_stage" in inspect.getsource(contaminant_removal.assess)
+def test_no_parallel_planner(monkeypatch):
+    """The one planner has its steps assessed by contaminant_removal, which asks the STRAP screen at each stage."""
+    answers = {"assess": [], "strap_at_stage": []}
+
+    def recorded(module, name):
+        real = getattr(module, name)
+
+        def call(*args, **kwargs):
+            answers[name].append(real(*args, **kwargs))
+            return answers[name][-1]
+
+        monkeypatch.setattr(module, name, call)
+
+    recorded(contaminant_removal, "assess")
+    recorded(contaminants, "strap_at_stage")
+    plan = _data(separation.plan_multistage_separation(["LDPE", "PET"], contaminants=["DEHP"]))
+    (_steps, summary), = answers["assess"]
+    assert json.loads(json.dumps(summary)) == plan["contaminant_removal"]
+    assert answers["strap_at_stage"]
+    assert [(stage["verdict"], stage["reason"]) for stage in answers["strap_at_stage"]] == [
+        (stage["verdict"], stage["reason"]) for stage in summary["strap"]["stages"]]
+    assert [tool.name for tool in agent.REGISTRY if tool.name.startswith("plan_")] == ["plan_multistage_separation"]
+    assert not hasattr(separation, "plan_multistage_separation_with_contaminants")
     for gone in ("_embed_leaching_route", "_stamp_strap_route", "_stamp_strap_step", "_planner_contaminant_mode"):
         assert not hasattr(separation, gone)
 
@@ -1783,11 +1810,27 @@ def test_dehp_conformer_generation_is_one_molecule_of_66_atoms():
 
 
 def test_tea_separation_contaminants_do_not_import_cosmo_logp():
-    """Hold-to 4: no planner/TEA bind of a computed logD."""
-    src = Path(__file__).resolve().parents[1] / "src" / "dissolve"
-    for name in ("tea.py", "separation.py", "contaminants.py"):
-        text = (src / name).read_text()
-        assert "cosmo_logp" not in text
+    """Hold-to 4: no planner/TEA bind of a computed logD. A new interpreter imports the three and runs them."""
+    program = """
+import sys
+from dissolve import contaminants, separation, tea
+from dissolve.contracts import parse_tool_result
+tea._live_tea_blocker = lambda: None
+for raw in (
+    contaminants.screen_contaminant_leaching("LDPE", ["DEP"], solvents=["toluene"]),
+    separation.plan_multistage_separation(["LDPE", "PET"], contaminants=["DEHP"]),
+    tea.lookup_admitted_process_records(target_polymer="LDPE"),
+):
+    assert parse_tool_result(raw)["data"]["success"] is True, raw
+print("cosmo_logp" in " ".join(sys.modules))
+import dissolve.cosmo_logp
+print("cosmo_logp" in " ".join(sys.modules))
+"""
+    source_root = Path(contaminants.__file__).resolve().parents[1]
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=False,
+        env={**os.environ, "PYTHONPATH": str(source_root)})
+    assert done.stdout.split() == ["False", "True"], done.stderr
 
 
 def test_leftover_cl1_banana_still_invalid_and_accept_test_2_unchanged():
@@ -1820,7 +1863,7 @@ def test_leftover_cl1_banana_still_invalid_and_accept_test_2_unchanged():
     assert pass_row.get("passes") is True
 
 
-def test_ingest_smiles_binds_inchikey_and_does_not_run_dft():
+def test_ingest_smiles_binds_inchikey_and_does_not_run_dft(held_files_only):
     pytest.importorskip("rdkit")
     dep = cl.ingest_smiles(cl.DEP_SMILES)
     assert dep["success"] is True
@@ -1839,11 +1882,6 @@ def test_ingest_smiles_binds_inchikey_and_does_not_run_dft():
     assert refused["dft_ran"] is False
     empty = cl.ingest_smiles("   ")
     assert empty["error_code"] == "invalid_smiles"
-    src = Path(cl.__file__).read_text()
-    body = src.split("def ingest_smiles", 1)[1].split("def generate_conformers", 1)[0]
-    assert "generate_conformers(" not in body
-    assert "orca_opt_input" not in body
-    assert "subprocess" not in body
 
 
 def test_table_solvent_set_is_thirty_three_and_orca_route_is_five():
@@ -1903,10 +1941,17 @@ def test_real_cosmobase_covers_thirty_two_table_solvents_and_not_xylene():
 
 
 def test_no_dft_override_knobs_on_the_parameterised_level():
-    """Hold-to 2: a different level still yields a σ-profile and nothing raises."""
-    text = Path(cl.__file__).read_text()
-    assert "dftfunc" not in text.lower()
-    assert "dftbas" not in text.lower()
+    """Hold-to 2: a different level still yields a σ-profile and nothing raises, so no argument may change it."""
+    functions = [value for value in vars(cl).values() if inspect.isfunction(value) and value.__module__ == cl.__name__]
+    arguments = {name.lower() for function in functions for name in inspect.signature(function).parameters}
+    assert {"smiles", "maxcore_mb"} <= arguments
+    assert not [name for name in arguments if re.search("func|basis|dftbas|level|theory|keyword|method", name)]
+    atoms = [cl.Atom("C", 0, 0, 0)]
+    assert cl.orca_opt_input(atoms).startswith("! OPT BP86 def2-TZVP(-f) TightSCF\n")
+    assert cl.orca_cosmors_input(atoms).startswith("! COSMORS(Water)\n")  # ORCA's own keyword, which fixes the level
+    for knob in ("--dftfunc", "--dftbas", "--functional", "--basis"):
+        with pytest.raises(ValueError):
+            _parse_contaminant_slash(["logp", "--smiles", "CCO", knob, "B3LYP"])
     assert cl.DFT_FUNCTIONAL == "BP86"
     assert cl.DFT_BASIS_OPT == "def2-TZVP(-f)"
     assert cl.DFT_BASIS_SP == "def2-TZVPD"
@@ -2143,9 +2188,6 @@ def test_one_octanol_is_labelled_2002_and_does_not_start_dft(tmp_path, held_file
     assert row["parameterisation"] == "2002"
     assert row["engine"] == "turbomole"
     assert row["dft_ran"] is False
-    body = Path(cl.__file__).read_text().split("def compute_delta_logd", 1)[1]
-    assert "subprocess" not in body
-    assert "generate_conformers(" not in body
 
 
 def test_compute_delta_logd_does_not_write_the_logd_table(tmp_path):
@@ -2207,9 +2249,6 @@ def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, held_file
     assert by_line[5]["validation_status"] == cl.VALIDATION_COMPUTED_UNVALIDATED
     assert by_line[5]["validated_ok"] is False
     assert cl.ACCEPT_TOLERANCE_LOG_UNITS == 1.5
-    body = Path(cl.__file__).read_text().split("def compute_delta_logd_batch", 1)[1]
-    assert "subprocess" not in body
-    assert "generate_conformers(" not in body
     assert "field_origin" not in payload
 
 
@@ -2308,11 +2347,8 @@ def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
     assert contaminant["field_origin"] != cl.FIELD_ORIGIN_COMPUTED
     assert contaminant["tabulated_logd"] == contaminant["logd"]
     assert contaminant["computed_delta_logd"] is None
-    src = Path(__file__).resolve().parents[1] / "src" / "dissolve"
-    assert "cosmo_logp" not in (src / "tea.py").read_text()
-    assert "cosmo_logp" not in (src / "separation.py").read_text()
-    assert "cosmo_logp" not in (src / "contaminants.py").read_text()
-    assert "INSERT" not in (src / "contaminants.py").read_text()
+    with pytest.raises(duckdb.InvalidInputException, match="read-only"):
+        contaminants._connection().execute("INSERT INTO logd SELECT * FROM logd LIMIT 1")
 
 
 def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulated():
@@ -3198,9 +3234,6 @@ def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path, held_files_only):
     assert row["route"] == cl.COSMOBASE_ROUTE
     assert row["parameterisation"] == "2002"
     assert row["parameterisation"] != "24a"
-    body = Path(cl.__file__).read_text().split("def compute_delta_logd", 1)[1]
-    assert "subprocess" not in body
-    assert "generate_conformers(" not in body
     coverage = cl.solvent_route_coverage(solvents_dir=solvents)
     assert coverage["n_orca"] == 5
     water = cl.submit_solvent_dft_job(
@@ -3281,9 +3314,6 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
     after = hashlib.sha256(db.read_bytes()).hexdigest()
     assert before == after
     assert before.startswith("866d769b")
-    body = Path(cl.__file__).read_text().split("def compute_delta_logd", 1)[1]
-    assert "subprocess" not in body
-    assert "generate_conformers(" not in body
 
 
 def test_duckdb_pin_unmoved():

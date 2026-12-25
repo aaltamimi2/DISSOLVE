@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import sys
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -1457,12 +1459,12 @@ _FENCE = (
 
 def _strike_phrases() -> tuple[str, ...]:
     return (
-        "562" + " screenable",
-        "102 of the " + "562",
-        "covers" + " 452",
-        "8 have" + " neither",
-        "100 solvents" + " where both",
-        "differ by " + "0.28",
+        "562 screenable",
+        "102 of the 562",
+        "covers 452",
+        "8 have neither",
+        "100 solvents where both",
+        "differ by 0.28",
     )
 
 
@@ -1535,14 +1537,13 @@ def test_frozen_copy_matches_census_json():
     ]
 
 
-def test_fence_and_incoming_omit_strike_phrases():
-    phrases = _strike_phrases()
-    blob = _FENCE + Path(__file__).read_text(encoding="utf-8")
-    cli_src = (_ROOT / "src" / "dissolve" / "cli.py").read_text(encoding="utf-8")
-    for phrase in phrases:
+def test_fence_and_package_omit_strike_phrases():
+    """Counts of an older census that no text of the package may state."""
+    package = "\n".join(path.read_text(encoding="utf-8") for path in Path(safety.__file__).parent.rglob("*.py"))
+    assert "green_screen=screen_green_solvent_candidates" in package  # the fence is built there
+    for phrase in _strike_phrases():
         assert phrase not in _FENCE
-        assert phrase not in blob
-        assert phrase not in cli_src
+        assert phrase not in package
 
 
 def test_banner_names_safety_after_solvents(tmp_path, monkeypatch):
@@ -1556,12 +1557,32 @@ def test_banner_names_safety_after_solvents(tmp_path, monkeypatch):
     assert solvents_at < safety_at < contaminant_at
 
 
-def test_safety_helper_is_format_only():
-    src = inspect.getsource(format_published_hazard_methods_copy)
-    src += inspect.getsource(CliApp._handle_safety_command)
-    assert "duckdb" not in src
-    assert "_gscore" not in src
-    assert "import " not in inspect.getsource(format_published_hazard_methods_copy)
+def _package_files_run_by(monkeypatch, call) -> set[str]:
+    """The package's files whose functions ``call`` runs, with duckdb out of reach."""
+    package = Path(safety.__file__).parent
+    files: set[str] = set()
+
+    def note(frame, event, _argument):
+        path = Path(frame.f_code.co_filename)
+        if event == "call" and package in path.parents:
+            files.add(path.name)
+
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+    sys.setprofile(note)
+    try:
+        call()
+    finally:
+        sys.setprofile(None)
+    return files
+
+
+def test_safety_helper_is_format_only(tmp_path, monkeypatch):
+    """/safety prints frozen numbers: it runs nothing of the package but the command line's own code."""
+    app, buf = _app(tmp_path, monkeypatch)
+    assert _package_files_run_by(monkeypatch, lambda: app.handle_command("/safety")) == {"cli.py"}
+    assert _plain(buf) == _FENCE
+    assert _package_files_run_by(monkeypatch, lambda: safety.score_chem21_she("water", inputs=_inputs())) == {
+        "safety.py"}
 
 
 def test_keep_outs_ident_parent_tree():
@@ -1605,12 +1626,13 @@ def test_doctor_published_hazard_methods_detail_and_facts(tmp_path, monkeypatch)
     assert check["census_json"] == _CENSUS_SHA256
 
 
-def test_doctor_check_helper_is_format_only():
-    src = inspect.getsource(published_hazard_methods_doctor_check)
-    assert "connect" not in src
-    assert "_gscore" not in src
-    assert "dissolve.safety" not in src
-    assert "import " not in src
+def test_doctor_check_helper_is_format_only(monkeypatch):
+    asset = _KEEP_OUTS[0][1]
+    rows = []
+    files = _package_files_run_by(monkeypatch, lambda: rows.append(
+        published_hazard_methods_doctor_check(asset_sha256=asset, census_json_path=_CENSUS_JSON)))
+    assert files == {"cli.py"}
+    assert rows[0]["status"] == "pass" and rows[0]["detail"] == _DOCTOR_DETAIL
 
 
 def test_doctor_detail_omits_strike_phrases():
