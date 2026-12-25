@@ -2247,20 +2247,20 @@ _VERDICT_ORDER = {"leaches": 0, "undetermined": 1, "not miscible": 2, "stays in 
 _SWEEP_LIMIT = 60  # contaminants per all-solvent screen: 60 x 32 solvents keeps the table readable
 
 
-def _partition_screen(con: duckdb.DuckDBPyConnection, product: str, campaign: str, solvent_key: str,
-                      chosen: Sequence[int], families: Sequence[Mapping[str, Any]], temperature_c: float,
-                      release: tuple[Path, dict[str, str]] | None = None,
-                      ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str, dict[str, Any],
-                                 list[dict[str, Any]]]:
-    """One polymer into one solvent: a row per computed contaminant, the ones the release did not compute, the polymer's
-    state in that solvent, the miscibility regime used, every regime's temperature, and, above 25 °C, the computed
-    contaminants the temperature extension does not hold (they get no row: a 25 °C logP is not stood in for them)."""
+#: What the release stores for one polymer and one solvent: each miscibility regime's temperature, a record per contaminant
+#: (identity, logP at 25 °C, miscibility in the regime used), and above 25 °C the temperature extension's logP.
+_Stored = tuple[dict[str, float], list[tuple], Optional[dict[tuple[str, str, str], float]]]
+
+
+def _miscibility_regime(regimes: Mapping[str, float], temperature_c: float) -> str:
+    high = regimes.get("high")
+    return "high" if high is not None and temperature_c >= (25.0 + high) / 2.0 else "rt"
+
+
+def _stored_partition(con: duckdb.DuckDBPyConnection, campaign: str, solvent_key: str, chosen: Sequence[int],
+                      temperature_c: float, release: tuple[Path, dict[str, str]] | None) -> _Stored:
     regimes = dict(con.execute("SELECT regime, max(temperature_c) FROM lle WHERE solvent = ? GROUP BY 1",
                                [solvent_key]).fetchall())
-    high = regimes.get("high")
-    regime = "high" if high is not None and temperature_c >= (25.0 + high) / 2.0 else "rt"
-    state = _polymer_status(product, solvent_key, temperature_c, _PLASTCHEM_THRESHOLDS)
-    rows, not_computed = [], []
     records = con.execute(
         """SELECT c.inchikey, c.name, c.cas, c.smiles, c.computed, c.status, c.reason, p.logp, p.status, l.miscible,
                   l.status, l.wt_percent
@@ -2268,12 +2268,66 @@ def _partition_screen(con: duckdb.DuckDBPyConnection, product: str, campaign: st
            LEFT JOIN partition p ON p.id = c.id AND p.solvent = ? AND p.polymer = ?
            LEFT JOIN lle l ON l.id = c.id AND l.solvent = ? AND l.regime = ?
            WHERE c.id IN (SELECT unnest(?))""",
-        [solvent_key, campaign, solvent_key, regime, sorted(set(chosen))],
+        [solvent_key, campaign, solvent_key, _miscibility_regime(regimes, temperature_c), sorted(set(chosen))],
     ).fetchall()
-    at, not_at = None, []
-    if release is not None:
-        at = _logp_at(con, release, int(temperature_c), [record[0] for record in records if record[4]],
-                      solvent=solvent_key, polymer=campaign)
+    at = None if release is None else _logp_at(
+        con, release, int(temperature_c), [record[0] for record in records if record[4]],
+        solvent=solvent_key, polymer=campaign)
+    return regimes, records, at
+
+
+def _stored_partitions(con: duckdb.DuckDBPyConnection, campaign: str, solvents: Sequence[str], chosen: Sequence[int],
+                       temperature_c: float, release: tuple[Path, dict[str, str]] | None) -> dict[str, _Stored]:
+    """_stored_partition for several solvents, reading each table once: one query per solvent scanned the 2.8 million
+    partition rows 32 times to rank the panel. Records come in the order the one-solvent query gives them: as the
+    partition table lists the contaminants, then those it lacks."""
+    if not solvents:
+        return {}
+    ids = sorted(set(chosen))
+    regimes: dict[str, dict[str, float]] = {solvent: {} for solvent in solvents}
+    for solvent, regime, highest in con.execute(
+            "SELECT solvent, regime, max(temperature_c) FROM lle WHERE solvent IN (SELECT unnest(?)) GROUP BY 1, 2",
+            [solvents]).fetchall():
+        regimes[solvent][regime] = highest
+    miscibility = {(cid, solvent, regime): values for cid, solvent, regime, *values in con.execute(
+        """SELECT id, solvent, regime, miscible, status, wt_percent FROM lle
+           WHERE id IN (SELECT unnest(?)) AND solvent IN (SELECT unnest(?))""", [ids, solvents]).fetchall()}
+    joined = con.execute(
+        """SELECT p.rowid, p.solvent, c.id, p.logp, p.status, c.inchikey, c.name, c.cas, c.smiles, c.computed, c.status,
+                  c.reason
+           FROM contaminants c
+           LEFT JOIN partition p ON p.id = c.id AND p.polymer = ? AND p.solvent IN (SELECT unnest(?))
+           WHERE c.id IN (SELECT unnest(?))""", [campaign, solvents, ids]).fetchall()
+    joined.sort(key=lambda row: (row[0] is None, row[0]))
+    identities: dict[int, list[Any]] = {}
+    logp: dict[str, dict[int, tuple]] = {solvent: {} for solvent in solvents}
+    for _, solvent, cid, value, status, *identity in joined:
+        identities[cid] = identity
+        if solvent is not None:
+            logp[solvent][cid] = (value, status)
+    at = None if release is None else _logp_at(
+        con, release, int(temperature_c), [identity[0] for identity in identities.values() if identity[4]],
+        polymer=campaign)
+    stored: dict[str, _Stored] = {}
+    for solvent in solvents:
+        regime, held = _miscibility_regime(regimes[solvent], temperature_c), logp[solvent]
+        order = [*held, *(cid for cid in identities if cid not in held)]
+        stored[solvent] = regimes[solvent], [
+            (*identities[cid], *held.get(cid, (None, None)), *miscibility.get((cid, solvent, regime), (None, None, None)))
+            for cid in order], at
+    return stored
+
+
+def _partition_screen(product: str, campaign: str, solvent_key: str, stored: _Stored,
+                      families: Sequence[Mapping[str, Any]], temperature_c: float,
+                      ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str, list[dict[str, Any]]]:
+    """One polymer into one solvent: a row per computed contaminant, the ones the release did not compute, the polymer's
+    state in that solvent, the miscibility regime used, and, above 25 °C, the computed contaminants the temperature
+    extension does not hold (they get no row: a 25 °C logP is not stood in for them)."""
+    regimes, records, at = stored
+    regime = _miscibility_regime(regimes, temperature_c)
+    state = _polymer_status(product, solvent_key, temperature_c, _PLASTCHEM_THRESHOLDS)
+    rows, not_computed, not_at = [], [], []
     for inchikey, name, cas, smiles, computed, status, reason, logp, logp_status, miscible, lle_status, wt in records:
         if not computed:
             not_computed.append({"contaminant": name, "inchikey": inchikey, "campaign_status": status,
@@ -2296,7 +2350,7 @@ def _partition_screen(con: duckdb.DuckDBPyConnection, product: str, campaign: st
         if families:
             names = [family["name"] for family in families if inchikey in family["members"]]
             rows[-1]["family"] = ", ".join(names) or None
-    return rows, not_computed, state, regime, regimes, sorted(not_at, key=lambda item: item["contaminant"].lower())
+    return rows, not_computed, state, regime, sorted(not_at, key=lambda item: item["contaminant"].lower())
 
 
 def _sort_by_verdict(rows: list[dict[str, Any]]) -> None:
@@ -2356,8 +2410,10 @@ def _partition_sweep(con: duckdb.DuckDBPyConnection, tool: str, product: str, ma
                 excluded.append({"solvent": key, "normal_boiling_point_c": boiling[key]})
             continue
         screened.append(key)
-        part, missing, state, regime, _, absent = _partition_screen(con, product, mapped[0], key, chosen, families,
-                                                                    temperature_c, release)
+    stored = _stored_partitions(con, mapped[0], screened, chosen, temperature_c, release)
+    for key in screened:
+        part, missing, state, regime, absent = _partition_screen(product, mapped[0], key, stored[key], families,
+                                                                 temperature_c)
         states[key] = {"status": state["status"], "solubility_wt_pct": state.get("solubility_wt_pct"),
                        "miscibility_regime": regime}
         extra = {} if release is None else {
@@ -2490,8 +2546,9 @@ def screen_contaminant_partitioning(
     if selection is not None:  # a structural class: only its members, within any names or families given
         chosen = [cid for cid in chosen if cid in selection]
         families = []  # a narrowed family's coverage would read as missing members; the filter describes the set
-    rows, not_computed, state, regime, regimes, not_at = _partition_screen(
-        con, product, mapped[0], solvent_key, chosen, families, temperature_c, release)
+    stored = _stored_partition(con, mapped[0], solvent_key, chosen, temperature_c, release)
+    rows, not_computed, state, regime, not_at = _partition_screen(
+        product, mapped[0], solvent_key, stored, families, temperature_c)
     order = _VERDICT_ORDER
     _sort_by_verdict(rows)
     verdicts = {name: sum(row["leaching_verdict"] == name for row in rows) for name in order}
@@ -2517,7 +2574,7 @@ def screen_contaminant_partitioning(
         polymer=product, polymer_model=f"{mapped[0]} oligomer ensemble ({mapped[1]} conformers)",
         polymer_model_shared_with_other_materials=bool(mapped[2]),
         solvent=solvent_key, temperature_c=temperature_c, logp_temperature_c=float(logp_t), **temperature_fields,
-        miscibility_regime=regime, miscibility_temperature_c=regimes.get(regime), miscibility_basis=_MISCIBLE_BASIS,
+        miscibility_regime=regime, miscibility_temperature_c=stored[0].get(regime), miscibility_basis=_MISCIBLE_BASIS,
         polymer_state=state, polymer_state_basis="stored COSMO-RS polymer solubility grid (legacy)",
         served_convention=meta.get("served_convention"), release_status=meta.get("release_status"),
         evaluated=len(rows), verdict_counts=verdicts,
