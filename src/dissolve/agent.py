@@ -14,8 +14,9 @@ from collections.abc import Sequence as AbcSeq
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from html.entities import html5 as _HTML5_ENTITIES
-from types import UnionType
+from types import MappingProxyType, UnionType
 from urllib.parse import urlsplit
 from typing import (
     Any,
@@ -794,6 +795,16 @@ def _guarded_calls(calls: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
     return kept, "; ".join(parts)
 
 
+@lru_cache(maxsize=128)
+def _argument_kinds(spec: Tool) -> AbcMapping[str, frozenset[str]]:
+    """The JSON types each argument of a tool takes, by its schema."""
+    kinds = {}
+    for name, prop in _schema_item(spec)["parameters"]["properties"].items():
+        types = [part.get("type") for part in prop.get("anyOf") or [prop]]
+        kinds[name] = frozenset(t for item in types for t in (item if isinstance(item, list) else [item]) if t)
+    return MappingProxyType(kinds)
+
+
 def _with_json_text_decoded(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     """The call with a non-text argument that arrived as its JSON text decoded: '["PVC"]' becomes ["PVC"], '100'
     becomes 100, and 'true' or 'True' becomes True.
@@ -803,16 +814,12 @@ def _with_json_text_decoded(name: str, kwargs: dict[str, Any]) -> dict[str, Any]
     does not take a string is decoded, and only when the text parses to a kind of value the schema takes (a list, an
     object, an integer, a number or a boolean; a boolean in any letter case, as 'False' sent as text would otherwise
     read as on); anything else is left as sent, so the tool still refuses it in its own words."""
-    props = tool_schema_for(name)["parameters"]["properties"]
+    accepted = _argument_kinds(BY_NAME[name])
     out = dict(kwargs)
     for key, value in kwargs.items():
-        if not isinstance(value, str) or key not in props:
+        if not isinstance(value, str) or key not in accepted:
             continue
-        spec = props[key]
-        kinds: set[str] = set()
-        for part in spec.get("anyOf") or [spec]:
-            t = part.get("type")
-            kinds.update(t if isinstance(t, list) else [t] if t else [])
+        kinds = accepted[key]
         if "string" in kinds or not kinds & {"array", "object", "integer", "number", "boolean"}:
             continue
         if "boolean" in kinds and value.strip().lower() in ("true", "false"):
