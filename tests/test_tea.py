@@ -3600,6 +3600,31 @@ STRAP_chemicals_outline = bst.ChemicalsOutline([
 '''
 
 
+def _setpoints(process) -> dict[str, float]:
+    """A committed process as the worker is asked for it: the capacity in wt %."""
+    return {
+        "dissolution_temperature_c": process.dissolution_temperature_c,
+        "precipitation_temperature_c": process.precipitation_temperature_c,
+        "dissolution_capacity": process.dissolution_capacity_wt_per_vol * 100.0,
+    }
+
+
+def _shown_standing(payload: dict) -> tuple:
+    """What a caller can see of a live MSP's standing, on the payload and beside the MSP."""
+    return tuple((part.get("can_cite_as_validated_process"), part.get("process_parameter_status"))
+                 for part in (payload, payload["tea"]))
+
+
+def _assert_standing_is_bound(payload: dict) -> None:
+    """A served MSP says whether it can be cited and, when it cannot, names its status, in both places."""
+    assert payload["tea"]["msp_usd_per_kg"] is not None
+    shown = _shown_standing(payload)
+    provisional = any(citable is False for citable, _status in shown)
+    for citable, status in shown:
+        assert citable is not None
+        assert not provisional or status["msp_usd_per_kg"]
+
+
 def _committed_pe_toluene_config(**overrides):
     committed = params.COMMITTED_PAIR_STEPS[("PE", "toluene")]
     config = {
@@ -3608,7 +3633,7 @@ def _committed_pe_toluene_config(**overrides):
         "target_plastic_percent": 60.0,
         "processing_capacity": 20_000.0,
         "energy_case": "C1",
-        **params.process_config_from_assumptions(committed),
+        **_setpoints(committed),
         "solvent_price": 1.312,
         "solvent_loss_pct": 0.01,
         "feedstock_distance_km": 0.0,
@@ -3890,16 +3915,6 @@ def test_refuse_reason_is_populated_for_every_refused_polymer():
         )
 
 
-def test_unlabelled_live_msp_is_a_standing_defect():
-    bare = {
-        "success": True,
-        "tea": {"msp_usd_per_kg": 1.25},
-    }
-    defects = params.live_number_standing_defects(bare)
-    assert defects
-    assert any("can_cite_as_validated_process is absent" in item for item in defects)
-
-
 def test_run_binds_standing_on_injected_live_success(monkeypatch):
     monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
     unlabelled = {
@@ -3931,7 +3946,7 @@ def test_run_binds_standing_on_injected_live_success(monkeypatch):
     }
     pes = tea._run(dict(config), "live", 1)
     assert pes["success"] is True
-    assert not params.live_number_standing_defects(pes)
+    _assert_standing_is_bound(pes)
     assert pes["tea"]["can_cite_as_validated_process"] is False
     assert pes["tea"]["process_parameter_status"]["msp_usd_per_kg"]
     row = tea._comparison_row("pes", pes)
@@ -3943,7 +3958,7 @@ def test_run_binds_standing_on_injected_live_success(monkeypatch):
     unlabelled["target_plastic"] = "LDPE"
     ldpe_wrong_precip = tea._run(dict(config), "live", 1)
     assert ldpe_wrong_precip["success"] is True
-    assert not params.live_number_standing_defects(ldpe_wrong_precip)
+    _assert_standing_is_bound(ldpe_wrong_precip)
     assert ldpe_wrong_precip["tea"]["can_cite_as_validated_process"] is False
     assert "precipitation_temperature_c" in ldpe_wrong_precip[
         "live_parameter_standing"
@@ -3952,12 +3967,10 @@ def test_run_binds_standing_on_injected_live_success(monkeypatch):
     config["precipitation_temperature_c"] = 35.0
     ldpe = tea._run(dict(config), "live", 1)
     assert ldpe["success"] is True
-    assert not params.live_number_standing_defects(ldpe)
+    _assert_standing_is_bound(ldpe)
     assert ldpe["tea"]["can_cite_as_validated_process"] is True
-    assert params.live_standing_signature(pes) != params.live_standing_signature(ldpe)
-    assert params.live_standing_signature(ldpe_wrong_precip) != (
-        params.live_standing_signature(ldpe)
-    )
+    assert _shown_standing(pes) != _shown_standing(ldpe)
+    assert _shown_standing(ldpe_wrong_precip) != _shown_standing(ldpe)
 
 
 def test_standing_shape_keeps_validated_apart_from_correct(monkeypatch):
@@ -4012,7 +4025,7 @@ def test_standing_shape_keeps_validated_apart_from_correct(monkeypatch):
 
     assert committed["tea"]["msp_usd_per_kg"] == STANDING_SHAPE_TOLUENE["msp_usd_per_kg"]
     assert committed["can_cite_as_validated_process"] is True
-    assert not params.live_number_standing_defects(committed)
+    _assert_standing_is_bound(committed)
 
     assert moved["tea"]["msp_usd_per_kg"] == STANDING_SHAPE_TOLUENE["msp_usd_per_kg"]
     assert moved["can_cite_as_validated_process"] is False
@@ -4025,12 +4038,8 @@ def test_standing_shape_keeps_validated_apart_from_correct(monkeypatch):
     assert dodecane["can_cite_as_validated_process"] is False
     assert dodecane["live_parameter_standing"]["committed_pair"] is None
     assert dodecane["process_parameter_status"]["msp_usd_per_kg"]
-    assert params.live_standing_signature(committed) != (
-        params.live_standing_signature(dodecane)
-    )
-    assert params.live_standing_signature(committed) != (
-        params.live_standing_signature(moved)
-    )
+    assert _shown_standing(committed) != _shown_standing(dodecane)
+    assert _shown_standing(committed) != _shown_standing(moved)
 
 
 def test_parent_refuses_unlabelled_provisional_live_result():
@@ -7217,7 +7226,7 @@ def _pe_toluene_sheet(**overrides):
     buffer = {
         "target_polymer": "LDPE",
         "solvent": "Toluene",
-        **params.process_config_from_assumptions(committed),
+        **_setpoints(committed),
     }
     buffer.update(overrides)
     return buffer
@@ -8383,7 +8392,7 @@ def test_hdpe_does_not_cite_the_pe_chemistry_as_validated():
     """B06-R1: HDPE used the PE row (920 kg/m3, the LDPE range) marked validated, so an HDPE run at the committed
     PE/Toluene setpoints could be cited as the validated plant."""
     committed = params.committed_process_for("PE", "toluene")
-    config = params.process_config_from_assumptions(committed)
+    config = _setpoints(committed)
     assert params.parameters_are_provisional(params.POLYMERS["HDPE"], "toluene", config) is True
     assert params.parameters_are_provisional(params.POLYMERS["LDPE"], "toluene", config) is False
 

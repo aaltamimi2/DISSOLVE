@@ -59,7 +59,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import json
 import math
 import os
 import sys
@@ -674,21 +673,6 @@ def process_assumptions_for(
     return committed if committed is not None else row.process
 
 
-def process_config_from_assumptions(
-    process: ProcessAssumptions,
-) -> dict[str, float]:
-    """Worker-facing knobs for standing comparison, not for configuring the plant.
-
-    ``dissolution_capacity`` is wt % so it can be compared with the request
-    config that ``set_dissolution_capacity`` later divides by 100.
-    """
-    return {
-        "dissolution_temperature_c": process.dissolution_temperature_c,
-        "precipitation_temperature_c": process.precipitation_temperature_c,
-        "dissolution_capacity": process.dissolution_capacity_wt_per_vol * 100.0,
-    }
-
-
 def _close(left: float, right: float, abs_tol: float = 1e-9) -> bool:
     return math.isclose(float(left), float(right), rel_tol=0.0, abs_tol=abs_tol)
 
@@ -1020,70 +1004,6 @@ def admit_live_target(
         package_oligomer_present=oligomer_present,
         oligomer_injection_required=inject,
         row=row,
-    )
-
-
-def live_number_standing_defects(payload: Mapping[str, Any]) -> list[str]:
-    """Defects if a served live MSP is not bound to standing on the same object.
-
-    Bound to the subject (the MSP and its standing), not to a nearby
-    lookup flag. A payload whose ``tea`` object contains an MSP and no
-    ``can_cite_as_validated_process`` is the unlabelled-provisional
-    failure: it serializes like a validated number.
-    """
-    defects: list[str] = []
-    if not isinstance(payload, Mapping) or payload.get("success") is not True:
-        return defects
-    tea = payload.get("tea") if isinstance(payload.get("tea"), Mapping) else {}
-    if tea.get("msp_usd_per_kg") is None:
-        return defects
-    top_cite = payload.get("can_cite_as_validated_process")
-    tea_cite = tea.get("can_cite_as_validated_process")
-    top_status = (payload.get("process_parameter_status") or {})
-    tea_status = (tea.get("process_parameter_status") or {})
-    if not isinstance(top_status, Mapping):
-        top_status = {}
-    if not isinstance(tea_status, Mapping):
-        tea_status = {}
-    if tea_cite is None:
-        defects.append(
-            "tea.can_cite_as_validated_process is absent beside msp_usd_per_kg"
-        )
-    if top_cite is None:
-        defects.append(
-            "can_cite_as_validated_process is absent on the served payload"
-        )
-    provisional = tea_cite is False or top_cite is False
-    if provisional:
-        if not tea_status.get("msp_usd_per_kg"):
-            defects.append(
-                "provisional MSP on tea without process_parameter_status"
-                "[msp_usd_per_kg]"
-            )
-        if not top_status.get("msp_usd_per_kg"):
-            defects.append(
-                "provisional MSP on payload without process_parameter_status"
-                "[msp_usd_per_kg]"
-            )
-    return defects
-
-
-def live_standing_signature(payload: Mapping[str, Any]) -> str:
-    """Identity of the standing a caller can see, not of the MSP value."""
-    tea = payload.get("tea") if isinstance(payload.get("tea"), Mapping) else {}
-    return json.dumps(
-        {
-            "can_cite_as_validated_process": payload.get(
-                "can_cite_as_validated_process"
-            ),
-            "tea_can_cite_as_validated_process": tea.get(
-                "can_cite_as_validated_process"
-            ),
-            "process_parameter_status": payload.get("process_parameter_status"),
-            "tea_process_parameter_status": tea.get("process_parameter_status"),
-        },
-        sort_keys=True,
-        default=str,
     )
 
 
