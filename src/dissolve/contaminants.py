@@ -14,7 +14,6 @@ from typing import Any, Mapping, Optional, Sequence
 
 import duckdb
 
-from . import session
 from . import thermodynamics as thermo
 from .contracts import parse_tool_result, tool_error, tool_success
 from .thermodynamics import _polymer_ambiguity_error
@@ -629,36 +628,6 @@ def wash_order_key(row: Mapping[str, Any], position: int = 0) -> tuple:
     )
 
 
-def _inherited_candidate_solvents(tool: str) -> list[str]:
-    state = session.current_tool_session()
-    prior = state.last_contaminant if state and state.last_contaminant else {}
-    recommended = prior.get("recommended_solvents") or []
-    if isinstance(recommended, dict):
-        mode = {
-            "screen_contaminant_leaching": "leaching",
-            "screen_contaminant_strap_removal": "strap_contaminant_removal",
-        }.get(tool)
-        if mode:
-            candidates = list(recommended.get(mode) or [])
-        else:
-            candidates = [
-                item
-                for values in recommended.values()
-                for item in list(values or [])
-            ]
-    else:
-        candidates = list(recommended)
-    if not candidates:
-        candidates = [
-            item.get("solvent")
-            for item in prior.get("candidate_conditions") or []
-            if item.get("solvent")
-        ]
-    return list(dict.fromkeys(
-        str(item).strip() for item in candidates if str(item).strip()
-    ))
-
-
 def _active_thresholds(
     tool: str,
     swelling_min_wt_pct: Optional[float],
@@ -944,6 +913,7 @@ def _inputs(
             if member not in others:
                 others.append(member)
     explicit_solvents = None if solvents is None else _items(solvents)
+    candidate_solvents: list[str] = []
     unsupported_solvents: list[str] = []
     if explicit_solvents is not None:
         known_solvents = [
@@ -953,10 +923,6 @@ def _inputs(
             item for item in explicit_solvents if item not in known_solvents
         ]
         candidate_solvents = known_solvents
-    else:
-        candidate_solvents, _ = session.resolve_candidate_argument(
-            None, _inherited_candidate_solvents(tool),
-        )
     requested_maximum = _finite(max_temperature_c)
     strict = bool(strict_maximum and requested_maximum is not None)
     maximum = _grid_ceiling(requested_maximum, strict)
