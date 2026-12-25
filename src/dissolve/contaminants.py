@@ -52,45 +52,9 @@ WASH_AUTO_BANDS = frozenset({"recommended", "problematic"})
 _BAND_ORDER = {"recommended": 0, "problematic": 1, "hazardous": 2}
 
 
-@dataclass(frozen=True)
-class ContaminantCriterionContract:
-    """One numeric contaminant criterion and what crossing it means.
-
-    The logD verdict was an inline ``logd > 0`` in two places, which is fine
-    until something has to DRAW the boundary: a figure that shades its own
-    idea of the pass region can disagree with the verdict it is illustrating
-    and nothing would catch it. Stating the threshold, its direction, and
-    the physical reading once lets the screen and the view share one
-    boundary, and lets the view label it without inventing prose.
-    """
-
-    name: str
-    axis: str
-    threshold: float
-    pass_direction: str
-    pass_meaning: str
-    fail_meaning: str
-
-    def passes(self, value: object) -> bool:
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return False
-        number = float(value)
-        if not math.isfinite(number):
-            return False
-        return (
-            number > self.threshold if self.pass_direction == "above"
-            else number < self.threshold
-        )
-
-
-CONTAMINANT_LOGD_CRITERION = ContaminantCriterionContract(
-    name="logd_pass",
-    axis="logD",
-    threshold=0.0,
-    pass_direction="above",
-    pass_meaning="positive logD partitions into the solvent (removable)",
-    fail_meaning="negative logD stays with the polymer (not removable)",
-)
+def _logd_passes(logd: Optional[float]) -> bool:
+    """A contaminant partitions into the solvent, and so can be removed, when its logD is above 0."""
+    return logd is not None and math.isfinite(logd) and logd > 0
 
 
 def default_thresholds(*, include_precipitation: bool) -> dict[str, float]:
@@ -518,17 +482,14 @@ def _unspecified_only_basis(solvent: str, contaminants: Sequence[str]) -> bool:
 
 
 def _leaching_basis(contaminants: Sequence[str]) -> tuple[bool, list[str]]:
-    """Workbook solvents whose logD meets CONTAMINANT_LOGD_CRITERION.
+    """Workbook solvents that at least one of the contaminants partitions into.
 
     Named on the unspecified-STRAP refuse so the caller can see whether
     leaching exists. Not a mode fallback.
     """
     names: list[str] = []
     for solvent in _solvent_names(contaminants):
-        if any(
-            CONTAMINANT_LOGD_CRITERION.passes(_logd(solvent, item))
-            for item in contaminants
-        ):
+        if any(_logd_passes(_logd(solvent, item)) for item in contaminants):
             names.append(solvent)
     return bool(names), names
 
@@ -810,48 +771,33 @@ def _contaminant_rows(
     lookup = _contaminant_lookup()
     solvent_key = _key(solvent)
     for contaminant in contaminants:
-        identity = lookup.get(_key(contaminant))
-        overlay = None
-        if identity is not None and computed_by_pair:
-            overlay = computed_by_pair.get((identity.key, solvent_key))
-        miscibility = _miscibility(solvent, contaminant, regime)
-        table_logd = _logd(solvent, contaminant)
-        computed_value = None
-        computed_origin = None
-        computed_reference = None
-        serves_logd = False
-        if overlay is not None and overlay.get("delta_logd") is not None:
-            computed_value = float(overlay["delta_logd"])
-            computed_origin = overlay.get("field_origin") or _FIELD_ORIGIN_COMPUTED
-            computed_reference = overlay.get("reference")
-            serves_logd = bool(overlay.get("_serves_logd"))
-        if table_logd is not None:
-            logd = table_logd
-            origin = _FIELD_ORIGIN_TABULATED
-        elif computed_value is not None and serves_logd:
-            logd = computed_value
-            origin = _FIELD_ORIGIN_COMPUTED
+        identity = lookup[_key(contaminant)]
+        miscibility = _miscibility(solvent, contaminant, regime) or {}
+        tabulated = _logd(solvent, contaminant)
+        overlay = (computed_by_pair or {}).get((identity.key, solvent_key)) or {}
+        computed = float(overlay["delta_logd"]) if overlay else None
+        if tabulated is not None:
+            logd, origin = tabulated, _FIELD_ORIGIN_TABULATED
+        elif overlay.get("_serves_logd"):
+            logd, origin = computed, _FIELD_ORIGIN_COMPUTED
         else:
-            logd = None
-            origin = None
-        miscible = miscibility.get("miscible") if miscibility else None
+            logd = origin = None
+        miscible = miscibility.get("miscible")
         all_miscible &= miscible is True
-        all_positive &= CONTAMINANT_LOGD_CRITERION.passes(logd)
+        all_positive &= _logd_passes(logd)
         if logd is not None:
             minimum = logd if minimum is None else min(minimum, logd)
         rows.append({
-            **_served_identity(lookup[_key(contaminant)]),
+            **_served_identity(identity),
             "miscible": miscible, "logd": logd,
             "field_origin": origin,
-            "tabulated_logd": table_logd,
-            "computed_delta_logd": computed_value,
-            "computed_field_origin": computed_origin,
-            "computed_reference": computed_reference,
-            "miscibility_regime": (
-                miscibility.get("temperature_regime") if miscibility else regime
-            ),
+            "tabulated_logd": tabulated,
+            "computed_delta_logd": computed,
+            "computed_field_origin": overlay.get("field_origin"),
+            "computed_reference": overlay.get("reference"),
+            "miscibility_regime": miscibility.get("temperature_regime", regime),
         })
-    return rows, minimum, bool(all_miscible), bool(all_positive)
+    return rows, minimum, all_miscible, all_positive
 
 
 def _sort_key(row: dict[str, Any]) -> tuple:
@@ -1074,6 +1020,7 @@ def _wash_verdict(
 
 def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
     candidates = inputs["solvents"] or _solvent_names(inputs["supported"])
+    computed_by_pair = _index_computed_deltas(inputs.get("computed_deltas"))
     rows = []
     for solvent in list(dict.fromkeys(_key(item) for item in candidates)):
         # The polymer's solubility exists only at grid nodes, so a wash runs at a node (review finding A06-R1), now at
@@ -1101,7 +1048,7 @@ def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
         temperature, regime = conditions["temperature_c"], conditions["regime"]
         contaminants, minimum, miscible, positive = _contaminant_rows(
             solvent, inputs["supported"], regime,
-            computed_by_pair=_index_computed_deltas(inputs.get("computed_deltas")),
+            computed_by_pair=computed_by_pair,
         )
         target = _polymer_status(inputs["target"], solvent, temperature, inputs)
         other_status = {
@@ -1336,10 +1283,6 @@ def _strap(inputs: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _tool_result(tool: str, result: dict[str, Any]) -> str:
-    return tool_success(tool, **result)
-
-
 def screen_contaminant_leaching(
     target_polymer: str, contaminants: str | list[str],
     other_polymers: str | list[str] | None = None,
@@ -1361,7 +1304,7 @@ def screen_contaminant_leaching(
     if error:
         return error
     inputs["computed_deltas"] = computed_deltas
-    return _tool_result(tool, _leaching(inputs))
+    return tool_success(tool, **_leaching(inputs))
 
 
 def screen_contaminant_strap_removal(
@@ -1407,7 +1350,7 @@ def screen_contaminant_strap_removal(
             **_served_threshold_fields(inputs),
             provenance=_provenance(),
         )
-    return _tool_result(tool, result)
+    return tool_success(tool, **result)
 
 
 def compare_contaminant_removal_modes(
@@ -1594,7 +1537,7 @@ def strap_at_stage(
         return done("not_checkable", "no_partition_evidence")
     if any(item.get("miscible") is False for item in rows):
         return done("fail", "contaminant_not_miscible")
-    if not all(CONTAMINANT_LOGD_CRITERION.passes(item.get("logd")) for item in hot):
+    if not all(_logd_passes(item.get("logd")) for item in hot):
         return done("fail", "contaminant_stays_in_polymer")
     return done("pass", None, contaminant_logd_min=min(float(item["logd"]) for item in hot))
 

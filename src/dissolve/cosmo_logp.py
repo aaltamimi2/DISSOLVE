@@ -153,6 +153,12 @@ DEHP_ANCHOR_PAIRS: tuple[tuple[str, str, float], ...] = (
     ("dichloromethane", "methanol", 2.60),      # water-free
 )
 WATER_FREE_PAIR = ("dichloromethane", "methanol")
+_ANCHOR_PAIRS_BY_INCHIKEY = {
+    DEP_INCHIKEY: ANCHOR_PAIRS,
+    DBP_INCHIKEY: DBP_ANCHOR_PAIRS,
+    BBP_INCHIKEY: BBP_ANCHOR_PAIRS,
+    DEHP_INCHIKEY: DEHP_ANCHOR_PAIRS,
+}
 
 
 #: Our solvent names -> COSMObase file stems. Needed because the corpus and the
@@ -1032,18 +1038,6 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _anchor_pairs_for_inchikey(inchikey: str) -> tuple[tuple[str, str, float], ...] | None:
-    if inchikey == DEP_INCHIKEY:
-        return ANCHOR_PAIRS
-    if inchikey == DBP_INCHIKEY:
-        return DBP_ANCHOR_PAIRS
-    if inchikey == BBP_INCHIKEY:
-        return BBP_ANCHOR_PAIRS
-    if inchikey == DEHP_INCHIKEY:
-        return DEHP_ANCHOR_PAIRS
-    return None
-
-
 def _orca_solvent_cosmo_candidates(
     key: str, *, artifacts_dir: str | Path | None = None,
 ) -> list[Path]:
@@ -1191,7 +1185,7 @@ def _validation_status(
     ln_gamma: Callable[..., float],
 ) -> dict[str, Any]:
     """Molecule-level label. `validated` only when the regression actually passes."""
-    pairs = _anchor_pairs_for_inchikey(inchikey)
+    pairs = _ANCHOR_PAIRS_BY_INCHIKEY.get(inchikey)
     if pairs is None:
         return {
             "validation_status": VALIDATION_NO_BASIS,
@@ -1239,7 +1233,7 @@ def _surface_pairs(
     solvents_dir: str | Path | None,
 ) -> list[tuple[Path, Path]]:
     """Every distinct (solute, solvent) surface pair that the anchors and these solvents need."""
-    anchors = [(solvent_a, solvent_b) for solvent_a, solvent_b, _ours in _anchor_pairs_for_inchikey(inchikey) or ()]
+    anchors = [(solvent_a, solvent_b) for solvent_a, solvent_b, _ours in _ANCHOR_PAIRS_BY_INCHIKEY.get(inchikey, ())]
     pairs: dict[tuple[Path, Path], None] = {}
     for solvent_key, against in [*anchors, *((key, reference_key) for key in solvent_keys)]:
         files = _pair_route_files(

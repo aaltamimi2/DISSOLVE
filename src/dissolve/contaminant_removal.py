@@ -30,10 +30,6 @@ SUMMARY_BYTES = 3072  # the summary stays whole in the model's view of a paged p
 _LIST_CAP = 8
 
 
-def _capped(items: Sequence[Any], cap: int = _LIST_CAP) -> list[Any]:
-    return list(items[:cap])
-
-
 def _plastchem_state(name: str) -> str:
     """Whether the PlastChem release can answer for a name the curated removal data lacks: available, not_computed,
     not_found, ambiguous, or unavailable (no release). A match is not partition data until the release computed it."""
@@ -89,11 +85,13 @@ def _wash_pool(supported: Sequence[str]) -> list[str]:
     return list(dict.fromkeys(chosen))
 
 
+def _is_dissolution(step: dict[str, Any]) -> bool:
+    kind = step.get("step_kind")
+    return kind == "dissolution" or (kind != "wash" and bool(step.get("dissolved_polymer")))
+
+
 def _dissolutions(route: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        dict(item) for item in route.get("steps") or []
-        if item.get("step_kind") != "wash" and (item.get("step_kind") == "dissolution" or item.get("dissolved_polymer"))
-    ]
+    return [dict(step) for step in route.get("steps") or [] if _is_dissolution(step)]
 
 
 def _clashes(dissolutions: Sequence[dict[str, Any]], position: int, solvent: str, temperature: float,
@@ -198,8 +196,7 @@ def assess(
         steps = [
             {**item, "path": "strap", "contaminant_removal": "strap",
              "precipitation_temperature_c": next(by_stage)["precipitation_c"]}
-            if item.get("step_kind") != "wash" and (item.get("step_kind") == "dissolution" or item.get("dissolved_polymer"))
-            else item
+            if _is_dissolution(item) else item
             for item in steps
         ]
     elif applied == "wash":
@@ -245,8 +242,8 @@ def _summary(*, request, requested_route, applied, status, stages, strap_passes,
         "rule": {"id": RULE_ID, "text": RULE_TEXT, "wash_margin_c": screens._WASH_MARGIN_C,
                  "auto_selectable_chem21_bands": sorted(screens.WASH_AUTO_BANDS)},
         "contaminants": {
-            "assessed": _capped(supported), "assessed_total": len(supported),
-            "unsupported": _capped(unsupported, 5), "unsupported_total": len(unsupported),
+            "assessed": supported[:_LIST_CAP], "assessed_total": len(supported),
+            "unsupported": unsupported[:5], "unsupported_total": len(unsupported),
             "coverage": ("every requested contaminant was assessed" if not unsupported
                          else "only the supported subset was assessed"),
         },

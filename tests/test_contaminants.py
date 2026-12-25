@@ -955,7 +955,7 @@ def test_pfoa_cyclohexanol_pet_still_refuses_and_names_leaching():
     assert named
     for solvent in named:
         logd = contaminants._logd(solvent, _PFOA)
-        assert contaminants.CONTAMINANT_LOGD_CRITERION.passes(logd)
+        assert contaminants._logd_passes(logd)
     assert "steps" not in payload
 
 

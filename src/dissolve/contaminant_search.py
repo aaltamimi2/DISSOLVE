@@ -346,7 +346,8 @@ def find_plastchem_contaminants(
                          "functional_groups": sorted(groups_of), "partition_data": computed})
     reason = None if rows else empty_because(filters)
     note = scope_note(filters)
-    campaign = [e for e in release_elements() if e not in paper_only_elements()]
+    paper_only = paper_only_elements()
+    campaign = [e for e in release_elements() if e not in paper_only]
     return tool_success(
         tool, analysis_type="contaminant_structure_search", filters=filters, described=describe(filters),
         matches=rows, total=len(rows), with_partition_data=sum(row["partition_data"] for row in rows),
