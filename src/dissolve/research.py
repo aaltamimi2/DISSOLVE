@@ -37,7 +37,6 @@ from .contracts import tool_error, tool_success
 # --- local documents: one file and its identity, for the parsers.
 
 _JATS_XML_SUFFIXES = frozenset({".xml", ".nxml", ".xhtml"})
-_PRODUCTION_PDF_SUFFIXES = frozenset({".pdf"})
 
 
 def _sha_bytes(payload: bytes) -> str:
@@ -96,76 +95,6 @@ def _local_acquisition(path: Path, library_id: str) -> dict[str, Any]:
     }
 
 
-def _jats_bridge(path: Path) -> dict[str, Any]:
-    """Normalize JATS/XML or plain text into the shared parser bridge."""
-    items: list[dict[str, Any]] = []
-    tables: list[dict[str, Any]] = []
-    if path.suffix.casefold() in _JATS_XML_SUFFIXES:
-        try:
-            root = ElementTree.parse(path).getroot()
-        except ElementTree.ParseError as error:
-            raise LiteratureContractError(
-                "parser_xml_invalid", "Local XML input is not well formed.", path=str(path),
-            ) from error
-        order = 0
-        for element in root.iter():
-            tag = str(element.tag).rsplit("}", 1)[-1]
-            if tag not in {"article-title", "title", "p", "caption", "abstract", "claim"}:
-                continue
-            text = " ".join("".join(element.itertext()).split())
-            if not text or any(text == row["text"] for row in items[-2:]):
-                continue
-            label = "heading" if tag in {"article-title", "title"} else "claim" if tag == "claim" else "caption" if tag == "caption" else "text"
-            items.append({"id": f"XML-B{order + 1:05d}", "label": label, "order": order, "text": text, "confidence": 1.0})
-            order += 1
-        for table_index, wrapper in enumerate(
-            (node for node in root.iter() if str(node.tag).rsplit("}", 1)[-1] == "table-wrap"), 1,
-        ):
-            rows = [
-                node for node in wrapper.iter()
-                if str(node.tag).rsplit("}", 1)[-1] == "tr"
-            ]
-            if not rows:
-                continue
-            block_id = f"XML-T{table_index:05d}-B"
-            table_id = f"XML-T{table_index:05d}"
-            cells, rendered_rows = [], []
-            for row_index, row in enumerate(rows):
-                columns = [
-                    node for node in list(row)
-                    if str(node.tag).rsplit("}", 1)[-1] in {"th", "td"}
-                ]
-                values = [" ".join("".join(cell.itertext()).split()) for cell in columns]
-                rendered_rows.append(" | ".join(values))
-                for column_index, (cell, text) in enumerate(zip(columns, values, strict=True)):
-                    cells.append({
-                        "row": row_index, "column": column_index, "row_span": int(cell.attrib.get("rowspan", 1)),
-                        "column_span": int(cell.attrib.get("colspan", 1)),
-                        "is_header": str(cell.tag).rsplit("}", 1)[-1] == "th",
-                        "text": text, "block_refs": [block_id],
-                    })
-            caption = next((
-                " ".join("".join(node.itertext()).split())
-                for node in wrapper.iter() if str(node.tag).rsplit("}", 1)[-1] == "caption"
-            ), "")
-            table_text = "Table" + (f" ({caption})" if caption else "") + ": " + " ;; ".join(rendered_rows)
-            items.append({"id": block_id, "label": "text", "order": order, "text": table_text, "confidence": 1.0})
-            order += 1
-            tables.append({"id": table_id, "cells": cells})
-    else:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for order, paragraph in enumerate(part for part in re.split(r"\n\s*\n", text) if part.strip()):
-            items.append({"id": f"TXT-B{order + 1:05d}", "label": "text", "order": order,
-                          "text": " ".join(paragraph.split()), "confidence": 1.0})
-    if not items:
-        raise LiteratureContractError("parser_text_empty", "Local text/XML input contains no extractable text.")
-    return {
-        "backend": "jats" if path.suffix.casefold() in _JATS_XML_SUFFIXES else "local_text",
-        "version": "stdlib-1", "items": items, "tables": tables,
-        "quality_flags": [], "fallback_reason": None,
-    }
-
-
 def _pypdf_bridge(path: Path, fallback_reason: str) -> dict[str, Any]:
     try:
         import pypdf
@@ -203,36 +132,6 @@ def _pypdf_bridge(path: Path, fallback_reason: str) -> dict[str, Any]:
             "parser_backend_failed", "pypdf could not parse the acquired PDF.",
             backend="pypdf", error_type=type(error).__name__, fallback_reason=fallback_reason,
         ) from error
-
-
-def _parse(acquisition: Mapping[str, Any]) -> dict[str, Any]:
-    """Production parse. Docling failure raises; DeepDoc and pypdf are not a fallback.
-
-    Only ``.pdf`` reaches Docling. Any other suffix stamps via ``_jats_bridge``
-    (XML set → ``jats``, else ``local_text``) and hits the same non-Docling
-    refuse. The one-paper experiment must not call this. It uses
-    ``research.parse_experiment_document(backend=...)``.
-    """
-    source = Path(str(_source_artifact(acquisition)["packed_path"]))
-    if source.suffix.casefold() not in _PRODUCTION_PDF_SUFFIXES:
-        parsed = parse_document_structure(
-            acquisition, parser_payload=_jats_bridge(source),
-            parsed_at=str(acquisition["document"]["acquired_at"]),
-        )
-    else:
-        bridge = _run_docling(source)
-        parsed = parse_document_structure(
-            acquisition, parser_payload=bridge,
-            parsed_at=str(acquisition["document"]["acquired_at"]),
-        )
-    backend = parsed.get("parser_backend")
-    if backend != "docling" or parsed.get("fallback_reason"):
-        raise LiteratureContractError(
-            "parser_identity_lie",
-            "Production ingest refuses a non-Docling document into a table-bearing corpus.",
-            parser_backend=backend, fallback_reason=parsed.get("fallback_reason"),
-        )
-    return parsed
 
 
 # --- rerank: Gated-hybrid top-20 rerank. Named cross-encoder or BLOCKED. No silent substitute.
@@ -1378,7 +1277,6 @@ def _source_artifact(acquisition: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _normalize_parser_bridge(
     acquisition: Mapping[str, Any], bridge: Mapping[str, Any], *, parsed_at: str | None,
-    stamp_heading_fill: bool = False,
 ) -> dict[str, Any]:
     document = acquisition.get("document") or {}
     library_id, document_id = acquisition.get("library_id"), document.get("document_id")
@@ -1392,11 +1290,9 @@ def _normalize_parser_bridge(
         )
     source = _source_artifact(acquisition)
     backend = str(bridge.get("backend") or "").casefold()
-    if backend not in {"docling", "deepdoc", "pypdf", "jats", "local_text"}:
+    if backend not in {"docling", "pypdf"}:
         raise LiteratureContractError(
-            "unknown_parser_backend",
-            "Parser bridge backend must be docling, deepdoc, pypdf, jats, or local_text.",
-            backend=backend,
+            "unknown_parser_backend", "Parser bridge backend must be docling or pypdf.", backend=backend,
         )
     fallback_reason = bridge.get("fallback_reason")
     if backend == "docling" and fallback_reason:
@@ -1405,7 +1301,7 @@ def _normalize_parser_bridge(
             "A Docling parse cannot carry a fallback_reason; that is a fallback labeled as Docling.",
             fallback_reason=str(fallback_reason),
         )
-    if backend in {"deepdoc", "pypdf"} and not fallback_reason:
+    if backend == "pypdf" and not fallback_reason:
         raise LiteratureContractError(
             "undisclosed_parser_fallback",
             "Fallback parser output requires a non-empty fallback_reason."
@@ -1448,19 +1344,15 @@ def _normalize_parser_bridge(
             )
         page, bbox, confidence = _provenance(raw)
         block_ids.add(block_id)
-        block = {
+        blocks.append({
             "block_id": block_id, "kind": kind, "reading_order": len(blocks),
             "page": page, "bbox": bbox, "section_path": section_path,
             "text": text, "confidence": confidence,
             "caption_ref": _object_value(raw, "caption_ref"),
             "footnote_refs": list(_object_value(raw, "footnote_refs", []) or []),
-        }
-        if stamp_heading_fill:
             # Recorded at fill time. Filled section_path alone cannot recover this.
-            block[_HEADING_FILL_KEY] = (
-                "parser_supplied" if supplied_path else "inherited_from_stack"
-            )
-        blocks.append(block)
+            _HEADING_FILL_KEY: "parser_supplied" if supplied_path else "inherited_from_stack",
+        })
 
     tables: list[dict[str, Any]] = []
     table_ids: set[str] = set()
@@ -1550,31 +1442,6 @@ def _normalize_parser_bridge(
     }
 
 
-def parse_document_structure(
-    acquisition: Mapping[str, Any], *, parser_payload: Mapping[str, Any] | None = None,
-    asset_root: str | Path | None = None, parsed_at: str | None = None,
-) -> dict[str, Any]:
-    """Parse either a paper or patent through one backend-neutral structure path.
-
-    ``parser_payload`` is the checksummed/offline fixture seam. Production parsing
-    invokes Docling and raises on failure; DeepDoc and pypdf are not a fallback.
-    The one-paper experiment calls ``parse_experiment_document(backend=...)``.
-    """
-    if parser_payload is not None:
-        return _normalize_parser_bridge(acquisition, parser_payload, parsed_at=parsed_at)
-    source = _source_artifact(acquisition)
-    path = Path(str(source.get("packed_path") or ""))
-    if not path.is_absolute():
-        path = Path(asset_root or ".").resolve() / path
-    if not path.is_file():
-        raise LiteratureContractError(
-            "parser_source_missing", "The acquired content artifact is not present on disk.",
-            artifact_id=source.get("artifact_id"), packed_path=str(path),
-        )
-    bridge = _run_docling(path)
-    return _normalize_parser_bridge(acquisition, bridge, parsed_at=parsed_at)
-
-
 def _experiment_source_path(
     acquisition: Mapping[str, Any], *, asset_root: str | Path | None,
 ) -> Path:
@@ -1638,9 +1505,7 @@ def parse_experiment_document(
             "Experiment parse backend must match the named backend argument.",
             requested=requested, produced=produced,
         )
-    parsed = _normalize_parser_bridge(
-        acquisition, bridge, parsed_at=parsed_at, stamp_heading_fill=True,
-    )
+    parsed = _normalize_parser_bridge(acquisition, bridge, parsed_at=parsed_at)
     if parsed.get("parser_backend") != requested:
         raise LiteratureContractError(
             "parser_identity_lie",

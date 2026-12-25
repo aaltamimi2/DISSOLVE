@@ -677,43 +677,11 @@ def test_picture_and_claim_store_as_other_not_figure():
     assert "figure" not in kinds
 
 
-def test_production_bridge_is_not_widened_with_canonical_fields():
-    payload = {
-        "backend": "docling",
-        "version": "2.121.0",
-        "items": [{
-            "id": "#/texts/0", "label": "paragraph", "order": 0, "page": 1,
-            "text": "production path", "confidence": 1.0,
-        }],
-        "tables": [],
-        "quality_flags": [],
-        "fallback_reason": None,
-    }
-    acquisition = {
-        "schema": "dissolve.acquire.v1",
-        "library_id": "bridge-probe",
-        "document": {
-            "document_id": "DOC-BRIDGE",
-            "library_id": "bridge-probe",
-            "content_sha256": "ab" * 32,
-            "document_kind": "paper",
-        },
-        "artifacts": [{
-            "artifact_id": "ART-1",
-            "sha256": "ab" * 32,
-            "packed_path": "/tmp/bridge-probe.pdf",
-        }],
-    }
-    parsed = research.parse_document_structure(
-        acquisition, parser_payload=payload, parsed_at="2026-08-21T00:00:00+00:00",
-    )
-    assert parsed["schema"] == "dissolve.parsed-document.v1"
-    assert _HEADING_FILL not in parsed["blocks"][0]
-    assert "nearest_preceding_heading" not in parsed["blocks"][0]
+def test_canonical_build_refuses_a_block_without_its_heading_stamp():
+    block = _block(block_id="B1", kind="paragraph", text="plain")
+    del block[_HEADING_FILL]
     with pytest.raises(research.LiteratureContractError) as caught:
-        research.build_canonical_document(
-            {**parsed, "parse_metrics": {"wall_s": 0.0, "peak_rss_bytes": 0}},
-        )
+        research.build_canonical_document(_parsed([block]))
     assert caught.value.code == "missing_heading_fill_stamp"
 
 
@@ -1577,9 +1545,8 @@ def test_picture_item_with_text_is_other_not_paragraph():
         orig="solubility curve",
         data=None,
     )
-    parsed = research.parse_document_structure(
-        _acquire(), parser_payload=_bridge([picture]),
-        parsed_at="2026-08-20T00:00:00+00:00",
+    parsed = research._normalize_parser_bridge(
+        _acquire(), _bridge([picture]), parsed_at="2026-08-20T00:00:00+00:00",
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
     assert kinds == ["other"]
@@ -1594,8 +1561,8 @@ def test_normalize_keeps_table_kind_not_other():
         page=3,
         cells=[_cell(0, 0, "col"), _cell(1, 0, "42")],
     )
-    parsed = research.parse_document_structure(
-        _acquire(), parser_payload=_bridge([table]), parsed_at="2026-08-20T00:00:00+00:00",
+    parsed = research._normalize_parser_bridge(
+        _acquire(), _bridge([table]), parsed_at="2026-08-20T00:00:00+00:00",
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
     assert "table" in kinds
@@ -1643,7 +1610,7 @@ def _pypdf_bridge_stub(path, fallback_reason):
 def test_docling_failure_raises_instead_of_returning_pypdf(monkeypatch, tmp_path):
     pdf = tmp_path / "probe.pdf"
     pdf.write_bytes(b"%PDF-1.4 forced-failure")
-    calls = {"pypdf": 0, "cascade": 0}
+    calls = {"pypdf": 0}
 
     def boom(path):
         raise research.LiteratureContractError(
@@ -1654,19 +1621,14 @@ def test_docling_failure_raises_instead_of_returning_pypdf(monkeypatch, tmp_path
         calls["pypdf"] += 1
         raise AssertionError("pypdf must not run on a Docling experiment parse")
 
-
-    def count_cascade(*args, **kwargs):
-        calls["cascade"] += 1
-        raise AssertionError("production _parse cascade must not run")
-
     monkeypatch.setattr(research, "_run_docling", boom)
     monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
-    monkeypatch.setattr(research, "_parse", count_cascade)
 
     with pytest.raises(research.LiteratureContractError) as caught:
         research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code == "parser_backend_failed"
-    assert calls == {"pypdf": 0, "cascade": 0}
+    assert caught.value.details.get("backend") == "docling"
+    assert calls == {"pypdf": 0}
 
 
 def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path):
@@ -1725,93 +1687,23 @@ def test_docling_payload_with_fallback_reason_is_a_lie():
         }],
     }
     with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_document_structure(
-            acquisition, parser_payload=payload, parsed_at="2026-08-20T00:00:00+00:00",
-        )
+        research._normalize_parser_bridge(acquisition, payload, parsed_at="2026-08-20T00:00:00+00:00")
     assert caught.value.code == "parser_identity_lie"
 
 
-# --- from test_production_parse.py: C4: production parse raises on Docling failure. DeepDoc and pypdf are not a fallback.
-def _acquire_production_parse(packed_path: Path, sha: str = "ab" * 32) -> dict:
-    return {
-        "schema": "dissolve.acquire.v1",
-        "library_id": "bridge-probe",
-        "document": {
-            "document_id": "DOC-BRIDGE",
-            "library_id": "bridge-probe",
-            "content_sha256": sha,
-            "document_kind": "paper",
-            "acquired_at": "2026-08-21T00:00:00+00:00",
-        },
-        "artifacts": [{
-            "artifact_id": "ART-1",
-            "sha256": sha,
-            "packed_path": str(packed_path),
-        }],
-    }
-
-
+# --- from test_production_parse.py: a Docling parse raises on failure; pypdf is not a fallback.
 def _docling_bridge():
     return {
         "backend": "docling",
         "version": "2.121.0",
         "items": [{
             "id": "#/texts/0", "label": "paragraph", "order": 0, "page": 1,
-            "text": "production docling prose", "confidence": 1.0,
+            "text": "docling prose", "confidence": 1.0,
         }],
         "tables": [],
         "quality_flags": [],
         "fallback_reason": None,
     }
-
-
-def test_production_parse_raises_when_docling_fails_and_does_not_call_fallbacks(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4 forced-failure")
-    calls = {"pypdf": 0}
-
-    def boom(path):
-        raise research.LiteratureContractError(
-            "parser_backend_failed", "forced Docling failure", backend="docling",
-        )
-
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run on a production Docling failure")
-
-
-    monkeypatch.setattr(research, "_run_docling", boom)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
-
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research._parse(_acquire_production_parse(pdf))
-    assert caught.value.code == "parser_backend_failed"
-    assert caught.value.details.get("backend") == "docling"
-    assert calls == {"pypdf": 0}
-
-
-def test_production_structure_parse_does_not_call_deepdoc_on_docling_failure(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4 forced-failure")
-    calls = {"pypdf": 0}
-
-    def boom(path):
-        raise research.LiteratureContractError(
-            "parser_backend_failed", "forced Docling failure", backend="docling",
-        )
-
-
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run")
-
-    monkeypatch.setattr(research, "_run_docling", boom)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
-
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_document_structure(_acquire_production_parse(pdf))
-    assert caught.value.code == "parser_backend_failed"
-    assert calls == {"pypdf": 0}
 
 
 def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, tmp_path):
@@ -1841,13 +1733,13 @@ def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, tmp_path):
     monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
 
     with pytest.raises(research.LiteratureContractError) as caught:
-        research._parse(_acquire_production_parse(pdf))
+        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code == "parser_backend_failed"
     assert caught.value.details.get("backend") == "docling"
     assert calls == {"pypdf": 0}
 
 
-def test_production_parse_refuses_a_non_docling_bridge(monkeypatch, tmp_path):
+def test_docling_parse_refuses_a_non_docling_bridge(monkeypatch, tmp_path):
     pdf = tmp_path / "probe.pdf"
     pdf.write_bytes(b"%PDF-1.4")
     calls = {"pypdf": 0}
@@ -1867,19 +1759,19 @@ def test_production_parse_refuses_a_non_docling_bridge(monkeypatch, tmp_path):
 
     def count_pypdf(*_args, **_kwargs):
         calls["pypdf"] += 1
-        raise AssertionError("pypdf bridge must not be the production fallback")
+        raise AssertionError("pypdf bridge must not be the Docling fallback")
 
 
     monkeypatch.setattr(research, "_run_docling", lie)
     monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
 
     with pytest.raises(research.LiteratureContractError) as caught:
-        research._parse(_acquire_production_parse(pdf))
+        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code in {"parser_identity_lie", "undisclosed_parser_fallback"}
     assert calls["pypdf"] == 0
 
 
-def test_production_parse_keeps_a_named_docling_success(monkeypatch, tmp_path):
+def test_docling_parse_keeps_a_named_docling_success(monkeypatch, tmp_path):
     pdf = tmp_path / "probe.pdf"
     pdf.write_bytes(b"%PDF-1.4 ok")
     calls = {"pypdf": 0}
@@ -1892,133 +1784,11 @@ def test_production_parse_keeps_a_named_docling_success(monkeypatch, tmp_path):
     monkeypatch.setattr(research, "_run_docling", lambda _path: _docling_bridge())
     monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
 
-    parsed = research._parse(_acquire_production_parse(pdf))
+    parsed = research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert parsed["parser_backend"] == "docling"
     assert parsed["fallback_reason"] is None
-    assert parsed["blocks"][0]["text"] == "production docling prose"
+    assert parsed["blocks"][0]["text"] == "docling prose"
     assert calls == {"pypdf": 0}
-
-
-def _suffix_fallback_spies(monkeypatch):
-    calls = {"docling": 0, "pypdf": 0}
-
-    def count_docling(*_args, **_kwargs):
-        calls["docling"] += 1
-        raise AssertionError("Docling must not run on a JATS/local-text suffix")
-
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run on a JATS/local-text suffix")
-
-
-    monkeypatch.setattr(research, "_run_docling", count_docling)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
-    return calls
-
-
-@pytest.mark.parametrize(
-    "filename, content, backend",
-    [
-        pytest.param(
-            "probe.xml",
-            "<article><article-title>Suffix probe</article-title><p>jats body text for the identity check</p></article>",
-            "jats",
-            id="xml_jats_suffix_and_does_not_call_fallbacks",
-        ),
-        pytest.param(
-            "probe.shtml",
-            "<p>shtml body text for the identity check</p>\n",
-            "local_text",
-            id="shtml_as_local_text_not_docling",
-        ),
-        pytest.param(
-            "probe.notajats",
-            "odd suffix body for the identity check\n",
-            "local_text",
-            id="unlisted_suffix_without_allowlist_membership",
-        ),
-        pytest.param(
-            "probe.htm",
-            "<p>htm body text for the identity check</p>\n",
-            "local_text",
-            id="htm_as_local_text_not_docling",
-        ),
-        pytest.param(
-            "probe.html",
-            "<p>html body text for the identity check</p>\n",
-            "local_text",
-            id="html_as_local_text_not_docling",
-        ),
-        pytest.param(
-            "probe.xhtml",
-            "<article><article-title>XHTML probe</article-title><p>xhtml body text for the identity check</p></article>",
-            "jats",
-            id="xhtml_as_jats_not_docling",
-        ),
-        pytest.param(
-            "probe.nxml",
-            "<article><article-title>NXML probe</article-title><p>nxml body text for the identity check</p></article>",
-            "jats",
-            id="nxml_as_jats_not_local_text",
-        ),
-        pytest.param(
-            "probe.txt",
-            "local text body for the identity check\n",
-            "local_text",
-            id="txt_local_text_suffix_and_does_not_call_fallbacks",
-        ),
-        pytest.param(
-            "probe.md",
-            "markdown body for the identity check\n",
-            "local_text",
-            id="md_local_text_suffix_and_does_not_call_fallbacks",
-        ),
-    ],
-)
-def test_production_parse_refuses_non_docling_suffix(monkeypatch, tmp_path, filename, content, backend):
-    path = tmp_path / filename
-    path.write_text(content, encoding="utf-8")
-    calls = _suffix_fallback_spies(monkeypatch)
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research._parse(_acquire_production_parse(path))
-    assert caught.value.code == "parser_identity_lie"
-    assert caught.value.details.get("parser_backend") == backend
-    assert calls == {"docling": 0, "pypdf": 0}
-
-
-def test_production_parse_suffix_refuse_names_the_stamped_backend(monkeypatch, tmp_path):
-    """1c: a hardcoded jats refuse from the suffix would stay green. The stamp must bind."""
-    xml = tmp_path / "probe.xml"
-    xml.write_text(
-        "<article><p>suffix stamp body</p></article>",
-        encoding="utf-8",
-    )
-    calls = _suffix_fallback_spies(monkeypatch)
-    jats_calls = {"n": 0}
-
-    def lie_bridge(_path):
-        jats_calls["n"] += 1
-        return {
-            "backend": "pypdf",
-            "version": "6.6.0",
-            "items": [{
-                "id": "PDF-P0001-B00001", "label": "paragraph", "order": 0,
-                "page": 1, "text": "forced suffix stamp", "confidence": 0.75,
-            }],
-            "tables": [],
-            "quality_flags": ["layout_degraded"],
-            "fallback_reason": "forced_suffix_stamp",
-        }
-
-    monkeypatch.setattr(research, "_jats_bridge", lie_bridge)
-
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research._parse(_acquire_production_parse(xml))
-    assert caught.value.code == "parser_identity_lie"
-    assert caught.value.details.get("parser_backend") == "pypdf"
-    assert caught.value.details.get("fallback_reason") == "forced_suffix_stamp"
-    assert jats_calls["n"] == 1
-    assert calls == {"docling": 0, "pypdf": 0}
 
 
 # --- from test_table_rebind.py: C7b: footnote-and-caption re-attachment. Constructed fixtures. Gold v1 unmoved.
