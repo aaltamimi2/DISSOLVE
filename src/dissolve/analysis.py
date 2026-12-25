@@ -10,7 +10,7 @@ import re
 import statistics
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from . import thermodynamics as thermo
 from .contracts import tool_error, tool_success
@@ -531,24 +531,23 @@ def _hsp_ml_assets() -> tuple[Any, Any, dict[str, Any]]:
     metadata = json.loads(paths[f"{_HSP_ML_STEM}_metadata.json"].read_text())
     if metadata.get("num_features") != 10 or metadata.get("target_definition") != "RED < 1.0 = Soluble":
         raise RuntimeError("Unsupported HSP ML metadata contract")
-    return (
-        joblib.load(paths[f"{_HSP_ML_STEM}_model.pkl"]),
-        joblib.load(paths[f"{_HSP_ML_STEM}_scaler.pkl"]),
-        metadata,
-    )
+    model = joblib.load(paths[f"{_HSP_ML_STEM}_model.pkl"])
+    model.n_jobs = 1  # a thread per core is slower on a few rows, and adds up the trees in a varying order
+    return model, joblib.load(paths[f"{_HSP_ML_STEM}_scaler.pkl"]), metadata
 
 
-def _hsp_ml_prediction(row: dict[str, Any]) -> dict[str, Any]:
+def _hsp_ml_predictions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The forest's verdict on each RED row, all rows in one call."""
+    if not rows:
+        return []
     model, scaler, metadata = _hsp_ml_assets()
-    polymer = row["polymer_hsp"]
-    solvent = row["solvent_hsp"]
     features = [[
-        polymer["dispersion"], polymer["polar"], polymer["hydrogen_bonding"],
-        solvent["dispersion"], solvent["polar"], solvent["hydrogen_bonding"],
+        *(row[side][part] for side in ("polymer_hsp", "solvent_hsp")
+          for part in ("dispersion", "polar", "hydrogen_bonding")),
         row["solvent_molar_volume"], row["interaction_radius"],
         row["ra_mpa_sqrt"], row["red"],
-    ]]
-    probability = float(model.predict_proba(scaler.transform(features))[0, 1])
+    ] for row in rows]
+    probabilities = [float(value) for value in model.predict_proba(scaler.transform(features))[:, 1]]
     threshold = float(metadata["classification_threshold"])
     test_metrics = {
         str(key): float(value)
@@ -558,7 +557,7 @@ def _hsp_ml_prediction(row: dict[str, Any]) -> dict[str, Any]:
     perfect_test_metrics = bool(test_metrics) and all(
         value == 1.0 for value in test_metrics.values()
     )
-    return {
+    return [{
         "predicted_class": "soluble" if probability >= threshold else "non-soluble",
         "probability_soluble": round(probability, 6),
         "probability_soluble_pct": round(probability * 100.0, 4),
@@ -576,7 +575,7 @@ def _hsp_ml_prediction(row: dict[str, Any]) -> dict[str, Any]:
             "Bundled test metrics are not independent external validation."
         ),
         "model_asset_sha256": _HSP_ML_ASSETS[f"{_HSP_ML_STEM}_model.pkl"],
-    }
+    } for probability in probabilities]
 
 
 def _hsp_fallback_evidence_class(status: str, rows: list[Any]) -> str:
@@ -652,8 +651,8 @@ def hsp_fallback_evidence(
             "solvent_qualifier", "warnings",
             ) if row.get(key) is not None
         },
-        "hsp_ml_prediction": _hsp_ml_prediction(row),
-    } for row in raw_rows]
+        "hsp_ml_prediction": prediction,
+    } for row, prediction in zip(raw_rows, _hsp_ml_predictions(raw_rows))]
     status = "hsp_ml_prediction_available" if rows else "hsp_solvent_record_unavailable"
     return {
         **result,
@@ -1141,13 +1140,24 @@ def analyze_numeric_samples(
     )
 
 
-def _contains_word(query: str, texts: list[str]) -> bool:
-    """A query of at least three characters found as a whole word ("HDPE" in "High-density polyethylene (HDPE)"),
-    never inside one: "PE" used to match PEO, poly(pentadecalactone) and perfluoroalkoxy resin."""
+@lru_cache(maxsize=1)
+def _tg_search_texts() -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """For each Tg entry, in order: the lookup keys of its names and of its tags, then its names and tags casefolded."""
+    def texts(entry: dict[str, Any]) -> tuple[tuple[str, ...], ...]:
+        names, tags = (tuple(str(value) for value in entry.get(field) or ()) for field in ("names", "tags"))
+        return (tuple(map(_key, names)), tuple(map(_key, tags)),
+                tuple(name.casefold() for name in names), tuple(tag.casefold() for tag in tags))
+    return tuple(texts(entry) for entry in asset_payload()["tg"]["entries"])
+
+
+def _word_search(query: str) -> Callable[[tuple[str, ...]], bool]:
+    """Whether a query of at least three characters is a whole word of one of the texts ("HDPE" in "High-density
+    polyethylene (HDPE)"), never a part of one: "PE" used to match PEO, poly(pentadecalactone) and perfluoroalkoxy
+    resin. Query and texts are casefolded."""
     if len(query) < 3:
-        return False
+        return lambda texts: False
     pattern = re.compile(rf"(?<![0-9a-z]){re.escape(query)}(?![0-9a-z])")
-    return any(pattern.search(text.casefold()) for text in texts)
+    return lambda texts: any(query in text and pattern.search(text) for text in texts)
 
 
 def lookup_glass_transition(polymer_query: str, top_k: int = 5) -> str:
@@ -1158,25 +1168,21 @@ def lookup_glass_transition(polymer_query: str, top_k: int = 5) -> str:
         return tool_error(tool, "A polymer name, tag, or PSMILES is required.")
     limit = max(1, min(int(top_k), 10))
     entries = asset_payload()["tg"]["entries"]
-    normalized = query.casefold()
+    contains_word = _word_search(query.casefold())
     query_key = _key(query)
     qualified_query = re.sub(r"\s+\([^()]*\)\s*$", "", query)
     qualified_query_key = _key(qualified_query) if qualified_query != query else ""
     candidates = []
-    for index, entry in enumerate(entries):
-        names = [str(name) for name in entry.get("names") or []]
-        tags = [str(tag) for tag in entry.get("tags") or []]
-        name_keys = {_key(name) for name in names}
-        tag_keys = {_key(tag) for tag in tags}
+    for index, (entry, (name_keys, tag_keys, names, tags)) in enumerate(zip(entries, _tg_search_texts())):
         if query == entry.get("psmiles"):
             score, match = 100, "exact_psmiles"
         elif query_key in name_keys or query_key in tag_keys:
             score, match = 100, "exact_name_or_tag"
         elif qualified_query_key and qualified_query_key in name_keys:
             score, match = 90, "qualified_name"
-        elif _contains_word(normalized, names):
+        elif contains_word(names):
             score, match = 85, "name_contains_word"
-        elif _contains_word(normalized, tags):
+        elif contains_word(tags):
             score, match = 60, "tag_contains_word"
         else:
             continue
