@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -294,12 +295,13 @@ def test_tornado_artifact_paths_are_immutable(toy, monkeypatch, tmp_path):
     assert saved.read_bytes() == before
     alias = json.loads((tmp_path / "pathway_results/latest_tornado.json").read_text())
     assert alias["base"]["processing_capacity_mt_per_yr"] == 30000
-    args = []
-    monkeypatch.setattr(tt, "run_plot", lambda fn, module, argv: args.append(argv) or None)
+    drawn = []
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: sys.executable)
+    monkeypatch.setattr(plot, "write", lambda source, figure: drawn.append(source))
     monkeypatch.setattr(tt, "_open_file", lambda path: False)
     a, b = tt._render(first["figure_data_file"]), tt._render(second["figure_data_file"])
     assert a["figure_file"] != b["figure_file"]
-    assert args[0][0] == str(saved)
+    assert drawn[0] == saved
 
 
 def test_tornado_preserves_base_and_side_qualifications(monkeypatch):

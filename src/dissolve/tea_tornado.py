@@ -11,12 +11,11 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Optional
 
 from . import tea, tea_tornado_plot as plotting, thermodynamics, waste_pathway_data as data_layer
 from .contracts import tool_error, tool_success
-from .figure_support import FIGURES_OFF_NOTE, _open_file, _results_dir, figures_switched_off, run_plot
+from .figure_support import _open_file, draw_saved, save_snapshot
 
 SCHEMA = plotting.SCHEMA
 _SECONDS_PER_LIVE_RUN = 12  # measured: a BioSTEAM wash simulation takes about 11 to 15 s
@@ -319,31 +318,13 @@ def _save(polymer: str, solvent: str, base: dict[str, Any], metrics: tuple[str, 
                "solvent": solvent, "basis": basis, "base": base,
                "metrics": [{"metric": m, "label": METRICS[m][0], "unit": METRICS[m][1]} for m in metrics],
                "rows": rows, "ranking": ranking, "run_qualifications": run_qualifications, "warnings": warnings}
-    if figures_switched_off():
-        return None
-    try:
-        directory = _results_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(payload, indent=1, default=str)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        snapshot = directory / f"tornado_{stamp}.json"
-        snapshot.write_text(text)
-        (directory / "latest_tornado.json").write_text(text)
-        return str(snapshot)
-    except (OSError, ValueError):
-        return None
+    return save_snapshot("tornado", "latest_tornado.json", payload)
 
 
 def _render(data_file: str | None) -> dict[str, Any]:
     """Draw the tornado of the saved result, write its table, and open the figure for the user."""
-    if figures_switched_off():
-        return {"figure_file": None, "figure_note": FIGURES_OFF_NOTE}
-    if not data_file:
-        return {"figure_file": None, "figure_note": "the results folder could not be written, so nothing was drawn"}
-    source = Path(data_file)
-    figure = source.with_name(f"{source.stem}.png")
-    note = run_plot(lambda: plotting.write(source, figure), str(Path(plotting.__file__)), [str(source), "--out", str(figure)])
-    if note:
+    figure, note = draw_saved(data_file, ".png", plotting.write, plotting.__file__)
+    if figure is None:
         return {"figure_file": None, "figure_note": note}
     return {"figure_file": str(figure), "figure_table_file": str(figure.with_name(f"{figure.stem}.md")),
             "figure_opened": _open_file(figure)}

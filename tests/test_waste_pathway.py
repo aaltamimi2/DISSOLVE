@@ -833,18 +833,18 @@ def test_the_figure_is_opened_with_the_platform_viewer_and_a_failure_is_reported
         return type("done", (), {"returncode": 0})()
 
     monkeypatch.delenv("DISSOLVE_NO_OPEN")
-    monkeypatch.setattr(tool.subprocess, "run", fake_run)
-    monkeypatch.setattr(tool.sys, "platform", "darwin")
-    assert tool._open_file(tmp_path / "f.png") is True and seen == [["open", str(tmp_path / "f.png")]]
-    monkeypatch.setattr(tool.sys, "platform", "linux")
-    assert tool._open_file(tmp_path / "f.png") is True and seen[-1][0] == "xdg-open"
-    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no viewer")))
-    assert tool._open_file(tmp_path / "f.png") is False
+    monkeypatch.setattr(figure_support.subprocess, "run", fake_run)
+    monkeypatch.setattr(figure_support.sys, "platform", "darwin")
+    assert figure_support._open_file(tmp_path / "f.png") is True and seen == [["open", str(tmp_path / "f.png")]]
+    monkeypatch.setattr(figure_support.sys, "platform", "linux")
+    assert figure_support._open_file(tmp_path / "f.png") is True and seen[-1][0] == "xdg-open"
+    monkeypatch.setattr(figure_support.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no viewer")))
+    assert figure_support._open_file(tmp_path / "f.png") is False
 
 
 def test_the_viewer_is_not_launched_when_opening_is_switched_off(monkeypatch, tmp_path):
-    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: pytest.fail("a viewer was launched"))
-    assert tool._open_file(tmp_path / "f.png") is False  # conftest sets DISSOLVE_NO_OPEN
+    monkeypatch.setattr(figure_support.subprocess, "run", lambda *a, **k: pytest.fail("a viewer was launched"))
+    assert figure_support._open_file(tmp_path / "f.png") is False  # conftest sets DISSOLVE_NO_OPEN
 
 
 def test_a_screen_reports_how_it_narrowed_the_solvent_pool(monkeypatch):
@@ -957,7 +957,7 @@ def test_scenario_artifact_paths_are_immutable(monkeypatch, tmp_path):
     assert saved.read_bytes() == before
     assert _saved(tmp_path)["request"] == "objective=min_emissions"
     paths = []
-    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: tool.sys.executable)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: figure_support.sys.executable)
     monkeypatch.setattr(tool.plotting, "write", lambda source, dest: paths.append((source, dest)))
     monkeypatch.setattr(tool, "_open_file", lambda path: False)
     a = tool._render_figure(first["figure_data_file"])

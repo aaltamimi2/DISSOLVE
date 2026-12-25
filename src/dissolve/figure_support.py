@@ -5,13 +5,15 @@ figure in the user's viewer can be switched off with DISSOLVE_NO_OPEN (the tests
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 RESULTS_DIR_ENV = "DISSOLVE_PATHWAY_RESULTS_DIR"
 
@@ -53,7 +55,6 @@ def _open_file(path: Path) -> bool:
         return False
 
 
-
 #: A deployment with no place for figure files (the hosted site) sets DISSOLVE_PATHWAY_FIGURES=off: the pathway and tornado
 #: tools then save no figure data and draw nothing, and say so. Everything else in their answers is unchanged.
 FIGURES_ENV = "DISSOLVE_PATHWAY_FIGURES"
@@ -70,17 +71,52 @@ def _results_dir() -> Path:
     return Path(os.environ.get(RESULTS_DIR_ENV) or Path.home() / ".dissolve" / "pathway_results")
 
 
-def run_plot(draw_here: Callable[[], None], module_file: str, args: list[str]) -> str | None:
-    """Draw a figure with a Python that has matplotlib: in this process when it can, else by running the plotting module's file
-    with ``args`` in another Python. Returns None on success, or the reason it could not be drawn."""
+def save_snapshot(prefix: str, latest: str, payload: dict[str, Any]) -> str | None:
+    """Save a request for drawing, under a time-stamped name of its own and as ``latest``.
+
+    Returns the path of the time-stamped file, or None when figures are off or the folder cannot be written: a plotting aid
+    must never fail the analysis.
+    """
+    if figures_switched_off():
+        return None
+    try:
+        directory = _results_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, indent=1, default=str)
+        snapshot = directory / f"{prefix}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.json"
+        snapshot.write_text(text)
+        (directory / latest).write_text(text)
+        return str(snapshot)
+    except (OSError, ValueError):
+        return None
+
+
+def draw_saved(data_file: str | None, suffix: str, draw: Callable[[Path, Path], Any], module_file: str,
+               flags: Sequence[str] = (), *, by_hand: str = "") -> tuple[Path | None, str]:
+    """Draw a saved request into a file beside it, named with ``suffix``, with a Python that has matplotlib: by calling ``draw``
+    in this process when it can, else by running the plotting module's file with ``flags`` in another Python.
+
+    Returns the figure and an empty note, or None and the reason nothing was drawn. ``by_hand`` ends the note that asks for
+    matplotlib with another way to get the figure.
+    """
+    if figures_switched_off():
+        return None, FIGURES_OFF_NOTE
+    if not data_file:
+        return None, "the results folder could not be written, so nothing was drawn"
+    source = Path(data_file)
+    figure = source.with_name(f"{source.stem}{suffix}")
     exe = _python_with_matplotlib()
     if exe is None:
-        return ("no Python with matplotlib was found: install it (python3 -m pip install matplotlib) and ask again")
+        return None, ("no Python with matplotlib was found: install it (python3 -m pip install matplotlib) and ask again"
+                      + by_hand)
     try:
         if exe == sys.executable:
-            draw_here()
-            return None
-        done = subprocess.run([exe, module_file, *args], capture_output=True, text=True, timeout=180)
-        return None if done.returncode == 0 else f"the plot could not be drawn: {done.stderr.strip()[-300:]}"
+            draw(source, figure)
+            return figure, ""
+        done = subprocess.run([exe, module_file, str(source), "--out", str(figure), *flags], capture_output=True, text=True,
+                              timeout=180)
+        if done.returncode != 0:
+            return None, f"the plot could not be drawn: {done.stderr.strip()[-300:]}"
     except Exception as error:  # a plotting aid must never fail the analysis
-        return f"the plot could not be drawn: {type(error).__name__}: {error}"
+        return None, f"the plot could not be drawn: {type(error).__name__}: {error}"
+    return figure, ""

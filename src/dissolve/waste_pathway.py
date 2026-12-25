@@ -8,24 +8,15 @@ of them. See waste_pathway_milp.py for the formulation and waste_pathway_data.py
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-import sys
 import time
 from dataclasses import replace
-from functools import lru_cache
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal, Optional
 
 from . import tea, thermodynamics, waste_pathway_data as data_layer, waste_pathway_milp as milp
 from . import waste_pathway_plot as plotting
-from .figure_support import (  # noqa: F401
-    FIGURES_OFF_NOTE, RESULTS_DIR_ENV, _matplotlib_here, _open_file, _python_with_matplotlib, _results_dir, figures_switched_off,
-)
 from .contracts import tool_error, tool_success
+from .figure_support import _open_file, draw_saved, save_snapshot
 
 _SECONDS_PER_LIVE_STAGE = 15  # measured: a full 8,000 t/yr STRAP simulation takes 13 to 25 s
 _PARETO_PAIRS = {
@@ -147,35 +138,22 @@ def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], sele
                 "profit_usd_per_yr": c.profit_usd, "emissions_t_co2e_per_yr": c.emissions_t, "circularity_index": c.circularity}
 
     candidates = problem.candidates
-    if figures_switched_off():
-        return None
-    try:
-        optima = {name: milp.optimize(problem, name)["candidate"] for name in milp.OBJECTIVES}
-        payload = {
-            "schema": "dissolve.waste-pathway-figure-data.v1",
-            "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "request": selected_for,
-            "feed": common["feed"], "plant": common["wash_plant"], "basis": common["basis"],
-            "downstream_sites": common["downstream_sites_in_words"], "energy_case": common["energy_case"],
-            "circularity_upper_bounds": common["circularity_upper_bounds"],
-            "candidates": [point(c) for c in candidates],
-            "fronts": {name: [c.label for c in milp.pareto_front(candidates, *pair)] for name, pair in _FRONT_PAIRS.items()},
-            "optima": {name: (c.label if c else None) for name, c in optima.items()},
-            "selected": selected.label if selected else None,
-            "work_summary": common.get("work_summary"),
-            "wash_comparison": common.get("wash_comparison"),
-            "warnings": common.get("warnings"),
-        }
-        directory = _results_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        text = json.dumps(payload, indent=1, default=str)
-        snapshot = directory / f"pathways_{stamp}.json"
-        snapshot.write_text(text)
-        (directory / "latest.json").write_text(text)
-        return str(snapshot)
-    except (OSError, ValueError):
-        return None
+    optima = {name: milp.optimize(problem, name)["candidate"] for name in milp.OBJECTIVES}
+    return save_snapshot("pathways", "latest.json", {
+        "schema": "dissolve.waste-pathway-figure-data.v1",
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "request": selected_for,
+        "feed": common["feed"], "plant": common["wash_plant"], "basis": common["basis"],
+        "downstream_sites": common["downstream_sites_in_words"], "energy_case": common["energy_case"],
+        "circularity_upper_bounds": common["circularity_upper_bounds"],
+        "candidates": [point(c) for c in candidates],
+        "fronts": {name: [c.label for c in milp.pareto_front(candidates, *pair)] for name, pair in _FRONT_PAIRS.items()},
+        "optima": {name: (c.label if c else None) for name, c in optima.items()},
+        "selected": selected.label if selected else None,
+        "work_summary": common.get("work_summary"),
+        "wash_comparison": common.get("wash_comparison"),
+        "warnings": common.get("warnings"),
+    })
 
 
 def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, pool: list[str], started: float) -> dict[str, Any]:
@@ -218,26 +196,11 @@ def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, po
 def _render_figure(data_file: str | None, *, summary: bool = False) -> dict[str, Any]:
     """Draw the three fronts (or, with ``summary``, the work summary) of the saved request and open the figure for the user."""
     prefix = "summary_figure" if summary else "figure"
-    if figures_switched_off():
-        return {f"{prefix}_file": None, f"{prefix}_note": FIGURES_OFF_NOTE}
-    if not data_file:
-        return {f"{prefix}_file": None, f"{prefix}_note": "the results folder could not be written, so nothing was drawn"}
-    source = Path(data_file)
-    figure = source.with_name(f"{source.stem}_work.png" if summary else f"{source.stem}_fronts.png")
-    exe = _python_with_matplotlib()
-    if exe is None:
-        return {f"{prefix}_file": None, f"{prefix}_note": "no Python with matplotlib was found: install it (python3 -m pip install "
-                "matplotlib) and ask again, or run python3 scripts/plot_pareto.py after installing it"}
-    try:
-        if exe == sys.executable:
-            (plotting.write_summary if summary else plotting.write)(source, figure)
-        else:
-            command = [exe, str(Path(plotting.__file__)), str(source), "--out", str(figure)] + (["--summary"] if summary else [])
-            done = subprocess.run(command, capture_output=True, text=True, timeout=180)
-            if done.returncode != 0:
-                return {f"{prefix}_file": None, f"{prefix}_note": f"the plot could not be drawn: {done.stderr.strip()[-300:]}"}
-    except Exception as error:  # a plotting aid must never fail the optimization
-        return {f"{prefix}_file": None, f"{prefix}_note": f"the plot could not be drawn: {type(error).__name__}: {error}"}
+    figure, note = draw_saved(
+        data_file, "_work.png" if summary else "_fronts.png", plotting.write_summary if summary else plotting.write,
+        plotting.__file__, ["--summary"] if summary else [], by_hand=", or run python3 scripts/plot_pareto.py after installing it")
+    if figure is None:
+        return {f"{prefix}_file": None, f"{prefix}_note": note}
     out = {f"{prefix}_file": str(figure), f"{prefix}_opened": _open_file(figure)}
     if not summary:
         out["figure_table_file"] = str(figure.with_name(f"{figure.stem}.md"))
