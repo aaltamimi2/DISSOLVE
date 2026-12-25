@@ -12,6 +12,7 @@ import re
 import sys
 import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,14 @@ def test_recipe_water_is_one_and_recommended():
     assert out["chem21_default_ranking"] == "recommended"
     for key in _PAYLOAD_KEYS:
         assert key in out
+
+
+@pytest.mark.parametrize("boiling_point_c, expected", [
+    (49.9, 7), (50.0, 5), (69.9, 5), (70.0, 3), (139.0, 3), (139.1, 5), (200.0, 5), (200.1, 7)])
+def test_environment_score_follows_the_boiling_point_bands_of_the_guide(boiling_point_c, expected):
+    out = safety.score_chem21_she("a solvent", inputs=_inputs(
+        boiling_point_c=boiling_point_c, flash_point_c=30.0, reach_registered=True))  # tested, no hazard found
+    assert out["chem21_environment_score"] == expected
 
 
 def test_recipe_diethyl_ether_is_ten_when_extras_supplied():
@@ -924,6 +933,11 @@ def test_biodegradation_after_rename_vs_broken_heading():
     assert "biodegradation_broken_heading" not in columns
 
 
+_FETCHED_CARD_SHA256 = (
+    "9f1e1987e88d29a1ced01318cf0a1f9d23aa1069e5818a809d0cf7ef328d4af3"
+)
+
+
 def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch):
     seen: list[str] = []
 
@@ -957,6 +971,58 @@ def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch)
     invalid = _data(agent.call("fetch_solvent_safety_by_cid", cid="toluene"))
     assert invalid["success"] is False
     assert invalid["error_code"] == "invalid_cid"
+
+
+_ECHA = "European Chemicals Agency (ECHA)"
+
+
+def _pubchem_page(url: str) -> dict:
+    """A made-up page of one heading, laid out as PubChem lays it out."""
+    lines = {
+        "Flash Point": [("CAMEO", "40 °F (NTP, 1992)"), ("HSDB", "4 °C (39 °F) (Closed Cup)")],
+        "Autoignition Temperature": [("CAMEO", "896 °F (USCG, 1999)"), ("ICSC", "480 °C")],
+        "Vapor Pressure": [("HSDB", "28.4 mm Hg at 25 °C"), ("ICSC", "Vapor pressure, kPa at 25 °C: 3.8")],
+        "GHS Classification": [
+            (_EU, "H225: Highly flammable liquid and vapour [Danger]"), (_ECHA, "H225 (97%): Flammable"),
+            (_ECHA, "H315 (26%): Causes irritation [Warning]"), (_ECHA, "H315: Causes skin irritation"),
+            (_ECHA, "H304 (8%): May be fatal if swallowed [Danger]")],
+        "Non-Human Toxicity Values": [("HSDB", f"LD50 {route} mg/kg") for route in (
+            "Rabbit skin 12124", "Mouse intravenous 90", "Rat dermal 9000", "Mouse oral 7000", "Rat oral 5000",
+            "Rat inhalation 8000")] + [("HSDB", "LC50 Mouse 400 ppm/24 hr")],
+        "NIOSH Recommendations": [("NIOSH", "Recommended Exposure Limit: 10 Hour Time-Weighted Average: 100 ppm")],
+    }
+    heading = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["heading"][0]
+    if heading not in lines:
+        raise urllib.error.HTTPError(url, 404, "PUGVIEW.NotFound", None, None)
+    page = _heading_payload(*lines[heading])
+    section = page["Record"]["Section"][0]
+    section["TOCHeading"] = heading
+    if heading == "GHS Classification":
+        for info in section["Information"]:
+            info["Name"] = "GHS Hazard Statements"
+    return page
+
+
+def test_the_whole_fetched_card_is_pinned(monkeypatch):
+    """Every field of one card built from PubChem pages, two of eight missing; only the clock time is left out."""
+    urls = []
+
+    def urlopen(request, timeout):
+        urls.append(request.full_url)
+        return io.BytesIO(json.dumps(_pubchem_page(request.full_url)).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(safety.time, "sleep", lambda _seconds: None)  # between the tries of a missing page
+    _forget_fetched_headings()
+    raw = agent.BY_NAME["fetch_solvent_safety_by_cid"].fn(cid=_TOLUENE_CID)
+    _forget_fetched_headings()
+    fetched_at = json.loads(raw)["data"]["safety_profile"]["provenance"]["pubchem_fetched_at"]
+    raw = raw.replace(fetched_at, "<fetched at>")
+    data = json.loads(raw)["data"]
+    assert data["safety_profile"]["provenance"]["pubchem_failed_headings"] == [
+        "Environmental Biodegradation", "OSHA Standards"]
+    assert len(set(urls)) == 8
+    assert hashlib.sha256(raw.encode("utf-8")).hexdigest() == _FETCHED_CARD_SHA256
 
 
 def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
