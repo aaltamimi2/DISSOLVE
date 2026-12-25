@@ -20,11 +20,11 @@ import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
+from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import (
-    EXPECTED_REGISTRY_NAMES,
     PUBLISHED_HAZARD_METHODS_COPY,
     CliApp,
     doctor_report,

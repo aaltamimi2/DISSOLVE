@@ -12,11 +12,12 @@ import pytest
 import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
+from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, analysis, tea, tea_ranking
 from dissolve import thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
-from dissolve.cli import EXPECTED_REGISTRY_NAMES, SOLVENTS, CliApp
+from dissolve.cli import SOLVENTS, CliApp
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session
 from dissolve.thermodynamics import solubility_query

@@ -25,6 +25,7 @@ try:
 except ImportError:  # pragma: no cover
     readline = None
 
+import duckdb
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -750,47 +751,6 @@ MODEL_ALIASES = {
 }
 DEFAULT_MODEL = "openrouter-deepseek-flash"
 
-# Declared post-consolidation public roster. Doctor compares the live
-# registry to this list, not to BY_NAME. Changing the surface is two
-# edits: agent.py (the registry) and this set.
-EXPECTED_REGISTRY_NAMES: frozenset[str] = frozenset((
-    "calculate",
-    "solubility_query",
-    "screen_polymer_separation",
-    "screen_pairwise_solubility_overlap",
-    "resolve_polymer_data_scope",
-    "lookup_material_database_membership",
-    "plan_multistage_separation",
-    "screen_precipitation_order",
-    "screen_cool_then_reheat_getter",
-    "get_solvent_safety_card",
-    "compare_solvent_safety_at_conditions",
-    "screen_green_solvent_candidates",
-    "screen_route_solvent_substitutions",
-    "fetch_solvent_safety_by_cid",
-    "evaluate_process",
-    "rank_landscape",
-    "optimize_waste_pathway",
-    "tea_tornado",
-    "lookup_hansen_parameters",
-    "screen_hansen_compatibility",
-    "lookup_glass_transition",
-    "list_thermal_evidence",
-    "analyze_numeric_samples",
-    "screen_contaminant_leaching",
-    "screen_contaminant_strap_removal",
-    "compare_contaminant_removal_modes",
-    "screen_contaminant_partitioning",
-    "lookup_plastchem_contaminants",
-    "find_plastchem_contaminants",
-    "search_scholarly_literature",
-    "search_patent_literature",
-    "ingest_literature_documents",
-    "search_literature_corpus",
-    "inspect_literature_corpus",
-))
-
-
 def resolve_model(alias: str) -> tuple[str, ModelSpec]:
     key = MODEL_ALIASES.get(alias, alias)
     if key not in MODELS:
@@ -883,15 +843,13 @@ def doctor_report(
         contaminants,
         safety,
     )
-    from dissolve.agent import BY_NAME, REGISTRY
-
     checks: list[dict[str, Any]] = []
 
     def add(name: str, status: str, detail: str, **facts: Any) -> None:
         checks.append({"name": name, "status": status, "detail": detail, **facts})
 
     selected_alias, selected_spec = resolve_model(model_alias or DEFAULT_MODEL)
-    supported_keys = ("OPENROUTER_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "META_MUSE_API_KEY")
+    supported_keys = list(dict.fromkeys(spec.env_var for spec in MODELS.values()))
     available_keys = [name for name in supported_keys if os.getenv(name)]
     selected_provider_ready = bool(os.getenv(selected_spec.env_var))
     provider_detail = (
@@ -951,28 +909,11 @@ def doctor_report(
         census_json=hazard["census_json"],
     )
 
-    live = {tool.name for tool in REGISTRY}
-    n_reg, n_by = len(REGISTRY), len(BY_NAME)
-    missing = sorted(EXPECTED_REGISTRY_NAMES - live)
-    extra = sorted(live - EXPECTED_REGISTRY_NAMES)
-    roster_ok = (
-        live == EXPECTED_REGISTRY_NAMES
-        and n_reg == n_by == len(EXPECTED_REGISTRY_NAMES)
-    )
+    n_reg, n_by = len(agent.REGISTRY), len(agent.BY_NAME)
     detail = f"{n_reg} registered names"
-    if not roster_ok:
-        parts = [detail]
-        if missing:
-            parts.append("missing " + ", ".join(missing[:8]))
-        if extra:
-            parts.append("extra " + ", ".join(extra[:8]))
-        if n_reg != n_by:
-            parts.append(f"REGISTRY {n_reg} != BY_NAME {n_by}")
-        detail = "; ".join(parts)
-    add(
-        "Tool registry", "pass" if roster_ok else "fail",
-        detail, registered=n_reg,
-    )
+    if n_reg != n_by:
+        detail += f"; REGISTRY {n_reg} != BY_NAME {n_by}"
+    add("Tool registry", "pass" if n_reg == n_by else "fail", detail, registered=n_reg)
     snapshot = safety.snapshot_doctor_facts()
     add(
         snapshot["name"], snapshot["status"], snapshot["detail"],
@@ -980,11 +921,7 @@ def doctor_report(
         expected=snapshot["expected"],
     )
 
-    try:
-        import duckdb
-        add("duckdb", "pass", getattr(duckdb, "__version__", "imported"))
-    except ImportError:
-        add("duckdb", "fail", "not installed")
+    add("duckdb", "pass", duckdb.__version__)
 
     base = Path(home or os.getenv("DISSOLVE_HOME") or Path.home() / ".dissolve").expanduser().resolve()
     probe = base / "sessions" / f".doctor-{os.getpid()}"

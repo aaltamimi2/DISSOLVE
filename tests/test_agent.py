@@ -20,6 +20,7 @@ import pytest
 import standin_tea
 from rich.console import Console
 from standin_tea import patch_everywhere
+from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, cli, contaminant_workbook, contaminants, research, tea
 from dissolve import session as sess
@@ -43,7 +44,6 @@ from dissolve.agent import (
     tool_schemas,
 )
 from dissolve.cli import (
-    EXPECTED_REGISTRY_NAMES,
     LITERATURE,
     CliApp,
     _parse_breadth_slash,
@@ -2548,17 +2548,9 @@ def test_doctor_checks_key_assets_registry_duckdb(tmp_path, monkeypatch):
     assert "specialist" not in json.dumps(report).lower()
 
 
-def test_doctor_fails_when_a_declared_tool_is_missing(tmp_path, monkeypatch):
-
-    shortened = tuple(t for t in agent.REGISTRY if t.name != "ingest_literature_documents")
-    monkeypatch.setattr(agent, "REGISTRY", shortened)
-    monkeypatch.setattr(agent, "BY_NAME", {t.name: t for t in shortened})
-    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
-    report = doctor_report(tmp_path, model_alias="muse-spark")
-    check = next(c for c in report["checks"] if c["name"] == "Tool registry")
-    assert check["status"] == "fail"
-    assert "missing ingest_literature_documents" in check["detail"]
-    assert "registered names" in check["detail"]
+def test_the_registry_holds_exactly_the_listed_tools():
+    assert [tool.name for tool in agent.REGISTRY] == list(agent.BY_NAME)
+    assert set(agent.BY_NAME) == EXPECTED_REGISTRY_NAMES
 
 
 def test_doctor_registry_fails_on_duplicate_names(tmp_path, monkeypatch):

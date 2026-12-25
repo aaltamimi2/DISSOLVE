@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
+from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import (
     agent,
@@ -38,7 +39,7 @@ from dissolve import (
 )
 from dissolve import tea_polymer_parameters as params
 from dissolve.agent import CONSUMERS, dispatch, tool_schemas
-from dissolve.cli import EXPECTED_REGISTRY_NAMES, CliApp, doctor_report
+from dissolve.cli import CliApp, doctor_report
 from dissolve.contracts import parse_tool_result, tool_success
 from dissolve.session import (
     bind_tool_session,

@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 
 from dissolve import agent, figure_support, waste_pathway as tool, waste_pathway_data as dl, waste_pathway_milp as wp
-from dissolve.cli import EXPECTED_REGISTRY_NAMES
 from dissolve.session import bind_tool_session, new_session
 import figure_python as figures
 import standin_tea
 from standin_tea import patch_everywhere
+from tool_roster import EXPECTED_REGISTRY_NAMES
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 figure_python = figures.figure_python
