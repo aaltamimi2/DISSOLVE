@@ -619,7 +619,12 @@ def _partition_screen(product: str, campaign: str, solvent_key: str, stored: _St
 
 
 def _sort_by_verdict(rows: list[dict[str, Any]]) -> None:
-    rows.sort(key=lambda row: (_VERDICT_ORDER[row["leaching_verdict"]], -(row["logp_solvent_over_polymer"] or -1e9)))
+    """By verdict, then the highest logP first and rows without one last."""
+    def order(row: dict[str, Any]) -> tuple[int, float]:
+        logp = row["logp_solvent_over_polymer"]
+        return _VERDICT_ORDER[row["leaching_verdict"]], math.inf if logp is None else -logp
+
+    rows.sort(key=order)
 
 
 def _partition_sweep(con: duckdb.DuckDBPyConnection, tool: str, product: str, mapped: Sequence[Any],

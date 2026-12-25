@@ -4828,6 +4828,18 @@ def test_equal_logps_are_ranked_by_release_id_whatever_the_number_of_threads():
     assert len(missing) == 3 and missing == sorted(missing)
 
 
+def test_a_logp_of_exactly_zero_is_ranked_as_a_value():
+    rows = _data(contaminants.screen_contaminant_partitioning("LDPE", "ethanol", temperature_c=60))["rows"]
+    stay = [row["logp_solvent_over_polymer"] for row in rows if row["leaching_verdict"] == "stays in polymer"]
+    values = [value for value in stay if isinstance(value, float)]  # the rest are bounds below -6, at the end
+    assert values.count(0.0) > 1 and values[0] == 0.0
+    assert values == sorted(values, reverse=True) == stay[:len(values)]
+
+    listed = [{"leaching_verdict": "stays in polymer", "logp_solvent_over_polymer": value} for value in (None, -1.0, 0.0)]
+    contaminants._sort_by_verdict(listed)
+    assert [row["logp_solvent_over_polymer"] for row in listed] == [0.0, -1.0, None]
+
+
 def test_the_shipped_temperature_extension_belongs_to_the_served_release():
     """The packed extension names the served asset it was cut against; a new served release needs a new cut packed
     with it (the screens refuse a mismatch). Its 25 °C values agree with the served table to the stored 0.01."""
