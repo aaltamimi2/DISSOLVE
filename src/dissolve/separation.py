@@ -313,13 +313,8 @@ def _crossing_states(
     return states
 
 
-def _crossing_model_warning(
-    highest_temperature_c: float,
-    *,
-    recommended_on_grid_boundary: bool = False,
-) -> str:
+def _crossing_model_warning(*, recommended_on_grid_boundary: bool) -> str:
     """Describe the pair-specific basis without advertising a global boundary."""
-    del highest_temperature_c
     if recommended_on_grid_boundary:
         return (
             "Recommended condition is on a pair-specific grid boundary; "
@@ -1283,12 +1278,7 @@ def screen_precipitation_order(
     temperatures = _temperature_grid(lower, upper, 5.0, bool(strict_maximum))
     if not temperatures:
         return tool_error(tool, "No temperatures remain inside the requested bounds.", error_code="empty_temperature_grid")
-    highest_supported_temperature = min(
-        max(temperatures), thermo.SENSITIVITY_EXTRAPOLATION_MAX_C,
-    )
-    catalog_provenance = _screen_catalog_provenance(
-        names, highest_supported_temperature,
-    )
+    catalog_provenance = _screen_catalog_provenance(names, max(temperatures))
     recovery_filter_active = recovery_floor > 0 or max_first is not None
 
     candidates: list[dict[str, Any]] = []
@@ -1646,7 +1636,6 @@ def screen_precipitation_order(
             "The capacity threshold is a grade/MW-dependent loading proxy, not a measured cloud point or validated precipitation recovery, and does not predict cloud-point ordering.",
             "The dissolution threshold is a solution-capacity screen, not proof that the feed dissolves at a practical solvent-to-solid ratio or residence time.",
             _crossing_model_warning(
-                highest_supported_temperature,
                 recommended_on_grid_boundary=bool(
                     recommended_condition
                     and recommended_condition.get(
