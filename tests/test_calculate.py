@@ -8,7 +8,13 @@ import pytest
 from dissolve import agent
 from dissolve.agent import SYSTEM_PROMPT, dispatch, tool_schemas
 from dissolve.calculate import calculate
-from dissolve.session import bind_tool_session, new_session
+from dissolve.session import (
+    bind_tool_session,
+    current_tool_session,
+    handle_rows,
+    load_handle,
+    new_session,
+)
 
 
 def _data(**kwargs):
@@ -91,7 +97,7 @@ def _stored_curves():
     out = dispatch("solubility_query", polymers=["PVC", "PC"], solvents=["acetone"],
                    temperatures=[float(t) for t in range(25, 100, 5)], top_k=100)
     assert out["available"] and out.get("handle"), out
-    return out["handle"], agent.handle_rows(agent.load_handle(agent.current_tool_session(), out["handle"]))
+    return out["handle"], handle_rows(load_handle(current_tool_session(), out["handle"]))
 
 
 def test_two_stored_curves_are_subtracted_at_every_temperature_and_the_largest_gap_is_found_by_handle():
@@ -103,8 +109,8 @@ def test_two_stored_curves_are_subtracted_at_every_temperature_and_the_largest_g
         gap = dispatch("calculate", operation="difference", a_from=f"{handle}:solubility_pct", a_where=["polymer=PVC"],
                        b_from=f"{handle}:solubility_pct", b_where=["polymer=PC"], labels_from="temperature_c")
         assert gap["available"] and gap.get("handle"), gap
-        got = {float(r["label"]): r["value"] for r in agent.handle_rows(
-            agent.load_handle(agent.current_tool_session(), gap["handle"]))}
+        got = {float(r["label"]): r["value"] for r in handle_rows(
+            load_handle(current_tool_session(), gap["handle"]))}
         assert set(got) == set(temps)                                    # every stored node, none skipped
         assert all(got[t] == pytest.approx(at[("PVC", t)] - at[("PC", t)], abs=1e-9) for t in temps)
         best = dispatch("calculate", operation="max", a_from=f"{gap['handle']}:value", labels_from="label")

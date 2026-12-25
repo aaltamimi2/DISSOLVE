@@ -22,7 +22,18 @@ from rich.console import Console
 from standin_tea import patch_everywhere
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
-from dissolve import agent, cli, contaminant_workbook, contaminants, research, session_store, tea
+from dissolve import (
+    agent,
+    answer_text,
+    cli,
+    contaminant_workbook,
+    contaminants,
+    providers,
+    research,
+    session_store,
+    tea,
+    tool_results,
+)
 from dissolve import session as sess
 from dissolve.agent import (
     LITERATURE_AGENT_TOOLS,
@@ -992,15 +1003,15 @@ def test_a_contaminant_class_fits_the_context_and_pages_whole_rows():
     with _bound() as rec:
         screen = dispatch("screen_contaminant_leaching", target_polymer="LDPE", contaminants=["PFAS"])
         exact = handle_rows(load_handle(rec, screen["handle"]))
-        assert len(json.dumps(exact[:20])) > 10 * agent._PAGE_BYTES  # the defect's scale
-        assert len(json.dumps(screen)) < 2 * agent._PAGE_BYTES
+        assert len(json.dumps(exact[:20])) > 10 * tool_results._PAGE_BYTES  # the defect's scale
+        assert len(json.dumps(screen)) < 2 * tool_results._PAGE_BYTES
         assert screen["shown"] == len(screen["top"]) == 20 and screen["total"] == len(exact)
         for shown, row in zip(screen["top"], exact):
             assert shown["contaminants"] == f"{len(row['contaminants'])} entries; result_read returns this row whole"
             assert {k: v for k, v in shown.items() if k != "contaminants"} == {k: v for k, v in row.items() if k != "contaminants"}
         page = dispatch("result_read", handle=screen["handle"], offset=0, limit=20)
         assert 1 <= page["returned"] < 20 and page["data"]["rows"] == exact[:page["returned"]]
-        assert len(json.dumps(page["data"]["rows"])) <= agent._PAGE_BYTES
+        assert len(json.dumps(page["data"]["rows"])) <= tool_results._PAGE_BYTES
         assert dispatch("result_read", handle=screen["handle"], offset=5, limit=1)["data"]["rows"] == exact[5:6]
         small = dispatch("screen_contaminant_leaching", target_polymer="LDPE", contaminants=["DEHP"])
         assert small["top"] == handle_rows(load_handle(rec, small["handle"]))[:20]  # a page that fits is unchanged
@@ -1053,7 +1064,7 @@ def test_a_large_contaminant_comparison_pages_instead_of_being_refused():
         assert out.get("refusal") is None and out["available"] is True
         assert out["handle"] in rec["handles"] and out["total"] > out["shown"] > 0
         assert {row["route"] for row in handle_rows(load_handle(rec, out["handle"]))} <= {"strap", "wash"}
-        assert len(json.dumps(out)) < 2 * agent._PAGE_BYTES  # the bound every first page keeps
+        assert len(json.dumps(out)) < 2 * tool_results._PAGE_BYTES  # the bound every first page keeps
         archived = rec["turn_records"][rec["_turn"]][-1]
         assert archived["handle"] == out["handle"]
 
@@ -1695,7 +1706,7 @@ def test_google_contents_keep_function_call_and_response():
             "content": json.dumps({"available": True}),
         },
     ]
-    contents = agent._gen_contents(msgs)
+    contents = providers._gen_contents(msgs)
     assert contents[0].role == "user"
     assert contents[1].role == "model"
     assert contents[1].parts[-1].function_call.name == "solubility_query"
@@ -2066,36 +2077,36 @@ def test_run_turn_counts_rounds_not_history_delta(monkeypatch):
 def test_usage_reads_each_adapter_shape_and_keeps_absent_distinct_from_zero():
     from types import SimpleNamespace
     zero = SimpleNamespace(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-    assert agent._usage("openai", SimpleNamespace(usage=SimpleNamespace(total_tokens=18))) == {
+    assert providers._usage("openai", SimpleNamespace(usage=SimpleNamespace(total_tokens=18))) == {
         "total_tokens": 18,
     }
-    assert agent._usage(
+    assert providers._usage(
         "anthropic", SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=8)),
     ) == {"input_tokens": 10, "output_tokens": 8, "total_tokens": 18}
-    assert agent._usage(
+    assert providers._usage(
         "google_genai", SimpleNamespace(usage_metadata=SimpleNamespace(
             prompt_token_count=3, candidates_token_count=5, total_token_count=8,
         )),
     ) == {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8}
-    assert agent._usage(
+    assert providers._usage(
         "openai", SimpleNamespace(usage=SimpleNamespace(prompt_tokens=3, completion_tokens=5)),
     ) == {"input_tokens": 3, "output_tokens": 5}
-    assert agent._usage(
+    assert providers._usage(
         "google_genai", SimpleNamespace(usage_metadata=SimpleNamespace(
             prompt_token_count=3, candidates_token_count=5,
         )),
     ) == {"input_tokens": 3, "output_tokens": 5}
-    assert agent._usage("openai", SimpleNamespace(usage=None)) is None
-    assert agent._usage("openai", SimpleNamespace()) is None
-    assert agent._usage("openai", SimpleNamespace(usage=SimpleNamespace())) is None
-    assert agent._usage("anthropic", SimpleNamespace(usage=SimpleNamespace())) is None
-    assert agent._usage(
+    assert providers._usage("openai", SimpleNamespace(usage=None)) is None
+    assert providers._usage("openai", SimpleNamespace()) is None
+    assert providers._usage("openai", SimpleNamespace(usage=SimpleNamespace())) is None
+    assert providers._usage("anthropic", SimpleNamespace(usage=SimpleNamespace())) is None
+    assert providers._usage(
         "anthropic", SimpleNamespace(usage=SimpleNamespace(input_tokens=0, output_tokens=0)),
     ) == {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-    assert agent._usage("anthropic", SimpleNamespace(usage=SimpleNamespace(input_tokens=10))) == {
+    assert providers._usage("anthropic", SimpleNamespace(usage=SimpleNamespace(input_tokens=10))) == {
         "input_tokens": 10,
     }
-    assert agent._usage("openai", SimpleNamespace(usage=zero)) == {
+    assert providers._usage("openai", SimpleNamespace(usage=zero)) == {
         "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
     }
 
@@ -2220,11 +2231,11 @@ def test_compaction_error_matches_every_emitted_tool_id(monkeypatch):
     assert received == emitted
     rows = load_turn_record(session, result.turn_record)
     assert [row["tool"] for row in rows] == ["no_such_tool", "no_such_tool"]
-    oai = agent._oai_msgs(history)
+    oai = providers._oai_msgs(history)
     oai_call = [c["id"] for m in oai for c in (m.get("tool_calls") or [])]
     oai_resp = [m.get("tool_call_id") for m in oai if m.get("role") == "tool"]
     assert oai_call == oai_resp == emitted
-    _, ant = agent._ant_msgs(history)
+    _, ant = providers._ant_msgs(history)
     uses, tres = [], []
     for msg in ant:
         blocks = msg.get("content")
@@ -2237,7 +2248,7 @@ def test_compaction_error_matches_every_emitted_tool_id(monkeypatch):
                 tres.append(block.get("tool_use_id"))
     assert uses == tres == emitted
     calls = frs = 0
-    for content in agent._gen_contents(history):
+    for content in providers._gen_contents(history):
         for part in content.parts:
             fc, fr = getattr(part, "function_call", None), getattr(part, "function_response", None)
             if fc is not None and getattr(fc, "name", None):
@@ -2630,36 +2641,36 @@ def test_the_prompt_says_how_to_write_an_answer():
 
 def test_answers_get_their_table_separators_back():
     """The model sometimes drops a table's |---| row; the CLI's Markdown and the web UI then show one paragraph."""
-    assert agent._complete_tables("| A | B |\n| x | 1 |\n| y | 2 |\n\nSource: z") == (
+    assert answer_text._complete_tables("| A | B |\n| x | 1 |\n| y | 2 |\n\nSource: z") == (
         "| A | B |\n|---|---|\n| x | 1 |\n| y | 2 |\n\nSource: z")
     for untouched in ("| A | B |\n|---|---|\n| x | 1 |", "```\n| a | b |\n| c | d |\n```", "Value | here", "no table"):
-        assert agent._complete_tables(untouched) == untouched
+        assert answer_text._complete_tables(untouched) == untouched
 
 
 def test_a_repeated_table_separator_is_dropped():
     """The safety example came back with a second separator row carrying stray text in one cell (2026-09-24),
     which the web UI drew as a junk data row. Rows after the separator whose every cell holds --- are dropped."""
     glitch = "| Solvent | Band |\n|---|---|\n|---|すすめ---|\n| Ethyl acetate | problematic |\n\nSource: z"
-    assert agent._complete_tables(glitch) == "| Solvent | Band |\n|---|---|\n| Ethyl acetate | problematic |\n\nSource: z"
-    assert agent._complete_tables("| A | B |\n|---|---|\n|---|---|\n| x | 1 |") == "| A | B |\n|---|---|\n| x | 1 |"
+    assert answer_text._complete_tables(glitch) == "| Solvent | Band |\n|---|---|\n| Ethyl acetate | problematic |\n\nSource: z"
+    assert answer_text._complete_tables("| A | B |\n|---|---|\n|---|---|\n| x | 1 |") == "| A | B |\n|---|---|\n| x | 1 |"
     two_tables = "| A |\n|---|\n| x |\n\n| B |\n|---|\n| y |"
-    assert agent._complete_tables(two_tables) == two_tables
+    assert answer_text._complete_tables(two_tables) == two_tables
     dashes_in_data = "| A | B |\n|---|---|\n| --- | 1 |"
-    assert agent._complete_tables(dashes_in_data) == dashes_in_data  # one data cell of dashes is still data
+    assert answer_text._complete_tables(dashes_in_data) == dashes_in_data  # one data cell of dashes is still data
     # the same glitch with the stray text in a cell of its own (the integrated example, 2026-09-24)
     wide = "| A | B | C | D |\n|---|---|---|---|\n|---|---|すすめます|---|\n| x | 1 | 2 | 3 |"
-    assert agent._complete_tables(wide) == "| A | B | C | D |\n|---|---|---|---|\n| x | 1 | 2 | 3 |"
+    assert answer_text._complete_tables(wide) == "| A | B | C | D |\n|---|---|---|---|\n| x | 1 | 2 | 3 |"
     placeholders = "| A | B | C |\n|---|---|---|\n| residue | — | — |"
-    assert agent._complete_tables(placeholders) == placeholders  # em-dash placeholders are data
+    assert answer_text._complete_tables(placeholders) == placeholders  # em-dash placeholders are data
 
 
 def test_text_right_under_a_table_is_moved_out_of_it():
     """The toluene safety card put its legend on the line after the table (2026-09-24); GitHub-flavoured Markdown
     reads that line as one more table row, so the web UI drew the legend inside the table."""
-    assert agent._complete_tables("| Measure | Score |\n|---|---|\n| Safety | 4 |\nG score is the GSK score.") == (
+    assert answer_text._complete_tables("| Measure | Score |\n|---|---|\n| Safety | 4 |\nG score is the GSK score.") == (
         "| Measure | Score |\n|---|---|\n| Safety | 4 |\n\nG score is the GSK score.")
     spaced = "| A |\n|---|\n| x |\n\nText"
-    assert agent._complete_tables(spaced) == spaced
+    assert answer_text._complete_tables(spaced) == spaced
 
 
 def test_answers_write_math_as_plain_text():
@@ -2667,7 +2678,7 @@ def test_answers_write_math_as_plain_text():
     renderer typesets TeX, so people saw the raw markup. TeX spans become Unicode text, by general rules (names
     through the HTML5 entity table, scripts through Unicode's SUPERSCRIPT/SUBSCRIPT characters), not a list of the
     symbols seen so far."""
-    assert agent._plain_math(r"vapour pressure ($P_{\text{vap}}$) with $R^2$ of 0.98") == (
+    assert answer_text._plain_math(r"vapour pressure ($P_{\text{vap}}$) with $R^2$ of 0.98") == (
         "vapour pressure (P_vap) with R² of 0.98")
     for tex, plain in (
         (r"$\Delta H_{\text{mix}}$", "ΔH_mix"), (r"$\chi_{12} \approx 0.5$", "χ₁₂ ≈ 0.5"), (r"$\delta_D$", "δ_D"),
@@ -2677,11 +2688,11 @@ def test_answers_write_math_as_plain_text():
         (r"\(R^2\)", "R²"), (r"$$\mu\text{m}$$", "μm"), (r"$\Omega \rightarrow \infty$", "Ω → ∞"), (r"$x$", "x"),
         (r"$\mathrm{CO_2}$", "CO₂"), (r"$\pm 0.3\%$", "± 0.3%"), (r"$\ln x$", "ln x"), (r"$\left( a \right)$", "( a )"),
     ):
-        assert agent._plain_math(tex) == plain, tex
+        assert answer_text._plain_math(tex) == plain, tex
     for untouched in ("It costs $25.65M a year.", "between $5 and $10", "$5–$10 per kg", "US$4 to US$6", "$5$",
                       "`$R^2$` in code", "```\n$R^2$\n```", r"an escaped \$5", "set $HOME and $PATH",
                       r"$\begin{aligned} a &= b \end{aligned}$", "$x_{$", r"[T5-01066e4fcba9-0038] \[T5-01066e4fcba9\]"):
-        assert agent._plain_math(untouched) == untouched, untouched
+        assert answer_text._plain_math(untouched) == untouched, untouched
 
 
 def _replies(monkeypatch, *replies):
@@ -2739,8 +2750,8 @@ def test_complete_reports_why_a_provider_cut_a_reply_short(monkeypatch):
                         ("length", "length"), ("error", "error")):
         monkeypatch.setattr(openai, "OpenAI", client(reason))
         assert agent.complete([{"role": "user", "content": "x"}], [], model="openai:m")["cut_short"] == cut, reason
-    assert agent._cut_short(SimpleNamespace(name="SAFETY")) == "safety"  # Google's FinishReason enum
-    assert agent._cut_short(SimpleNamespace(name="STOP")) is None and agent._cut_short("end_turn") is None
+    assert providers._cut_short(SimpleNamespace(name="SAFETY")) == "safety"  # Google's FinishReason enum
+    assert providers._cut_short(SimpleNamespace(name="STOP")) is None and providers._cut_short("end_turn") is None
 
 
 def test_the_final_answer_is_written_without_tex(monkeypatch):
@@ -7269,7 +7280,7 @@ def test_a_briefly_overloaded_provider_is_retried_before_the_turn_fails(monkeypa
     monkeypatch.setattr(openai, "OpenAI", Recorder)
     with pytest.raises(RuntimeError, match="constructed"):
         agent.complete([{"role": "user", "content": "hi"}], [], model="openai:muse-spark-1.3")
-    assert seen["max_retries"] == agent._PROVIDER_RETRIES >= 5
+    assert seen["max_retries"] == providers._PROVIDER_RETRIES >= 5
 
 
 def _rate_limited_client(monkeypatch, *, reset_in_s: float, failures: int):
@@ -7303,7 +7314,7 @@ def test_a_rate_limited_request_waits_for_the_providers_reset(monkeypatch):
     (2026-09-29). A 429 now waits for the reset the provider names, then goes again."""
     calls = _rate_limited_client(monkeypatch, reset_in_s=7, failures=1)
     slept: list[float] = []
-    monkeypatch.setattr(agent.time, "sleep", slept.append)
+    monkeypatch.setattr(providers.time, "sleep", slept.append)
     reply = agent.complete([{"role": "user", "content": "hi"}], [], model="openai:google/gemini-3.8-flash",
                            api_base="https://openrouter.ai/api/v1")
     assert reply["text"] == "PS dissolves in toluene." and len(calls) == 2
@@ -7328,8 +7339,8 @@ def test_a_turn_that_stays_rate_limited_says_so_plainly(monkeypatch):
 def test_a_rate_limit_that_outlasts_the_wait_still_fails(monkeypatch):
     calls = _rate_limited_client(monkeypatch, reset_in_s=7, failures=99)
     slept: list[float] = []
-    monkeypatch.setattr(agent.time, "sleep", slept.append)
-    monkeypatch.setattr(agent, "_RATE_LIMIT_WAIT_S", 3.0)
+    monkeypatch.setattr(providers.time, "sleep", slept.append)
+    monkeypatch.setattr(providers, "_RATE_LIMIT_WAIT_S", 3.0)
     import openai
     with pytest.raises(openai.RateLimitError):
         agent.complete([{"role": "user", "content": "hi"}], [], model="openai:google/gemini-3.8-flash")
