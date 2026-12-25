@@ -396,6 +396,15 @@ def test_an_energy_case_filters_the_records_of_a_sensitivity_axis():
     assert [row["label"] for row in named["comparison_rows"]] == ["ldpe-route-c2"]
 
 
+def test_a_lookup_says_what_evaluate_says_about_a_solvent_it_cannot_use():
+    plant = _public_from_record(_record_by_label("ldpe-route-c1"), solvent="ethylene glicol")
+    refused = _data(tea.evaluate_process(mode="evaluate", process_config=plant))
+    looked_up = _looked_up(target_polymer="LDPE", solvent="ethylene glicol")
+    for field in ("error", "error_code", "requested_solvent", "solvent_support_status"):
+        assert looked_up[field] == refused[field]
+    assert looked_up["error_code"] == "unknown_solvent"
+
+
 @pytest.mark.parametrize("selector", [None, "low_high"])
 def test_each_polymer_of_a_sensitivity_lookup_gets_its_own_base_record(selector):
     prices = {"sensitivity_axes": ["solvent_price"], "sensitivity_level_selector": selector}
@@ -8332,6 +8341,8 @@ def test_a_route_that_cannot_be_costed_says_why(tea_engine, code, args):
     ("unknown_admitted_sensitivity_label", "lookup", {"sensitivity_labels": ["colour"]}),
     ("unknown_sensitivity_level_selector", "lookup", {"sensitivity_level_selector": "sideways"}),
     ("not_applicable_in_mode", "lookup", {"sensitivity_level_selector": "low_high"}),
+    ("invalid_admitted_record_query", "lookup", {"target_polymer": "unobtainium"}),
+    ("unknown_solvent", "lookup", {"solvent": "unobtainium"}),
     ("ambiguous_polymer", "evaluate", {"target_polymer": "nylon"}),
     ("unknown_solvent", "evaluate", {"solvent": "unobtainium"}),
 ])

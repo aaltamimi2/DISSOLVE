@@ -298,7 +298,7 @@ def _lookup_campaign_process_records(
             requested["dissolution_temperature_c"] = dissolution_temperature_c
         if processing_capacity_mt_per_yr is not None:
             requested["processing_capacity_mt_per_yr"] = processing_capacity_mt_per_yr
-        polymers, resolved_solvent = _campaign_filters(target_polymer, solvent)
+        polymers, resolved_solvent = _polymer_and_solvent_filters(target_polymer, solvent)
         payload = tea_ranking.consume_campaign_lookup(
             fingerprint=campaign_fingerprint,
             requested=requested,
@@ -353,9 +353,8 @@ def _admitted_query(
         raise _ScenarioInputError(
             "Admitted-cache lookup requires target_polymer.", error_code="missing_target_polymer",
         )
+    polymers, resolved_solvent = _polymer_and_solvent_filters(supplied_polymers, solvent)
     try:
-        polymers = _expand_polymers(supplied_polymers, "target polymer")
-        resolved_solvent = _resolve_solvent(solvent) if solvent else None
         temperature = (
             None if dissolution_temperature_c is None
             else _finite(dissolution_temperature_c, "dissolution_temperature_c")
@@ -763,7 +762,7 @@ def _campaign_request(process_config: Any, energy_cases: Any) -> dict[str, Any]:
     return requested
 
 
-def _campaign_filters(target_polymer: Any, solvent: Any) -> tuple[list[str] | None, str | None]:
+def _polymer_and_solvent_filters(target_polymer: Any, solvent: Any) -> tuple[list[str] | None, str | None]:
     """The polymers and the solvent to keep rows of, by their own names; None where the caller named none."""
     polymers = None
     try:
@@ -791,7 +790,7 @@ def _rank_process_rows(
     """The answer to a ranking of runs that exist already: those of a handle, or those of a registered campaign."""
     from . import tea_ranking
 
-    polymers, resolved_solvent = _campaign_filters(target_polymer, solvent)
+    polymers, resolved_solvent = _polymer_and_solvent_filters(target_polymer, solvent)
     ranking.update(polymers=polymers, solvent=resolved_solvent)
     campaign = {
         "analysis_type": "campaign_process_rows_landscape", "engine_mode": "campaign", "source": "process_rows",
