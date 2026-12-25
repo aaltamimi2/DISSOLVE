@@ -32,7 +32,7 @@ from dissolve import (
     thermodynamics,
 )
 from dissolve import tea_polymer_parameters as params
-from dissolve.agent import CONSUMERS, UNWIRED, dispatch, tool_schemas
+from dissolve.agent import CONSUMERS, dispatch, tool_schemas
 from dissolve.cli import EXPECTED_REGISTRY_NAMES, CliApp, doctor_report
 from dissolve.contracts import parse_tool_result
 from dissolve.session import (
@@ -142,9 +142,6 @@ def test_evaluate_process_is_registered_lookup_engine_stays():
     assert "evaluate_stored_route_tea_lca" not in agent.BY_NAME
     assert "evaluate_stored_route_tea_lca" not in EXPECTED_REGISTRY_NAMES
     assert callable(tea.evaluate_stored_route_tea_lca)
-    assert "evaluate_stored_route_tea_lca" not in UNWIRED
-    assert UNWIRED == frozenset()
-    assert "evaluate_process" not in UNWIRED
     assert "evaluate_process" in tea.PROCESS_CONFIRM_TOOLS
     assert "evaluate_tea_lca_scenarios" not in tea.PROCESS_CONFIRM_TOOLS
     assert "analyze_tea_sensitivity" not in tea.PROCESS_CONFIRM_TOOLS
@@ -392,8 +389,6 @@ def test_route_missing_handle_is_named_refuse(monkeypatch):
     old = dispatch("evaluate_stored_route_tea_lca")
     assert old.get("available") is False
     assert old.get("refusal") == "unknown_tool"
-    assert "evaluate_stored_route_tea_lca" not in UNWIRED
-    assert "evaluate_process" not in UNWIRED
     assert _data(tea.lookup_admitted_process_records(
         target_polymer="LDPE",
         solvent="Dodecane",
@@ -4878,7 +4873,6 @@ def test_registry_stays_two_public_tea_names():
     assert len(agent.REGISTRY) == 35  # find_plastchem_contaminants 2026-10-05, tea_tornado 2026-10-07
     assert "fetch_solvent_safety_by_cid" in agent.BY_NAME
     assert "estimate_thermal_properties" not in agent.BY_NAME
-    assert UNWIRED == frozenset()
 
 
 def test_shortlist_of_three_without_held_names_the_nine(monkeypatch):

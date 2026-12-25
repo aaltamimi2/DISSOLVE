@@ -28,7 +28,6 @@ from dissolve.agent import (
     LITERATURE_NETWORK_TOOLS,
     LITERATURE_SCHOLARLY_TOOLS,
     SYSTEM_PROMPT,
-    UNWIRED,
     ToolEvent,
     TurnResult,
     dispatch,
@@ -1156,9 +1155,8 @@ def test_route_substitution_bound_count_separate_from_displayed():
         assert "last_candidates" not in rec
 
 
-def test_unwired_names_do_not_call_engine():
+def test_retired_names_do_not_call_engine():
     with _bound():
-        assert UNWIRED == frozenset()
         retired = dispatch("evaluate_stored_route_tea_lca")
         assert retired["available"] is False
         assert retired["refusal"] == "unknown_tool"

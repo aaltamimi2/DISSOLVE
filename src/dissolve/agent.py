@@ -159,7 +159,6 @@ def call(name: str, /, **kwargs: Any) -> str:
 # --- agent_tools: One generic wrapper, result_read, source_basis, handle issue, system prompt.
 
 
-UNWIRED = frozenset()
 PUBCHEM = frozenset({
     "get_solvent_safety_card", "compare_solvent_safety_at_conditions",
     "screen_route_solvent_substitutions",
@@ -469,11 +468,6 @@ def offered_tool_names(session: Any = None) -> frozenset[str]:
 
 
 def _schema_item(spec: Any) -> dict[str, Any]:
-    prefix = (
-        "UNWIRED. Returns tool_not_wired. Reads session state through an interface "
-        "v12 removed; pending an engine pass to accept a handle. Do not call this "
-        "to recover a missing route. "
-    )
     props, req = {}, []
     try:
         hints = get_type_hints(spec.fn)
@@ -502,10 +496,9 @@ def _schema_item(spec: Any) -> dict[str, Any]:
                 prop["anyOf"] = [*prop["anyOf"], {"type": "null"}]
     if spec.name in CONSUMERS:
         props["handle"] = {"type": "string"}
-    desc = prefix + spec.summary if spec.name in UNWIRED else spec.summary
     item: dict[str, Any] = {
         "name": spec.name,
-        "description": desc,
+        "description": spec.summary,
         "parameters": {"type": "object", "properties": props},
     }
     if req:
@@ -725,10 +718,10 @@ def _argument_refusal(name: str, error: TypeError) -> dict[str, Any] | None:
     TypeError ("screen_contaminant_partitioning() missing 1 required positional argument: 'solvent'") cost the
     bisphenol A question a round and told the model nothing it could fix (2026-10-05). Errors raised deeper inside a
     tool name another function and stay tool_exception."""
-    tool, hit = BY_NAME.get(name), _ARGUMENT_ERROR.match(str(error))
-    if tool is None or hit is None or hit.group(1) != getattr(tool.fn, "__name__", None):
+    fn, hit = BY_NAME[name].fn, _ARGUMENT_ERROR.match(str(error))
+    if hit is None or hit.group(1) != fn.__name__:
         return None
-    params = inspect.signature(tool.fn).parameters
+    params = inspect.signature(fn).parameters
     required = [key for key, param in params.items() if param.default is inspect.Parameter.empty
                 and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)]
     if hit.group(3):
@@ -744,13 +737,9 @@ def _invoke(name, kwargs):
     try:
         return parse_tool_result(call(name, **kwargs)), None
     except KeyError as e:
-        if name not in BY_NAME:
-            return None, _refuse("unknown_tool", name=name)
         return None, _refuse("tool_exception", error=f"KeyError: {e}")
     except TypeError as e:
         return None, _argument_refusal(name, e) or _refuse("tool_exception", error=f"TypeError: {e}")
-    except ValueError as e:
-        return None, _refuse("tool_exception", error=f"{type(e).__name__}: {e}")
     except Exception as e:
         return None, _refuse("tool_exception", error=f"{type(e).__name__}: {e}")
 
@@ -771,10 +760,8 @@ def _without_empty_optionals(name: str, kwargs: dict[str, Any]) -> dict[str, Any
     Some models fill in every argument of a call and write the ones they do not use as "" or [] (2026-10-13: 159 of
     184 calculate calls of one model were refused for b=[] or a_from=""). Required arguments are left as sent, so a
     tool still refuses an empty required one in its own words; so are 0 and false, which are values."""
-    tool = BY_NAME.get(name)
-    if tool is None:
-        return kwargs
-    optional = {p.name for p in inspect.signature(tool.fn).parameters.values() if p.default is not inspect.Parameter.empty}
+    params = inspect.signature(BY_NAME[name].fn).parameters.values()
+    optional = {p.name for p in params if p.default is not inspect.Parameter.empty}
     return {key: value for key, value in kwargs.items()
             if not (key in optional and (value is None or value in ("", [], {})
                                          or (isinstance(value, str) and not value.strip())))}
@@ -818,8 +805,6 @@ def _with_json_text_decoded(name: str, kwargs: dict[str, Any]) -> dict[str, Any]
     does not take a string is decoded, and only when the text parses to a kind of value the schema takes (a list, an
     object, an integer, a number or a boolean; a boolean in any letter case, as 'False' sent as text would otherwise
     read as on); anything else is left as sent, so the tool still refuses it in its own words."""
-    if name not in BY_NAME:
-        return kwargs
     props = tool_schema_for(name)["parameters"]["properties"]
     out = dict(kwargs)
     for key, value in kwargs.items():
@@ -862,12 +847,6 @@ def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
             return _emit(
                 name, kwargs, out, out, token, None, stored.get("source_basis"),
             )
-        return _emit(name, kwargs, out, out)
-    if name in UNWIRED:
-        out = _refuse(
-            "tool_not_wired",
-            detail="reads session state through an interface v12 removed; pending an engine pass to accept a handle",
-        )
         return _emit(name, kwargs, out, out)
     if name not in BY_NAME:
         out = _refuse("unknown_tool", name=name)
