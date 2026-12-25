@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator, Literal, NamedTuple, Optional, Seque
 
 import duckdb
 
-from .contracts import parse_tool_result, tool_error, tool_success
+from .contracts import tool_error, tool_success
 
 GRID_EXACT = "grid_exact"
 SOLUBILITY_MODEL_BASIS = (
@@ -2267,7 +2267,7 @@ _GAP = _ScreenKind(
 )
 
 
-class _ScreenRequest(NamedTuple):
+class ScreenRequest(NamedTuple):
     """What a screen was asked, checked and with its defaults filled in."""
 
     names: list[str]
@@ -2378,7 +2378,7 @@ def read_screen_request(
     min_solubility_pct: float = 5.0,
     minimum_qualifying_solvent_count: Optional[int] = None,
     max_retained_pct: Optional[float] = None,
-) -> _ScreenRequest:
+) -> ScreenRequest:
     """Check the arguments of screen_polymer_separation; raises _InputError for the first one it refuses."""
     if not isinstance(feed_polymers, (list, tuple)) or not (requested := _unique_names(feed_polymers)):
         raise _InputError("invalid_feed_polymers", "feed_polymers must contain at least one name.")
@@ -2419,7 +2419,7 @@ def read_screen_request(
     if not math.isfinite(solubility_threshold):
         raise _InputError("invalid_solubility_threshold", "min_solubility_pct must be finite.")
     qualifying_count = _qualifying_count(minimum_qualifying_solvent_count, names)
-    return _ScreenRequest(
+    return ScreenRequest(
         names=names, targets=targets,
         # Counting the solvents that reach a level is a question about solubility alone, whatever ranks the others.
         ranking_mode=ranking_mode if qualifying_count is None else "absolute_solubility",
@@ -2433,7 +2433,7 @@ def read_screen_request(
     )
 
 
-class _TargetScreen(NamedTuple):
+class TargetScreen(NamedTuple):
     """The screen of one polymer to dissolve."""
 
     target: str
@@ -2450,7 +2450,7 @@ class _TargetScreen(NamedTuple):
 
 
 def _common_temperature_shortlist(
-    grid: _DirectionGrid, request: _ScreenRequest,
+    grid: _DirectionGrid, request: ScreenRequest,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """The solvents that qualify at the lowest temperature where enough of them do, ranked, with the counts at every
     temperature."""
@@ -2488,7 +2488,7 @@ def _common_temperature_shortlist(
     }
 
 
-def screen_target(request: _ScreenRequest, target: str) -> _TargetScreen:
+def screen_target(request: ScreenRequest, target: str) -> TargetScreen:
     """Rank the solvents that dissolve one of the request's targets."""
     from .safety import attach_lower_hazard_disclosure
 
@@ -2520,12 +2520,12 @@ def screen_target(request: _ScreenRequest, target: str) -> _TargetScreen:
             decision_metric=value_key, decision_value_key=value_key,
             decision_unit="wt_pct_solution_concentration" if absolute else "percentage_points",
         )
-    return _TargetScreen(
+    return TargetScreen(
         target, retained, shortlist, every_solvent, grid.screened_conditions, grid.exclusions, common_temperature,
     )
 
 
-def _target_recommendation(request: _ScreenRequest, screen: _TargetScreen) -> Optional[dict[str, Any]]:
+def _target_recommendation(request: ScreenRequest, screen: TargetScreen) -> Optional[dict[str, Any]]:
     """The best solvent for one target, and whether it is predicted to work."""
     best = screen.best
     if best is None:
@@ -2553,7 +2553,7 @@ def _target_recommendation(request: _ScreenRequest, screen: _TargetScreen) -> Op
     }
 
 
-def _screened_direction(request: _ScreenRequest, screen: _TargetScreen) -> dict[str, Any]:
+def _screened_direction(request: ScreenRequest, screen: TargetScreen) -> dict[str, Any]:
     """One target's part of the answer."""
     field = request.qualifying_field
     viable = bool(screen.best and screen.best[field])
@@ -2585,7 +2585,7 @@ def _screened_direction(request: _ScreenRequest, screen: _TargetScreen) -> dict[
 
 
 def _screen_warnings(
-    request: _ScreenRequest, directions: list[dict[str, Any]], rows: list[dict[str, Any]],
+    request: ScreenRequest, directions: list[dict[str, Any]], rows: list[dict[str, Any]],
 ) -> list[str]:
     warnings = []
     if request.qualifying_count is not None:
@@ -2640,7 +2640,7 @@ def _screen_warnings(
     return warnings
 
 
-def _screen_table(request: _ScreenRequest, rows: list[dict[str, Any]]) -> str:
+def _screen_table(request: ScreenRequest, rows: list[dict[str, Any]]) -> str:
     if request.ranking_mode == "separation_gap":
         column = "Gap, target minus closest other"
         values = [f"{row['signed_target_minus_limiting_off_target_pct']:+.6g}" for row in rows]
@@ -2659,7 +2659,7 @@ def _screen_table(request: _ScreenRequest, rows: list[dict[str, Any]]) -> str:
     ])
 
 
-def _screen_temperature_basis(request: _ScreenRequest) -> str:
+def _screen_temperature_basis(request: ScreenRequest) -> str:
     """Which temperature each row stands at. With no temperature in the question every solvent is at its own best grid
     point, so a question placed nowhere can come back as a 140 °C recipe; the answer must say so."""
     if len(request.temperatures) == 1:
@@ -2671,7 +2671,7 @@ def _screen_temperature_basis(request: _ScreenRequest) -> str:
     )
 
 
-def _qualifying_rule(request: _ScreenRequest) -> str:
+def _qualifying_rule(request: ScreenRequest) -> str:
     if request.kind is _ABSOLUTE:
         return f"target >= {request.solubility_threshold:g} wt%"
     if request.kind is _GAP:
@@ -2836,6 +2836,7 @@ def screen_polymer_separation(
 
 
 @_with_solvent_scope
+@_answers_refusals
 def screen_pairwise_solubility_overlap(
     feed_polymers: list[str],
     temperature_min_c: Optional[float] = None,
@@ -2859,45 +2860,44 @@ def screen_pairwise_solubility_overlap(
     Its tri-state ``require_atmospheric`` policy is inherited unchanged by
     every underlying directional screen.
     """
-    tool = "screen_pairwise_solubility_overlap"
     if not isinstance(feed_polymers, (list, tuple)):
-        return tool_error(tool, "feed_polymers must be a list.", error_code="invalid_feed_polymers")
+        raise _InputError("invalid_feed_polymers", "feed_polymers must be a list.")
     names, unsupported = _grid_polymers(_unique_names(feed_polymers))
     if unsupported:
-        return tool_error(tool, "Unsupported feed polymer(s): " + ", ".join(unsupported),
-                          error_code="unknown_polymer", unsupported_polymers=unsupported)
+        raise _InputError("unknown_polymer", "Unsupported feed polymer(s): " + ", ".join(unsupported),
+                          unsupported_polymers=unsupported)
     if len(names) < 2:
-        return tool_error(tool, "At least two polymers are required.", error_code="insufficient_feed_polymers")
+        raise _InputError("insufficient_feed_polymers", "At least two polymers are required.")
 
     ranked: list[dict[str, Any]] = []
     atmospheric_exclusions = _atmospheric_exclusion_counts()
-    scope: dict[str, Any] | None = None
     for index, first in enumerate(names[:-1]):
         for second in names[index + 1:]:
-            envelope = parse_tool_result(screen_polymer_separation(
-                [first, second], temperature_min_c, temperature_max_c,
-                target_polymers=[first], solvents=solvents,
-                ranking_mode="separation_gap", strict_maximum=strict_maximum,
-                temperature_step_c=temperature_step_c,
-                require_atmospheric=require_atmospheric,
-            ))
-            data = envelope["data"]
-            if data.get("success") is not True or not data.get("recommended_condition"):
-                return tool_error(tool, f"No comparable thermodynamic conditions for {first}/{second}.",
-                                  error_code="pair_overlap_screen_failed", failed_pair=[first, second])
-            for reason in atmospheric_exclusions:
-                atmospheric_exclusions[reason] += int(data.get(reason, 0))
-            scope = scope or data
-            candidate = data["recommended_condition"]
-            first_value = float(candidate["target_solubility_pct"])
-            second_value = float(candidate["closest_off_target_solubility_pct"])
+            try:
+                request = read_screen_request(
+                    [first, second], temperature_min_c, temperature_max_c, [first], solvents, "separation_gap",
+                    strict_maximum, temperature_step_c, require_atmospheric,
+                )
+                screen = screen_target(request, first)
+            except _InputError:
+                screen = None
+            if screen is None or screen.best is None:
+                raise _InputError("pair_overlap_screen_failed",
+                                  f"No comparable thermodynamic conditions for {first}/{second}.",
+                                  failed_pair=[first, second])
+            for reason, count in screen.exclusions.items():
+                atmospheric_exclusions[reason] += count
+            candidate = screen.best
             ranked.append({
                 "polymers": [first, second],
-                "maximum_absolute_gap_pct": float(candidate["selectivity_pct"]),
+                "maximum_absolute_gap_pct": candidate["selectivity_pct"],
                 "best_discriminating_condition": {
                     "solvent": candidate["solvent"],
                     "temperature_c": candidate["temperature_c"],
-                    "solubilities_wt_pct": {first: first_value, second: second_value},
+                    "solubilities_wt_pct": {
+                        first: candidate["target_solubility_pct"],
+                        second: candidate["closest_off_target_solubility_pct"],
+                    },
                     **({"ghs_signal_word": candidate["ghs_signal_word"]}
                        if "ghs_signal_word" in candidate else {}),
                 },
@@ -2905,7 +2905,6 @@ def screen_pairwise_solubility_overlap(
     ranked.sort(key=lambda row: (row["maximum_absolute_gap_pct"], row["polymers"]))
     for rank, row in enumerate(ranked, 1):
         row["relative_overlap_rank"] = rank
-    assert scope is not None
     evaluated_pair_count = len(ranked)
     extra: dict[str, Any] = {}
     if top_k is not None:
@@ -2913,13 +2912,13 @@ def screen_pairwise_solubility_overlap(
         extra["shortlist_requested"] = requested
         ranked = ranked[:requested]
     return tool_success(
-        tool,
+        "screen_pairwise_solubility_overlap",
         analysis_type="pairwise_thermodynamic_separability",
         polymers=names, evaluated_pair_count=evaluated_pair_count, ranked_pairs=ranked,
         ranking_definition=("ascending maximum absolute modeled-solubility gap available to each "
                             "pair; a smaller best gap means greater relative overlap"),
-        temperature_min_c=scope["temperature_min_c"],
-        temperature_max_c=scope["temperature_max_c"],
+        temperature_min_c=request.temperature_min_c,
+        temperature_max_c=request.temperature_max_c,
         strict_maximum=bool(strict_maximum), temperature_step_c=float(temperature_step_c),
         temperature_dependent=True, require_atmospheric=require_atmospheric,
         atmospheric_filter_policy=_atmospheric_filter_policy_name(require_atmospheric),
