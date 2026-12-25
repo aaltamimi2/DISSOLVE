@@ -1,6 +1,7 @@
 """Contaminants tests."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import inspect
 import io
@@ -624,32 +625,43 @@ def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
     assert not (tmp_path / "jobs").exists()
 
 
+_FOREVER_S = 60.0  # longer than any run here takes on a busy machine; only a failing test waits this long
+
+
+def _ended_job(handle: str, jobs_dir: Path) -> dict:
+    deadline = time.monotonic() + _FOREVER_S
+    while time.monotonic() < deadline:
+        record = cl.solute_dft_job_status(handle, jobs_dir=jobs_dir)
+        if record.get("status") in {"done", "failed"}:
+            return record
+        time.sleep(0.02)
+    raise AssertionError(f"job {handle} did not end: {record}")
+
+
 def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
     tmp_path, monkeypatch,
 ):
-    import threading
-    import time
-
     from dissolve import cosmo_logp as cl
 
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
+    jobs = tmp_path / "jobs"
+    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(jobs))
     monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
-    release = threading.Event()
+    release, finished = threading.Event(), threading.Event()
 
     def runner(ctx):
-        release.wait(timeout=2)
+        release.wait(timeout=_FOREVER_S)
         dest = Path(ctx["artifacts_dir"]) / f"{ctx['inchikey']}_cosmo.solute.orcacosmo"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text("dummy-surface\n")
+        finished.set()
         return {"orcacosmo": dest}
 
     monkeypatch.setattr(cl, "_SOLUTE_DFT_RUNNER", runner)
     app, buf = _app(tmp_path, monkeypatch)
-    started = time.monotonic()
     assert app.handle_command("/contaminant logp --smiles CCO") is False
-    elapsed = time.monotonic() - started
+    assert not finished.is_set()  # the command is back while its run is still held
     release.set()
-    assert elapsed < 0.3
+    assert finished.wait(timeout=_FOREVER_S)  # and it was this run that the command had started
     text = buf.getvalue()
     assert "handle=" in text
     assert "estimated_wall_min=" in text
@@ -663,6 +675,7 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
         if token.startswith("handle="):
             handle = token.split("=", 1)[1]
     assert handle
+    assert _ended_job(handle, jobs)["dft_ran"] is True
     app2, buf2 = _app(tmp_path, monkeypatch)
     assert app2.handle_command(f"/contaminant logp --job {handle}") is False
     status = buf2.getvalue()
@@ -671,29 +684,26 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
 
 
 def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch):
-    import threading
-    import time
-
     from dissolve import cosmo_logp as cl
 
     monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
-    release = threading.Event()
+    release, finished = threading.Event(), threading.Event()
 
     def runner(ctx):
-        release.wait(timeout=2)
+        release.wait(timeout=_FOREVER_S)
         dest = Path(ctx["artifacts_dir"]) / "octanol_cosmo.solute.orcacosmo"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text("dummy-octanol-surface\n")
+        finished.set()
         return {"orcacosmo": dest}
 
     monkeypatch.setattr(cl, "_SOLVENT_DFT_RUNNER", runner)
     app, buf = _app(tmp_path, monkeypatch)
-    started = time.monotonic()
     assert app.handle_command("/contaminant logp --solvent-dft 1-octanol") is False
-    elapsed = time.monotonic() - started
+    assert not finished.is_set()  # the command is back while its run is still held
     release.set()
-    assert elapsed < 0.3
+    assert finished.wait(timeout=_FOREVER_S)  # and it was this run that the command had started
     text = buf.getvalue()
     assert "handle=" in text
     assert "estimated_wall_min=" in text
@@ -2723,13 +2733,7 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
     assert submitted["reused"] is False
     assert submitted["estimate"]["n_atoms"] >= 3
     assert "n_rotatable_bonds" in submitted["estimate"]
-    deadline = time.time() + 5
-    record = submitted
-    while time.time() < deadline:
-        record = cl.solute_dft_job_status(submitted["handle"], jobs_dir=jobs)
-        if record.get("status") in {"done", "failed"}:
-            break
-        time.sleep(0.05)
+    record = _ended_job(submitted["handle"], jobs)
     assert record["status"] == "done"
     assert record["dft_ran"] is True
     assert record["reused"] is False
@@ -2857,8 +2861,17 @@ def test_p4c_identity_changed_refuses_delta(tmp_path):
             assert row.get("delta_logd") is None
 
 
-def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path):
+def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path, monkeypatch):
     slots = tmp_path / "slots"
+    waiting = threading.Event()
+    real_flock = fcntl.flock
+
+    def flock(file, operation):
+        if operation == fcntl.LOCK_EX:  # without LOCK_NB: this call returns only once the lock is free
+            waiting.set()
+        return real_flock(file, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
     held = []
     for _ in range(4):
         cm = cl.acquire_dft_slot(blocking=False, slots_dir=slots)
@@ -2875,15 +2888,16 @@ def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path):
         def waiter():
             with cl.acquire_dft_slot(blocking=True, slots_dir=slots):
                 blocked.append("acquired")
+                waiting.set()  # also reached when it did not have to wait, which the next check then shows
 
         thread = threading.Thread(target=waiter, daemon=True)
         thread.start()
-        time.sleep(0.1)
+        assert waiting.wait(timeout=_FOREVER_S)
         assert blocked == []
         assert thread.is_alive()
         held[0].__exit__(None, None, None)
         held.pop(0)
-        thread.join(timeout=2)
+        thread.join(timeout=_FOREVER_S)
         assert blocked == ["acquired"]
     finally:
         for cm in held:
@@ -2955,13 +2969,7 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     assert submitted["estimate"]["n_atoms"] >= 9
     assert submitted["estimate"]["pal"] is False
     assert submitted["estimate"]["maxcore_mb"] == 1500
-    deadline = time.time() + 5
-    record = submitted
-    while time.time() < deadline:
-        record = cl.solute_dft_job_status(submitted["handle"], jobs_dir=jobs)
-        if record.get("status") in {"done", "failed"}:
-            break
-        time.sleep(0.05)
+    record = _ended_job(submitted["handle"], jobs)
     assert record["status"] == "done"
     assert record["dft_ran"] is True
     assert record["reused"] is False
