@@ -33,7 +33,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
-from dissolve import RELEASE, agent, tea, thermodynamics
+from dissolve import RELEASE, agent, analysis, contaminants, safety, tea, thermodynamics
 from dissolve.agent import LITERATURE_MODE_SURFACE, SYSTEM_PROMPT, ToolEvent, TurnResult, run_turn
 from dissolve.contracts import indented_json, normalize_json
 from dissolve.session import SessionRecord, handle_total, new_session
@@ -444,8 +444,8 @@ def _run_arrow_picker(
     from prompt_toolkit.layout.margins import ScrollbarMargin
     from prompt_toolkit.styles import Style
 
-    index = max(0, min(int(selected), len(options) - 1))
-    chosen: dict[str, Any] = {"value": None, "done": False}
+    last = len(options) - 1
+    index = max(0, min(int(selected), last))
 
     def _fragments() -> list[tuple[str, str]]:
         rows: list[tuple[str, str]] = [("class:title", title + "\n")]
@@ -463,47 +463,22 @@ def _run_arrow_picker(
 
     kb = KeyBindings()
 
-    @kb.add("up")
-    def _up(event: Any) -> None:
-        nonlocal index
-        index = max(0, index - 1)
+    def _on_key(key: str, step: int) -> None:
+        @kb.add(key)
+        def _move(event: Any) -> None:
+            nonlocal index
+            index = max(0, min(index + step, last))
 
-    @kb.add("down")
-    def _down(event: Any) -> None:
-        nonlocal index
-        index = min(len(options) - 1, index + 1)
-
-    @kb.add("pageup")
-    def _pageup(event: Any) -> None:
-        nonlocal index
-        index = max(0, index - 5)
-
-    @kb.add("pagedown")
-    def _pagedown(event: Any) -> None:
-        nonlocal index
-        index = min(len(options) - 1, index + 5)
-
-    @kb.add("home")
-    def _home(event: Any) -> None:
-        nonlocal index
-        index = 0
-
-    @kb.add("end")
-    def _end(event: Any) -> None:
-        nonlocal index
-        index = len(options) - 1
+    for key, step in {"up": -1, "down": 1, "pageup": -5, "pagedown": 5, "home": -last, "end": last}.items():
+        _on_key(key, step)
 
     @kb.add("enter")
     def _enter(event: Any) -> None:
-        chosen["value"] = options[index][0]
-        chosen["done"] = True
-        event.app.exit()
+        event.app.exit(result=options[index][0])
 
     @kb.add("escape")
     @kb.add("c-c")
     def _cancel(event: Any) -> None:
-        chosen["value"] = None
-        chosen["done"] = True
         event.app.exit()
 
     control = FormattedTextControl(
@@ -529,12 +504,9 @@ def _run_arrow_picker(
         }),
     )
     try:
-        app.run()
+        return app.run()
     except (OSError, EOFError, KeyboardInterrupt, RuntimeError):
         return None
-    if not chosen["done"]:
-        return None
-    return chosen["value"]
 
 
 def _ask_picker_line(message: str, *, input_fn: _InputFn | None = None) -> str | None:
@@ -774,11 +746,10 @@ def _is_v12_session(payload: Any) -> bool:
 
 
 def _system_prompt(mode: str) -> str:
-    from dissolve.agent import tea_switched_off
     tea_line = (
         "\n\nTEA is switched off on this deployment: say that a cost, selling price or GWP cannot be computed here, "
         "and give the solubility, safety and separation answers the tools can."
-        if tea_switched_off() else ""
+        if agent.tea_switched_off() else ""
     )
     return f"{SYSTEM_PROMPT}\n\nCLI interaction mode: {mode}. {_MODE_LINE[mode]}{tea_line}"
 
@@ -839,139 +810,96 @@ def _home_dir(home: str | Path | None) -> Path:
     return Path(home or os.getenv("DISSOLVE_HOME") or Path.home() / ".dissolve").expanduser().resolve()
 
 
-def doctor_report(
-    home: str | Path | None = None, *, model_alias: str | None = None,
-) -> dict[str, Any]:
-    from dissolve import (
-        analysis,
-        contaminants,
-        safety,
-    )
-    checks: list[dict[str, Any]] = []
+def _check(name: str, status: str, detail: str, **facts: Any) -> dict[str, Any]:
+    return {"name": name, "status": status, "detail": detail, **facts}
 
-    def add(name: str, status: str, detail: str, **facts: Any) -> None:
-        checks.append({"name": name, "status": status, "detail": detail, **facts})
 
-    selected_alias, selected_spec = resolve_model(model_alias or DEFAULT_MODEL)
-    supported_keys = list(dict.fromkeys(spec.env_var for spec in MODELS.values()))
+def _model_provider_check(model_alias: str | None) -> dict[str, Any]:
+    alias, spec = resolve_model(model_alias or DEFAULT_MODEL)
+    supported_keys = list(dict.fromkeys(known.env_var for known in MODELS.values()))
     available_keys = [name for name in supported_keys if os.getenv(name)]
-    selected_provider_ready = bool(os.getenv(selected_spec.env_var))
-    provider_detail = (
-        f"{selected_spec.env_var} configured for selected model "
-        f"{selected_alias} ({selected_spec.label})"
-        if selected_provider_ready else
-        f"{selected_spec.env_var} is required for selected model "
-        f"{selected_alias} ({selected_spec.label}); "
-        + (f"configured alternatives: {', '.join(available_keys)}" if available_keys else
-           f"no provider keys are configured (supported: {', '.join(supported_keys)})")
-    )
-    add(
-        "Model provider", "pass" if selected_provider_ready else "fail",
-        provider_detail, configured_keys=available_keys,
-        selected_model=selected_alias, selected_model_id=selected_spec.model,
-        required_key=selected_spec.env_var,
+    ready = bool(os.getenv(spec.env_var))
+    if ready:
+        detail = f"{spec.env_var} configured for selected model {alias} ({spec.label})"
+    else:
+        detail = f"{spec.env_var} is required for selected model {alias} ({spec.label}); " + (
+            f"configured alternatives: {', '.join(available_keys)}" if available_keys else
+            f"no provider keys are configured (supported: {', '.join(supported_keys)})")
+    return _check(
+        "Model provider", "pass" if ready else "fail", detail, configured_keys=available_keys,
+        selected_model=alias, selected_model_id=spec.model, required_key=spec.env_var,
     )
 
-    assets = [
-        ("thermodynamics", thermodynamics._ASSET, thermodynamics._ASSET_SHA256),
-        ("safety", safety._ASSET, safety._ASSET_SHA256),
-        ("contaminants", contaminants._ASSET, contaminants._ASSET_SHA256),
-        ("analysis", analysis._ASSET, analysis._ASSET_SHA256),
-        ("tea", tea._ASSET, tea._ASSET_SHA256),
+
+def _asset_checks() -> list[dict[str, Any]]:
+    """The scientific assets against their pinned hashes, and the published hazard counts that rest on the safety one."""
+    modules = {
+        "thermodynamics": thermodynamics, "safety": safety, "contaminants": contaminants, "analysis": analysis, "tea": tea,
+    }
+    digests = {
+        name: hashlib.sha256(module._ASSET.read_bytes()).hexdigest() if module._ASSET.is_file() else None
+        for name, module in modules.items()
+    }
+    bad = [name for name, module in modules.items() if digests[name] != module._ASSET_SHA256]
+    return [
+        _check(
+            "Scientific assets", "pass" if not bad else "fail",
+            f"{len(modules)} checksums verified" if not bad else "mismatch/missing: " + ", ".join(bad),
+            checked=len(modules), failures=bad,
+        ),
+        published_hazard_methods_doctor_check(
+            asset_sha256=digests["safety"],
+            census_json_path=Path(__file__).with_name("data") / "HAZARD_METHODS.v1.json",
+        ),
     ]
-    bad_assets = []
-    safety_digest = None
-    for name, path, expected in assets:
-        actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        if name == "safety":
-            safety_digest = actual
-        if actual != expected:
-            bad_assets.append(name)
-    add(
-        "Scientific assets", "pass" if not bad_assets else "fail",
-        f"{len(assets)} checksums verified" if not bad_assets
-        else "mismatch/missing: " + ", ".join(bad_assets),
-        checked=len(assets), failures=bad_assets,
-    )
-    hazard = published_hazard_methods_doctor_check(
-        asset_sha256=safety_digest,
-        census_json_path=Path(__file__).with_name("data") / "HAZARD_METHODS.v1.json",
-    )
-    add(
-        hazard["name"],
-        hazard["status"],
-        hazard["detail"],
-        n=hazard["n"],
-        served_gsk=hazard["served_gsk"],
-        served_green=hazard["served_green"],
-        served_neither=hazard["served_neither"],
-        both_table_hits=hazard["both_table_hits"],
-        mae_2dp=hazard["mae_2dp"],
-        signed_mean_2dp=hazard["signed_mean_2dp"],
-        default_minimum_g_score=hazard["default_minimum_g_score"],
-        measured_on_builder_sha=hazard["measured_on_builder_sha"],
-        census_json=hazard["census_json"],
-    )
 
-    n_reg, n_by = len(agent.REGISTRY), len(agent.BY_NAME)
-    detail = f"{n_reg} registered names"
-    if n_reg != n_by:
-        detail += f"; REGISTRY {n_reg} != BY_NAME {n_by}"
-    add("Tool registry", "pass" if n_reg == n_by else "fail", detail, registered=n_reg)
-    snapshot = safety.snapshot_doctor_facts()
-    add(
-        snapshot["name"], snapshot["status"], snapshot["detail"],
-        path=snapshot["path"], digest=snapshot["digest"],
-        expected=snapshot["expected"],
-    )
 
-    add("duckdb", "pass", duckdb.__version__)
+def _registry_check() -> dict[str, Any]:
+    registered, names = len(agent.REGISTRY), len(agent.BY_NAME)
+    detail = f"{registered} registered names"
+    if registered != names:
+        detail += f"; REGISTRY {registered} != BY_NAME {names}"
+    return _check("Tool registry", "pass" if registered == names else "fail", detail, registered=registered)
 
-    probe = _home_dir(home) / "sessions" / f".doctor-{os.getpid()}"
+
+def _session_store_check(home: str | Path | None) -> dict[str, Any]:
+    folder = _home_dir(home) / "sessions"
+    probe = folder / f".doctor-{os.getpid()}"
     try:
-        probe.parent.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
         probe.write_text("dissolve-doctor", encoding="utf-8")
         healthy = probe.read_text(encoding="utf-8") == "dissolve-doctor"
         probe.unlink(missing_ok=True)
-        add("Session store", "pass" if healthy else "fail", str(probe.parent), path=str(probe.parent))
     except OSError as error:
-        add("Session store", "fail", f"{probe.parent}: {error}", path=str(probe.parent))
+        return _check("Session store", "fail", f"{folder}: {error}", path=str(folder))
+    return _check("Session store", "pass" if healthy else "fail", str(folder), path=str(folder))
 
-    live_tea = tea.live_environment_report()
-    execution_path = live_tea.get("execution_path") or tea.LIVE_TEA_EXECUTION_PATH
-    if live_tea.get("available"):
-        handshake = live_tea.get("child_handshake_error_type") or "missing"
-        live_detail = (
+
+def _live_tea_check() -> dict[str, Any]:
+    live = tea.live_environment_report()
+    execution_path = live.get("execution_path") or tea.LIVE_TEA_EXECUTION_PATH
+    if live.get("available"):
+        detail = (
             f"live TEA ready via DISSOLVE_TEA_PYTHON subprocess of tea_worker.py "
-            f"(child handshake {tea.LIVE_CHILD_HANDSHAKE_TARGET} {handshake}); "
-            f"admitted {', '.join(live_tea['admitted_live_targets'])}; "
-            f"parameters in {live_tea['parameter_surface']}. {execution_path}"
+            f"(child handshake {tea.LIVE_CHILD_HANDSHAKE_TARGET} {live.get('child_handshake_error_type') or 'missing'}); "
+            f"admitted {', '.join(live['admitted_live_targets'])}; "
+            f"parameters in {live['parameter_surface']}. {execution_path}"
         )
     else:
-        why = live_tea.get("why_unavailable") or live_tea.get("detail") or live_tea.get("reason")
-        live_detail = (
-            f"unavailable because {why} "
-            f"(parameters {live_tea['parameter_surface']}). {execution_path}"
-        )
-    add(
-        "Live TEA", live_tea["check_status"], live_detail.strip(),
-        available=live_tea["available"],
-        reason=live_tea.get("reason"),
-        why_unavailable=live_tea.get("why_unavailable"),
-        unavailable_reasons=live_tea.get("unavailable_reasons"),
-        parent_python=live_tea.get("parent_python"),
-        DISSOLVE_TEA_PYTHON=live_tea.get("DISSOLVE_TEA_PYTHON"),
-        DISSOLVE_PLASTICS_PATH=live_tea.get("DISSOLVE_PLASTICS_PATH"),
-        admitted_live_targets=live_tea.get("admitted_live_targets"),
-        refused_grid_targets=live_tea.get("refused_grid_targets"),
-        parameter_surface=live_tea.get("parameter_surface"),
-        plastics_layout=live_tea.get("plastics_layout"),
-        execution_path=execution_path,
-    )
+        why = live.get("why_unavailable") or live.get("detail") or live.get("reason")
+        detail = f"unavailable because {why} (parameters {live['parameter_surface']}). {execution_path}"
+    facts = {key: live.get(key) for key in (
+        "available", "reason", "why_unavailable", "unavailable_reasons", "parent_python", "DISSOLVE_TEA_PYTHON",
+        "DISSOLVE_PLASTICS_PATH", "admitted_live_targets", "refused_grid_targets", "parameter_surface", "plastics_layout",
+    )}
+    return _check("Live TEA", live["check_status"], detail.strip(), **facts, execution_path=execution_path)
 
+
+def _cosmo_tools_check() -> dict[str, Any]:
+    """What new solute or solvent COSMO surfaces need, and where to get it."""
     from dissolve import cosmo_logp
 
-    tools = {  # what new solute or solvent COSMO surfaces need, and where to get it
+    tools = {
         "ORCA 6": (bool(os.getenv("ORCA_BIN") or shutil.which("orca")),
                    "https://orcaforum.kofo.mpg.de, free for academic use; `orca` on PATH or ORCA_BIN"),
         "openCOSMO-RS": (cosmo_logp._cosmo_python().is_file(),
@@ -979,13 +907,25 @@ def doctor_report(
         "Open Babel": (bool(shutil.which("obabel")), "`obabel` on PATH"),
     }
     missing = [f"{name} ({where})" for name, (found, where) in tools.items() if not found]
-    add(
+    return _check(
         "New COSMO simulations", "not_required" if missing else "pass",
         "optional: new COSMO surfaces need " + "; ".join(missing) + ". Stored results and lookups work without them."
         if missing else "ORCA, openCOSMO-RS and Open Babel found",
         found={name: found for name, (found, _where) in tools.items()},
     )
 
+
+def doctor_report(home: str | Path | None = None, *, model_alias: str | None = None) -> dict[str, Any]:
+    checks = [
+        _model_provider_check(model_alias),
+        *_asset_checks(),
+        _registry_check(),
+        safety.snapshot_doctor_facts(),
+        _check("duckdb", "pass", duckdb.__version__),
+        _session_store_check(home),
+        _live_tea_check(),
+        _cosmo_tools_check(),
+    ]
     return {
         "schema": "dissolve.doctor.v1",
         "ready": not any(item["status"] == "fail" for item in checks),
