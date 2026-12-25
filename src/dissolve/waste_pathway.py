@@ -159,9 +159,9 @@ def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], sele
 def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, pool: list[str], started: float) -> dict[str, Any]:
     """What the request cost in work, stage by stage: the solvent pool, what each screen let through, the simulations run or
     reused, the routes and candidates built, and the sizes of the three fronts. Counts only; nothing here is a result."""
-    modes = [table.engine_modes[k] for k in table.stages]
-    reused = sum(1 for k in table.stages if k in table.session_reused)
-    live_now = sum(1 for k in table.stages if table.engine_modes[k] == "live" and k not in table.session_reused)
+    washes = table.washes.values()
+    live = [wash for wash in washes if wash.engine_mode == "live"]
+    shredder = table.shredder or {}
     routes = {p.pathway.label for p in problem.candidates}
     by_washes: dict[int, int] = {}
     for label in routes:
@@ -178,14 +178,16 @@ def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, po
         "polymers_without_wash": sorted({item["polymer"] for item in table.no_option}),
         # live_simulations counts every live wash behind this answer; a repeat call reuses them, so reused_from_earlier_call and
         # simulation_seconds (each wash's own measured run time) keep the repeat from understating the work
-        "simulations": {"washes_costed": len(table.stages), "shredder_runs": int(table.shredder is not None),
-                        "live_simulations": modes.count("live") + int(table.shredder is not None),
-                        "simulated_in_this_call": live_now + int(bool(table.shredder) and not table.shredder.get("session_reused")),
-                        "stored_records": modes.count("cache"),
-                        "reused_from_earlier_call": reused + int(bool(table.shredder) and bool(table.shredder.get("session_reused"))),
+        "simulations": {"washes_costed": len(washes), "shredder_runs": int(table.shredder is not None),
+                        "live_simulations": len(live) + int(table.shredder is not None),
+                        "simulated_in_this_call": sum(not wash.session_reused for wash in live)
+                                                  + int(bool(shredder) and not shredder.get("session_reused")),
+                        "stored_records": sum(wash.engine_mode == "cache" for wash in washes),
+                        "reused_from_earlier_call": sum(wash.session_reused for wash in washes)
+                                                    + int(bool(shredder.get("session_reused"))),
                         "failed": len(table.failed),
-                        "simulation_seconds": round(sum(table.wall_seconds.get(k, 0.0) for k in table.stages if table.engine_modes[k] == "live")
-                                                    + float((table.shredder or {}).get("wall_seconds") or 0.0), 1)},
+                        "simulation_seconds": round(sum(wash.wall_seconds for wash in live)
+                                                    + float(shredder.get("wall_seconds") or 0.0), 1)},
         "routes": {"total": len(routes), "by_number_of_washes": {str(k): v for k, v in sorted(by_washes.items())}},
         "candidates": {"total": len(problem.candidates), "by_destination": dict(sorted(by_destination.items()))},
         "fronts": {name: len(milp.pareto_front(problem.candidates, *pair)) for name, pair in _FRONT_PAIRS.items()},
@@ -218,13 +220,11 @@ def _wash_screen(cand: milp.Candidate, table: data_layer.StageTable) -> list[dic
     out: list[dict[str, Any]] = []
     removed: frozenset[str] = frozenset()
     for stage in cand.pathway.stages:
-        key = (removed, stage.polymer, stage.solvent)
-        spec = table.specs.get(key)
-        if spec is not None:
-            out.append({"polymer": stage.polymer, "solvent": stage.solvent, **spec.thermo,
-                        "recovery_source": table.recovery_sources.get(key), "operating_temperature_c": stage.temperature_c, "solvent_indicators": table.indicators.get(key),
-                        "safety": data_layer.solvent_hazard(stage.solvent, stage.temperature_c),
-                        **table.qualifications.get(key, {})})
+        wash = table.washes[removed, stage.polymer, stage.solvent]
+        out.append({"polymer": stage.polymer, "solvent": stage.solvent, **wash.spec.thermo,
+                    "recovery_source": wash.recovery_source, "operating_temperature_c": stage.temperature_c,
+                    "solvent_indicators": wash.indicators, "safety": data_layer.solvent_hazard(stage.solvent, stage.temperature_c),
+                    **wash.qualifications})
         removed = removed | {stage.polymer}
     return out
 
@@ -235,20 +235,20 @@ def _wash_comparison(table: data_layer.StageTable) -> list[dict[str, Any]]:
     The circularity index barely moves with the solvent, so these figures are where solvents differ.
     """
     rows = []
-    for key, stage in table.stages.items():
-        indicators = table.indicators.get(key) or {}
+    for wash in table.washes.values():
+        stage = wash.stage
         rows.append({"polymer": stage.polymer, "solvent": stage.solvent, "temperature_c": stage.temperature_c,
-                     "stream_without": sorted(key[0]), **indicators, **table.qualifications.get(key, {}),
+                     "stream_without": sorted(wash.spec.removed_before), **wash.indicators, **wash.qualifications,
                      "safety": data_layer.solvent_hazard(stage.solvent, stage.temperature_c or 0.0)})
     return sorted(rows, key=lambda r: (r["polymer"], len(r["stream_without"]), r.get("gwp_kg_co2e_per_kg_resin") or 0.0))
 
 
 def _basis(table: data_layer.StageTable) -> str:
     """What the answer rests on: the TEA basis of its washes, or the thermodynamic screen alone when none was costed."""
-    if not table.stages:
+    if not table.washes:
         return "cosmo_rs_grid"  # no wash qualified: the answer is the screen plus the downstream technology table
-    statuses = set(table.match_status.values())
-    modes = set(table.engine_modes.values())
+    statuses = {wash.match_status for wash in table.washes.values()}
+    modes = {wash.engine_mode for wash in table.washes.values()}
     if "surrogate" in statuses or "screening_estimate" in modes:
         return "tea_screening_analog"
     return "tea_live" if "live" in modes else "tea_cache_exact"
@@ -397,7 +397,7 @@ def optimize_waste_pathway(
                     table.simulations_needed, limit, "Narrow it: name one or two solvents (solvents), lower max_washes or "
                     "max_solvents_per_stage, or ask about fewer polymers."),
                 error_code="live_tea_run_limit", simulations_needed=table.simulations_needed, simulations_allowed=limit,
-                pending_stages=_pending_payload(table), stages_costed=len(table.stages))
+                pending_stages=_pending_payload(table), stages_costed=len(table.washes))
         if limit is not None and confirm_live_tea and table.simulations_needed:
             table = stage_table(True)
     except ValueError as error:
@@ -413,20 +413,20 @@ def optimize_waste_pathway(
             f"{table.simulations_needed} live BioSTEAM simulation(s) are needed{shredder_note} (about "
             f"{_SECONDS_PER_LIVE_STAGE * table.simulations_needed} s in all). Run again with confirm_live_tea=true to simulate them.",
             error_code="live_tea_cost_confirmation_required",
-            pending_stages=_pending_payload(table), stages_costed=len(table.stages),
+            pending_stages=_pending_payload(table), stages_costed=len(table.washes),
             simulations_needed=table.simulations_needed,
         )
 
     paths = data_layer.pathways_from_table(table, feed, int(max_washes))
     problem = milp.PathwayProblem.build(paths, technologies, feed, economics, bounds=bounds)
 
-    modes = sorted(set(table.engine_modes.values()))
+    modes = sorted({wash.engine_mode for wash in table.washes.values()})
     basis = _basis(table)
     unpriced = data_layer.polymers_without_price(feed, economics)
     warnings: list[str] = list(solvent_notes)
     coverage_warning = data_layer.partial_gwp_warning([
-        (f"{k[1]}/{k[2]} after {', '.join(sorted(k[0])) or 'no prior wash'}", row)
-        for k, row in table.qualifications.items()
+        (f"{polymer}/{solvent} after {', '.join(sorted(before)) or 'no prior wash'}", wash.qualifications)
+        for (before, polymer, solvent), wash in table.washes.items()
     ])
     if coverage_warning:
         warnings.append(coverage_warning)
@@ -447,7 +447,7 @@ def optimize_waste_pathway(
     if unpriced:
         warnings.append(f"no price for {', '.join(unpriced)}: recovering them earns nothing, so no wash of them can pay; "
                         "pass polymer_prices_usd_per_t to value them")
-    assumed = sorted({k[1] for k, v in table.recovery_sources.items() if v == "assumed"})
+    assumed = sorted({wash.spec.polymer for wash in table.washes.values() if wash.recovery_source == "assumed"})
     if assumed:
         warnings.append(f"the simulation reported no usable recovery for {', '.join(assumed)} washes; 97% was assumed")
     common: dict[str, Any] = {
@@ -462,7 +462,7 @@ def optimize_waste_pathway(
         "wash_plant": ({"shared_capacity_mt_per_yr": float(shared_plant_capacity_mt_per_yr),
                         "cost_basis": "each wash pays its throughput share of the plant"}
                        if shared_plant_capacity_mt_per_yr else {"cost_basis": "plant dedicated to this feed"}),
-        "washes_costed": len(table.stages), "stage_engine_modes": modes,
+        "washes_costed": len(table.washes), "stage_engine_modes": modes,
         "shredder": _shredder_block(table, include_shredder),
         "site_sharing": {"later_wash_labor_fraction": float(later_wash_labor_fraction),
                          "later_wash_shared_capital_fraction": float(later_wash_shared_capital_fraction),

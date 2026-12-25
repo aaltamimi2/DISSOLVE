@@ -122,6 +122,9 @@ class StageUnavailable(Exception):
         self.detail = detail
 
 
+WashKey = tuple[frozenset[str], str, str]  # polymers removed before it, the polymer it removes, the solvent
+
+
 @dataclass(frozen=True)
 class StageSpec:
     """One wash to cost: which polymer leaves which stream, with which solvent at which temperature."""
@@ -141,29 +144,48 @@ class StageSpec:
         return 1.0 if not self.plant_capacity_t else self.mass_in_t / self.plant_capacity_t
 
     @property
-    def key(self) -> tuple[frozenset[str], str, str]:
+    def key(self) -> WashKey:
         return (self.removed_before, self.polymer, self.solvent)
+
+
+@dataclass(frozen=True)
+class CostedWash:
+    """One costed wash: its annual costs and impacts, what was asked for, and where the numbers came from."""
+
+    stage: WashStage
+    spec: StageSpec
+    engine_mode: str  # live, cache or campaign
+    match_status: str  # exact, surrogate, ...
+    recovery_source: str  # simulated or assumed
+    indicators: dict[str, Any]  # solvent figures per kg of resin
+    qualifications: dict[str, Any]  # what the engine says its result may be used for
+    session_reused: bool  # its row came from an earlier call in this session
+    wall_seconds: float  # its own run time
 
 
 @dataclass
 class StageTable:
-    stages: dict[tuple[frozenset[str], str, str], WashStage] = field(default_factory=dict)
-    specs: dict[tuple[frozenset[str], str, str], StageSpec] = field(default_factory=dict)
-    engine_modes: dict[tuple[frozenset[str], str, str], str] = field(default_factory=dict)  # live, cache or campaign
-    match_status: dict[tuple[frozenset[str], str, str], str] = field(default_factory=dict)  # exact, surrogate, ...
-    recovery_sources: dict[tuple[frozenset[str], str, str], str] = field(default_factory=dict)  # simulated or assumed
-    indicators: dict[tuple[frozenset[str], str, str], dict[str, Any]] = field(default_factory=dict)  # per-kg solvent indicators
-    qualifications: dict[tuple[frozenset[str], str, str], dict[str, Any]] = field(default_factory=dict)
+    washes: dict[WashKey, CostedWash] = field(default_factory=dict)
     screen_log: list[dict[str, Any]] = field(default_factory=list)  # what each screen did to the solvent pool
-    session_reused: set = field(default_factory=set)  # washes whose row came from an earlier call in this session
-    wall_seconds: dict[tuple[frozenset[str], str, str], float] = field(default_factory=dict)  # each wash's own run time
     pending: list[StageSpec] = field(default_factory=list)  # waiting for live-simulation confirmation
     shredder: dict[str, Any] | None = None  # the stand-alone shredder plant's costed row, when shredding is included
     shredder_pending: bool = False  # the shredder needs a live simulation that has not been confirmed
     shredder_error: str | None = None  # why the shredder could not be costed
-    feedstock_prices: dict[tuple[frozenset[str], str, str], float] = field(default_factory=dict)  # USD/kg each wash was run at
     failed: list[dict[str, Any]] = field(default_factory=list)
     no_option: list[dict[str, Any]] = field(default_factory=list)  # (stream, polymer) pairs with no admissible solvent
+
+    # campaigns/waste-pathway-film-case/run_case_study.py reads a table through the next three
+    @property
+    def stages(self) -> dict[WashKey, WashStage]:
+        return {key: wash.stage for key, wash in self.washes.items()}
+
+    @property
+    def specs(self) -> dict[WashKey, StageSpec]:
+        return {key: wash.spec for key, wash in self.washes.items()}
+
+    @property
+    def engine_modes(self) -> dict[WashKey, str]:
+        return {key: wash.engine_mode for key, wash in self.washes.items()}
 
     @property
     def simulations_needed(self) -> int:
@@ -717,7 +739,7 @@ def build_stage_table(
                 continue
             costed = False
             for spec in specs:
-                if spec.key in table.stages:
+                if spec.key in table.washes:
                     costed = True
                     continue
                 try:
@@ -731,18 +753,14 @@ def build_stage_table(
                         table.failed.append({"polymer": spec.polymer, "solvent": spec.solvent,
                                              "removed_before": sorted(removed), "reason": error.kind, "detail": error.detail})
                     continue
-                table.stages[spec.key], table.recovery_sources[spec.key] = wash_stage_from_row(
+                stage, recovery_source = wash_stage_from_row(
                     spec, row, shredder=table.shredder if not spec.removed_before else None,
                     shared_capital_fraction=later_wash_shared_capital_fraction if spec.removed_before else 0.0)
-                table.feedstock_prices[spec.key] = float(row.get("feedstock_price_usd_per_kg") or 0.0)
-                table.specs[spec.key] = spec
-                table.qualifications[spec.key] = row_qualifications(row)
-                if row.get("session_reused"):
-                    table.session_reused.add(spec.key)
-                table.wall_seconds[spec.key] = float(row.get("wall_seconds") or 0.0)
-                table.indicators[spec.key] = wash_indicators(spec, row, table.stages[spec.key])
-                table.engine_modes[spec.key] = str(row.get("engine_mode") or "unknown")
-                table.match_status[spec.key] = str(row.get("cache_match_status") or "unknown")
+                table.washes[spec.key] = CostedWash(
+                    stage=stage, spec=spec, engine_mode=str(row.get("engine_mode") or "unknown"),
+                    match_status=str(row.get("cache_match_status") or "unknown"), recovery_source=recovery_source,
+                    indicators=wash_indicators(spec, row, stage), qualifications=row_qualifications(row),
+                    session_reused=bool(row.get("session_reused")), wall_seconds=float(row.get("wall_seconds") or 0.0))
                 costed = True
             if costed:
                 explore(removed | {polymer})
@@ -758,10 +776,10 @@ def pathways_from_table(table: StageTable, feed: Feed, max_washes: int = 2) -> l
     def extend(removed: frozenset[str], stages: tuple[WashStage, ...]) -> None:
         if len(removed) >= max_washes:
             return
-        for (before, polymer, _solvent), stage in table.stages.items():
+        for (before, polymer, _solvent), wash in table.washes.items():
             if before != removed:
                 continue
-            path = stages + (stage,)
+            path = stages + (wash.stage,)
             found.append(Pathway(path))
             extend(removed | {polymer}, path)
 

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from dissolve import agent, figure_support, waste_pathway as tool, waste_pathway_data as dl, waste_pathway_milp as wp
 from dissolve.cli import EXPECTED_REGISTRY_NAMES
+from dissolve.session import bind_tool_session, new_session
 import figure_python as figures
 import standin_tea
 from standin_tea import patch_everywhere
@@ -37,6 +39,12 @@ def _nothing_simulated_yet():
 
 def _spec(polymer="LDPE", solvent="p-Xylene", removed=frozenset(), mass_in=8000.0, percent=60.0, plant=None):
     return dl.StageSpec(removed, polymer, solvent, 100.0, mass_in, percent, plant_capacity_t=plant)
+
+
+def _costed(stage, spec=None, **change):
+    known = {"engine_mode": "live", "match_status": "unknown", "recovery_source": "simulated", "indicators": {},
+             "qualifications": {}, "session_reused": False, "wall_seconds": 0.0}
+    return dl.CostedWash(stage, spec or _spec(stage.polymer, stage.solvent), **{**known, **change})
 
 
 def test_capital_recovery_factor():
@@ -150,11 +158,14 @@ def test_a_stage_table_expands_to_every_wash_sequence_it_costs():
     first, later = frozenset(), frozenset({"LDPE"})
     keys = [(first, "LDPE", "Toluene"), (first, "EVOH", "Glycol"), (later, "EVOH", "Glycol"), (later, "EVOH", "DMSO"),
             (frozenset({"EVOH"}), "LDPE", "Toluene")]
-    table = dl.StageTable(stages={key: wp.WashStage(key[1], key[2], 1.0, 1.0) for key in keys})
+    table = dl.StageTable({key: _costed(wp.WashStage(key[1], key[2], float(cost), 1.0)) for cost, key in enumerate(keys)})
     assert [p.label for p in dl.pathways_from_table(table, FEED, 1)] == ["no wash", "LDPE/Toluene", "EVOH/Glycol"]
     assert [p.label for p in dl.pathways_from_table(table, FEED, 2)] == [
         "no wash", "LDPE/Toluene", "LDPE/Toluene > EVOH/Glycol", "LDPE/Toluene > EVOH/DMSO", "EVOH/Glycol",
-        "EVOH/Glycol > LDPE/Toluene"]  # a sequence uses the wash costed for the stream it receives, one per polymer
+        "EVOH/Glycol > LDPE/Toluene"]  # one wash per polymer
+    # each wash in a sequence is the one costed for the stream it receives: glycol after LDPE is wash 2, not wash 1
+    assert [[stage.capex_usd_yr for stage in p.stages] for p in dl.pathways_from_table(table, FEED, 2)] == [
+        [], [0.0], [0.0, 2.0], [0.0, 3.0], [1.0], [1.0, 4.0]]
     assert [p.label for p in dl.pathways_from_table(dl.StageTable(), FEED, 2)] == ["no wash"]
 
 
@@ -165,9 +176,7 @@ def _stub_table(pending=False):
     if pending:
         table.pending.append(spec)
     else:
-        table.stages[spec.key] = stage
-        table.specs[spec.key] = spec
-        table.engine_modes[spec.key] = "live"
+        table.washes[spec.key] = _costed(stage, spec)
     return table
 
 
@@ -300,7 +309,7 @@ def test_a_refused_screen_is_reported_and_never_read_as_no_solvent(monkeypatch):
     with pytest.raises(dl.StageUnavailable, match="thermodynamic_screen_failed"):
         dl.stage_options(FEED, frozenset(), "EVOH", ["toluene"], max_options=3)
     table = dl.build_stage_table(FEED, max_washes=1, solvents=["toluene"])
-    assert not table.stages and not table.no_option
+    assert not table.washes and not table.no_option
     assert {item["reason"] for item in table.failed} == {"thermodynamic_screen_failed"}
 
 
@@ -309,6 +318,24 @@ def test_the_tool_reports_a_failed_screen_as_an_error(monkeypatch):
                                    "detail": "not in the active solvent scope"}])
     out = _call(monkeypatch, table)
     assert out["data"]["success"] is False and out["data"]["error_code"] == "thermodynamic_screen_failed"
+
+
+def test_a_remembered_screen_is_not_reused_in_another_solvent_scope():
+    """The screen refuses a solvent outside the session's scope, also when it was just screened in a wider one."""
+    feed = wp.Feed(8000.0, {"LDPE": 0.5, "EVOH": 0.5})
+
+    def in_scope(scope, call):
+        record = new_session()
+        record["solvent_scope"] = {"scope": scope}
+        with bind_tool_session(record):
+            return call()
+
+    outside = in_scope("common", dl.solvents_outside_scope)[:1]
+    screen = lambda: dl.stage_options(feed, frozenset(), "LDPE", outside, max_options=3, temperature_min_c=100.0, temperature_max_c=100.0)
+    assert in_scope("all", screen).screened
+    with pytest.raises(dl.StageUnavailable, match="not in the active solvent scope"):
+        in_scope("common", screen)
+    assert in_scope("all", screen).screened
 
 
 def test_costable_solvents_follow_the_active_solvent_scope(monkeypatch):
@@ -357,7 +384,6 @@ def test_caller_supplied_circularity_bounds_fix_the_scale(monkeypatch):
 
 def test_the_agent_receives_the_pathway_not_a_refusal(monkeypatch):
     """The harness refuses a result over 8 KB that has no primary row list; this tool's must reach the model."""
-    from dissolve.session import bind_tool_session
     monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: _stub_table())
     with bind_tool_session({}):
         optimum = agent.dispatch("optimize_waste_pathway", **REQUEST)
@@ -460,14 +486,18 @@ def test_the_tool_refuses_a_price_for_a_polymer_not_in_the_feed_and_a_too_small_
 
 def test_the_basis_says_what_the_answer_rests_on():
     assert tool._basis(dl.StageTable()) == "cosmo_rs_grid"        # no wash was costed: the screen and the technology table
-    key = (frozenset(), "EVOH", "glycol")
-    table = dl.StageTable(stages={key: wp.WashStage("EVOH", "glycol", 1.0, 1.0)}, engine_modes={key: "cache"},
-                          match_status={key: "exact"})
-    assert tool._basis(table) == "tea_cache_exact"
-    table.engine_modes[key] = "live"
-    assert tool._basis(table) == "tea_live"
-    table.match_status[key] = "surrogate"
-    assert tool._basis(table) == "tea_screening_analog"            # an analog is never passed off as the exact simulation
+    glycol, dmso = _spec("EVOH", "glycol"), _spec("EVOH", "dmso")
+
+    def basis(**how):
+        washes = {glycol.key: _costed(wp.WashStage("EVOH", "glycol", 1.0, 1.0), glycol, engine_mode="cache", match_status="exact"),
+                  dmso.key: _costed(wp.WashStage("EVOH", "dmso", 1.0, 1.0), dmso, **how)}
+        return tool._basis(dl.StageTable(washes))
+
+    assert basis(engine_mode="cache", match_status="exact") == "tea_cache_exact"
+    assert basis(engine_mode="live", match_status="unknown") == "tea_live"
+    # an analog is never passed off as the exact simulation
+    assert basis(engine_mode="live", match_status="surrogate") == "tea_screening_analog"
+    assert basis(engine_mode="screening_estimate", match_status="unknown") == "tea_screening_analog"
 
 
 def test_warnings_name_unpriced_polymers_and_a_pure_residual(monkeypatch):
@@ -557,8 +587,8 @@ def test_the_melting_point_table_comes_from_pubchem_and_holds_the_known_solids()
 
 def test_the_warning_names_a_solvent_whose_melting_point_was_not_checked(monkeypatch):
     stub = _stub_table()
-    key = next(iter(stub.specs))
-    stub.specs[key] = dl.StageSpec(key[0], key[1], key[2], 120.0, 8000.0, 10.0, thermo={"solvent_melting_point_c": None})
+    ((key, wash),) = stub.washes.items()
+    stub.washes[key] = replace(wash, spec=replace(wash.spec, thermo={"solvent_melting_point_c": None}))
     out = _call(monkeypatch, stub)["data"]
     assert any("no melting point is on file for" in w for w in out["warnings"])
 
@@ -697,8 +727,9 @@ def test_different_solvents_give_different_indicators_for_one_resin():
 
 def test_the_result_compares_every_costed_wash_with_its_hazard(monkeypatch):
     table = _stub_table()
-    key = next(iter(table.stages))
-    table.indicators[key] = {"energy_mj_per_kg_resin": 6.1, "gwp_kg_co2e_per_kg_resin": 0.9, "solvent_makeup_kg_per_t_resin": 0.02}
+    ((key, wash),) = table.washes.items()
+    table.washes[key] = replace(wash, indicators={"energy_mj_per_kg_resin": 6.1, "gwp_kg_co2e_per_kg_resin": 0.9,
+                                                  "solvent_makeup_kg_per_t_resin": 0.02})
     monkeypatch.setattr(dl, "solvent_hazard", lambda name, t: {"ghs_signal_word": "Warning", "heating_risk": "low"})
     data = _call(monkeypatch, table)["data"]
     (row,) = data["wash_comparison"]
@@ -870,10 +901,11 @@ def test_the_stage_table_logs_each_screen_and_marks_reused_washes(monkeypatch):
     feed = wp.Feed(8000.0, {"LDPE": 0.9, "EVOH": 0.1})
     first = dl.build_stage_table(feed, max_washes=1, max_options=3, confirm_live_tea=True, solvents=["ethylene glycol", "toluene"],
                                  temperature_min_c=120.0, temperature_max_c=120.0)
-    assert first.session_reused == set() and first.screen_log
+    assert not any(wash.session_reused for wash in first.washes.values()) and first.screen_log
     again = dl.build_stage_table(feed, max_washes=1, max_options=3, confirm_live_tea=False, solvents=["ethylene glycol", "toluene"],
                                  temperature_min_c=120.0, temperature_max_c=120.0)
-    assert again.session_reused == set(again.stages) and len(again.stages) == len(first.stages)  # nothing simulated again
+    assert all(wash.session_reused for wash in again.washes.values())  # nothing simulated again
+    assert list(again.washes) == list(first.washes) != []
     log = {(x["polymer"], tuple(x["removed_before"])): x for x in again.screen_log}
     assert all(set(x) >= {"pool", "passed_solubility", "passed", "costed"} for x in log.values())
 
@@ -894,7 +926,8 @@ def test_the_result_carries_a_work_summary_with_counts_that_add_up(monkeypatch, 
 
 def test_a_reused_wash_is_counted_as_reused_not_as_simulated(monkeypatch):
     table = _stub_table()
-    table.session_reused.add(next(iter(table.stages)))
+    ((key, wash),) = table.washes.items()
+    table.washes[key] = replace(wash, session_reused=True)
     w = _call(monkeypatch, table)["data"]["work_summary"]
     sims = w["simulations"]
     assert sims["simulated_in_this_call"] == 0 and sims["reused_from_earlier_call"] == 1
@@ -978,20 +1011,19 @@ def test_wash_qualifications_survive_table_and_outputs(monkeypatch):
     monkeypatch.setattr(dl, "run_stage", lambda *a, **k: {**ROW, **q})
     table = dl.build_stage_table(FEED, max_washes=1)
     output = _call(monkeypatch, table)["data"]
-    assert table.qualifications[_spec().key] == original
+    assert table.washes[_spec().key].qualifications == original
     assert {k: output["wash_comparison"][0][k] for k in original} == original
-    path = wp.Pathway((table.stages[_spec().key],))
+    path = wp.Pathway((table.washes[_spec().key].stage,))
     candidate = wp.evaluate_candidate(path, dl.DOWNSTREAM_TECHNOLOGIES[0], FEED, dl.default_economics(FEED), wp.CircularityBounds(1, 1, 1, 1))
     assert {k: tool._wash_screen(candidate, table)[0][k] for k in original} == original
     warning = [w for w in output["warnings"] if "Partial GWP coverage" in w]
     assert len(warning) == 1 and "LDPE/p-Xylene" in warning[0] and "activated_carbon" in warning[0]
-    plain = deepcopy(table)
-    plain.qualifications.clear()
+    plain = replace(table, washes={key: replace(wash, qualifications={}) for key, wash in table.washes.items()})
     unqualified = _call(monkeypatch, plain)["data"]
     for key in ("selected", "ranked_candidates", "optima_by_objective", "circularity_upper_bounds"):
         assert output[key] == unqualified[key]
     q["lca_coverage"]["metric_coverage_status"].clear()
-    assert table.qualifications[_spec().key] == original
+    assert table.washes[_spec().key].qualifications == original
     assert dl.partial_gwp_warning([("x", {"lca_coverage": {"metric_coverage_status": {"gwp_kg_co2e_per_kg": "available", "htc": "partial"}}})]) is None
 
 
@@ -1058,10 +1090,10 @@ def test_a_first_wash_buys_its_feed_at_the_shredder_msp_and_a_later_wash_at_zero
     feed = wp.Feed(8000.0, {"LDPE": 0.5, "EVOH": 0.3, "PET": 0.2})  # three polymers, so a second wash exists
     table = dl.build_stage_table(feed, max_washes=2, max_options=1, confirm_live_tea=True, include_shredder=True,
                                  solvents=["ethylene glycol", "toluene"], temperature_min_c=120.0, temperature_max_c=120.0)
-    first = {k: v for k, v in table.feedstock_prices.items() if not k[0]}
-    later = {k: v for k, v in table.feedstock_prices.items() if k[0]}
-    assert first and later
-    assert set(first.values()) == {0.19} and set(later.values()) == {0.0}
+    share_of_the_whole_film = {("LDPE", 50.0), ("EVOH", 30.0), ("PET", 20.0)}  # a first wash's target; a later one has a larger share
+    first = {price for wash, price in prices.items() if wash in share_of_the_whole_film}
+    later = {price for wash, price in prices.items() if wash not in share_of_the_whole_film}
+    assert first == {0.19} and later == {0.0}
     assert table.shredder["capacity_t_per_yr"] == 8000.0 and table.simulations_needed == 0
 
 
