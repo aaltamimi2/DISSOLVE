@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import re
 from pathlib import Path
 
@@ -931,3 +932,20 @@ def test_a_screen_and_a_plan_say_which_temperature_each_row_stands_at():
     assert basis(temperature_min_c=60.0, temperature_max_c=120.0).startswith("range: ")
     plan = parse_tool_result(separation.plan_multistage_separation(feed_polymers=["PS", "PP", "PET"]))["data"]
     assert plan["temperature_basis"] == "not stated: each step at its own best grid temperature between 25 and 160 °C"
+
+
+def test_the_table_a_screen_reads_holds_what_the_point_lookup_serves():
+    """A whole-catalog screen reads a table and a named cell reads its record: both must give the same stored value, and
+    the table nothing where the lookup refuses (PU and PES cover a few solvents, some pairs miss temperatures)."""
+    solvents, nodes = sorted(thermo._available_solvents()), thermo._grid_nodes()
+    for polymer in ("LDPE", "PVC", "PU", "PES"):
+        values = thermo._solubility_values(polymer, solvents, nodes).tolist()
+        for solvent, row in zip(solvents, values):
+            assert [None if math.isnan(value) else value for value in row] == [
+                thermo.get_solubility(polymer, solvent, node) for node in nodes], (polymer, solvent)
+
+
+def test_every_catalog_solvent_has_its_own_published_name():
+    """A screen publishes one row per solvent, and rows with equal scores are ordered by this name."""
+    names = [thermo.canonical_solvent_name(solvent).casefold() for solvent in thermo._available_solvents()]
+    assert len(set(names)) == len(names)
