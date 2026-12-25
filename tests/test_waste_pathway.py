@@ -294,6 +294,18 @@ def test_percentages_are_accepted_and_resolved_to_grid_names():
     assert set(labels.values()) == {"ldpe", "PET", "nylon 6", "EVOH"}
 
 
+@pytest.mark.parametrize("last", [0.33329, 0.33335, 0.33341])
+def test_fractions_rounded_up_or_down_are_accepted(last):
+    fractions, _ = tool._feed({"LDPE": 0.33333, "PET": 0.33333, "EVOH": last})
+    assert sum(fractions.values()) == pytest.approx(1.0, abs=1e-12) and fractions["EVOH"] == pytest.approx(last, abs=1e-4)
+
+
+@pytest.mark.parametrize("last, message", [(0.3332, "must sum to 1$"), (0.3336, "or percentages to 100"), (99.4, "or percentages to 100")])
+def test_a_sum_off_by_more_than_rounding_is_refused(last, message):
+    with pytest.raises(ValueError, match=message):
+        tool._feed({"LDPE": 0.33333, "PET": 0.33333, "EVOH": last})
+
+
 def test_the_tool_is_registered_with_a_schema_and_a_declared_name():
     assert "optimize_waste_pathway" in agent.BY_NAME and "optimize_waste_pathway" in EXPECTED_REGISTRY_NAMES
     schema = next(s for s in agent.tool_schemas({}) if s["name"] == "optimize_waste_pathway")

@@ -88,12 +88,12 @@ def _feed(fractions: dict[str, float]) -> tuple[dict[str, float], dict[str, str]
         resolved[identity] = float(value)
         labels[identity] = str(label)
     total = sum(resolved.values())
-    if total > 1.000001:
+    if abs(total - 1.0) > 1e-4:
+        if total <= 1.0:
+            raise ValueError("feed fractions must sum to 1")
         if abs(total - 100.0) > 0.01:
             raise ValueError("feed fractions must sum to 1, or percentages to 100")
         resolved = {k: v / 100.0 for k, v in resolved.items()}
-    elif abs(total - 1.0) > 1e-4:
-        raise ValueError("feed fractions must sum to 1")
     if any(v <= 0 for v in resolved.values()):
         raise ValueError("every feed fraction must be positive")
     total = sum(resolved.values())
