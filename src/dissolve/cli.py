@@ -34,7 +34,7 @@ from rich.text import Text
 
 from dissolve import RELEASE, tea
 from dissolve.agent import SYSTEM_PROMPT, ToolEvent, TurnResult, run_turn
-from dissolve.contracts import normalize_json
+from dissolve.contracts import indented_json, normalize_json
 from dissolve.session import SessionRecord, handle_total, new_session
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
@@ -1056,15 +1056,15 @@ class _Store:
 
     def save(self, payload: dict[str, Any]) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        body = normalize_json({
+        body = {
             **payload,
             "schema_version": 2,
             "session_id": self.session_id,
             "release": RELEASE,
             "updated_at": datetime.now(timezone.utc).isoformat(),
-        })
+        }
         temporary = self.state_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.write_text(indented_json(body) + "\n", encoding="utf-8")
         os.replace(temporary, self.state_path)
 
     def append(self, role: str, content: str, **metadata: Any) -> None:
