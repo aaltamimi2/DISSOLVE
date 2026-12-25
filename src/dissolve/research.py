@@ -330,6 +330,11 @@ _BGE_DIM = 768
 _BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
 _BGE_PASSAGE_INSTRUCTION = ""
 _BGE_ENCODER_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+#: What an index and its manifest record about their vectors.
+_BGE_RECIPE = {
+    "model": _BGE_MODEL_ID, "dim": _BGE_DIM, "query_instruction": _BGE_QUERY_INSTRUCTION,
+    "passage_instruction": _BGE_PASSAGE_INSTRUCTION, "encoder_revision": _BGE_ENCODER_REVISION,
+}
 _BGE_UNIT_NORM_TOLERANCE = 1e-5
 
 
@@ -1722,18 +1727,6 @@ def _is_product_knowledgebase(knowledgebase: str) -> bool:
     return _slug(knowledgebase) == _PRODUCT_KNOWLEDGEBASE
 
 
-def _finite_int(value: Any, code: str, message: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise LiteratureContractError(code, message)
-    try:
-        numeric = float(value)
-    except OverflowError:
-        raise LiteratureContractError(code, message) from None
-    if not math.isfinite(numeric) or int(numeric) != numeric:
-        raise LiteratureContractError(code, message)
-    return int(numeric)
-
-
 def _sums_in_order(products: Any) -> Any:
     """The sum of each row, added strictly left to right as Python's sum() adds it: numpy's own sum and dot product
     group the terms, which can change the last digit."""
@@ -1814,29 +1807,9 @@ def _protected_index_targets() -> list[Path]:
     return [] if declared is None else [declared]
 
 
-def _require_bge_recipe_fields(block: Mapping[str, Any], code: str) -> dict[str, Any]:
-    model = block.get("model")
-    if model != _BGE_MODEL_ID:
-        _bge_serving_error(code, "BGE serving recipe is incompatible.")
-    dim = _finite_int(block.get("dim"), code, "BGE serving recipe is incompatible.")
-    if dim != _BGE_DIM:
-        _bge_serving_error(code, "BGE serving recipe is incompatible.")
-    query_instruction = block.get("query_instruction")
-    passage_instruction = block.get("passage_instruction")
-    revision = block.get("encoder_revision")
-    if query_instruction != _BGE_QUERY_INSTRUCTION:
-        _bge_serving_error(code, "BGE serving recipe is incompatible.")
-    if passage_instruction != _BGE_PASSAGE_INSTRUCTION:
-        _bge_serving_error(code, "BGE serving recipe is incompatible.")
-    if revision != _BGE_ENCODER_REVISION:
-        _bge_serving_error(code, "BGE serving recipe is incompatible.")
-    return {
-        "model": _BGE_MODEL_ID,
-        "dim": _BGE_DIM,
-        "query_instruction": _BGE_QUERY_INSTRUCTION,
-        "passage_instruction": _BGE_PASSAGE_INSTRUCTION,
-        "encoder_revision": _BGE_ENCODER_REVISION,
-    }
+def _is_bge_recipe(dense: Any) -> bool:
+    """True when ``dense``, the block of an index or a manifest, records the pinned BGE recipe."""
+    return isinstance(dense, Mapping) and {key: dense.get(key) for key in _BGE_RECIPE} == _BGE_RECIPE
 
 
 def _load_bge10_manifest() -> tuple[Path, dict[str, Any]]:
@@ -1911,12 +1884,11 @@ def _load_bge10_product_index() -> dict[str, Any]:
             "BGE serving knowledgebase is mismatched.",
         )
     recipe_block = manifest.get("dense")
-    if not isinstance(recipe_block, Mapping):
+    if not _is_bge_recipe(recipe_block):
         _bge_serving_error(
             "bge10_recipe_mismatch",
             "BGE serving recipe is incompatible.",
         )
-    recipe = _require_bge_recipe_fields(recipe_block, "bge10_recipe_mismatch")
     if "abstention" not in manifest:
         _bge_serving_error(
             "bge10_abstention_missing",
@@ -2006,13 +1978,7 @@ def _load_bge10_product_index() -> dict[str, Any]:
             "BGE serving knowledgebase is mismatched.",
         )
     dense = payload.get("dense")
-    if not isinstance(dense, Mapping):
-        _bge_serving_error(
-            "bge10_recipe_mismatch",
-            "BGE serving recipe is incompatible.",
-        )
-    index_recipe = _require_bge_recipe_fields(dense, "bge10_recipe_mismatch")
-    if index_recipe != recipe:
+    if not _is_bge_recipe(dense):
         _bge_serving_error(
             "bge10_recipe_mismatch",
             "BGE serving recipe is incompatible.",
@@ -2088,26 +2054,6 @@ def _save_index(index: dict[str, Any]) -> Path:
         os.fsync(handle.fileno())
     temporary.replace(path)
     return path
-
-
-def _compatible_embedding_dim(model_name: str) -> int:
-    if model_name != _BGE_MODEL_ID:
-        raise LiteratureContractError("dense_model", "Corpora are embedded with the pinned BGE-base encoder only.")
-    return _BGE_DIM
-
-
-def _bge_generated_recipe_fields() -> dict[str, str]:
-    return {
-        "query_instruction": _BGE_QUERY_INSTRUCTION,
-        "passage_instruction": _BGE_PASSAGE_INSTRUCTION,
-        "encoder_revision": _BGE_ENCODER_REVISION,
-    }
-
-
-def _attach_generated_recipe(block: dict[str, Any]) -> dict[str, Any]:
-    if block.get("model") == _BGE_MODEL_ID:
-        block.update(_bge_generated_recipe_fields())
-    return block
 
 
 #: The encoders this process holds, by (class, model), each with the library object it was built from.
@@ -2301,7 +2247,7 @@ def _ingest_inputs(
         index = _load_index(slug)
         if not index["chunks"]:
             index = None
-        elif not _bge10_recipe_identity(index):
+        elif not _is_bge_recipe(index.get("dense")):
             raise LiteratureContractError(
                 "ingest_recipe_mismatch",
                 f"Knowledgebase {slug!r} was built with an older ingest recipe; ingest into a new knowledgebase.",
@@ -2316,7 +2262,7 @@ def _ingest_inputs(
                 for sha, canonical in corpus._papers([path], present):
                     index = corpus.build_index(
                         [(sha, canonical)], corpus.BASE_KB if product else slug,
-                        previous=index, model=corpus.BGE_ID, metadata={sha: labels},
+                        previous=index, metadata={sha: labels},
                     )
                     added += 1
             except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
@@ -2663,29 +2609,9 @@ def _population_zscores(values: Sequence[float]) -> list[float]:
     return [(value - mean) / scale for value in values]
 
 
-def _bge10_recipe_identity(index: Mapping[str, Any]) -> bool:
-    """True when the index's vectors are the pinned BGE recipe, whichever knowledgebase it holds."""
-    dense = index.get("dense")
-    if not isinstance(dense, Mapping):
-        return False
-    dim = dense.get("dim")
-    try:
-        recorded_dim = int(dim)
-    except (TypeError, ValueError):
-        return False
-    if isinstance(dim, bool) or recorded_dim != _BGE_DIM:
-        return False
-    return (
-        dense.get("model") == _BGE_MODEL_ID
-        and dense.get("query_instruction") == _BGE_QUERY_INSTRUCTION
-        and dense.get("passage_instruction") == _BGE_PASSAGE_INSTRUCTION
-        and dense.get("encoder_revision") == _BGE_ENCODER_REVISION
-    )
-
-
 def _rerank_mode(index: Mapping[str, Any], mode: str) -> str:
     """The reranker of a search: the pinned one after a hybrid ranking on BGE vectors, unless it is switched off."""
-    if mode == "hybrid" and _bge10_recipe_identity(index) and pair_rerank_enabled():
+    if mode == "hybrid" and _is_bge_recipe(index.get("dense")) and pair_rerank_enabled():
         return PAIR_RERANK_MODE
     return "off"
 
@@ -2844,7 +2770,7 @@ def _rank_candidates(
     dense, found.query_vector = _dense_query_scores(index, chunks, query)
     if mode == "dense":
         found.ranked = _boosted_ranking(chunks, sparse_raw, dense, 1.0, 0.0)
-    elif not _bge10_recipe_identity(index):
+    elif not _is_bge_recipe(index.get("dense")):
         found.ranked = _boosted_ranking(chunks, sparse_raw, dense, w_dense, w_sparse)
     else:
         fused = _zscore_ranking(chunks, sparse_raw, dense, w_dense, w_sparse)

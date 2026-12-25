@@ -801,8 +801,7 @@ def embeds(monkeypatch):
 
     def fake(texts, model_name=None):
         calls.append(list(texts))
-        dim = research._compatible_embedding_dim(model_name)
-        return model_name, [[1.0] + [0.0] * (dim - 1) for _ in texts]
+        return model_name, [[1.0] + [0.0] * (BGE_DIM - 1) for _ in texts]
 
     monkeypatch.setattr(research, "_dense_vectors", fake)
     return calls
@@ -4071,7 +4070,7 @@ class TestProfileRouting:
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         index = research._load_index(PRODUCT_KB)
         assert (len(index["documents"]), len(index["chunks"])) == (89, 4432)
-        assert research._bge10_recipe_identity(index)
+        assert research._is_bge_recipe(index["dense"])
         assert index["abstention"]["floor"] == corpus.ABSTENTION["floor"]
 
     def test_bge10_does_not_fallback_to_research_home(self, _isolate, monkeypatch):
@@ -4166,7 +4165,7 @@ class TestProfileRouting:
         rows = loaded["dense"]["vectors"]
         assert all(isinstance(row, array) and row.typecode == "d" for row in rows)
         assert [list(row) for row in rows] == stored
-        grown = corpus.build_index([], PRODUCT_KB, previous=loaded, model=loaded["dense"]["model"])
+        grown = corpus.build_index([], PRODUCT_KB, previous=loaded)
         assert json.loads(json.dumps(grown["dense"]["vectors"])) == stored
 
     def test_bge10_manifest_ordered_chunk_ids_accepted(self, _isolate, monkeypatch):

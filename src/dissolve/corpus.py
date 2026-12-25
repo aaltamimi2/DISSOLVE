@@ -132,7 +132,6 @@ def build_index(
     knowledgebase: str,
     *,
     previous: Mapping[str, Any] | None = None,
-    model: str = BGE_ID,
     metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Index ``papers`` (``(sha256, canonical)`` in order), appended to ``previous`` if given.
@@ -155,8 +154,8 @@ def build_index(
     shas = sorted(known | {sha for sha, _ in papers})
     vectors = [list(row) for row in (old.get("dense") or {}).get("vectors") or []]  # the served index holds arrays
     if new:
-        returned, fresh = research._dense_vectors([research.chunk_sparse_corpus(row) for row in new], model)
-        if returned != model:
+        returned, fresh = research._dense_vectors([research.chunk_sparse_corpus(row) for row in new], BGE_ID)
+        if returned != BGE_ID:
             raise research.LiteratureContractError("dense_model", "The embedder returned a different model.")
         if research._unit_vectors(fresh, len(new)) is None:
             raise research.LiteratureContractError("dense_vectors_invalid", "Generated dense vectors are invalid.")
@@ -175,12 +174,7 @@ def build_index(
         "knowledgebase": knowledgebase,
         "documents": documents,
         "chunks": chunks,
-        "dense": research._attach_generated_recipe({
-            "model": model,
-            "dim": research._compatible_embedding_dim(model),
-            "chunk_ids": [row["chunk_id"] for row in chunks],
-            "vectors": vectors,
-        }),
+        "dense": {**research._BGE_RECIPE, "chunk_ids": [row["chunk_id"] for row in chunks], "vectors": vectors},
     }
 
 
@@ -210,7 +204,7 @@ def add(sources: Sequence[Path], corpus: Path | None = None) -> dict[str, Any]:
     _, index = read_release(directory)
     present = {doc["sha256"] for doc in index["documents"]}
     for sha, canonical in _papers(sources, present):
-        index = build_index([(sha, canonical)], index["knowledgebase"], previous=index, model=BGE_ID)
+        index = build_index([(sha, canonical)], index["knowledgebase"], previous=index)
     return write_release(directory, index)
 
 
@@ -218,7 +212,7 @@ def build(sources: Sequence[Path], corpus: Path) -> dict[str, Any]:
     """Write a new release holding only ``sources``, one paper per embedding batch."""
     index: dict[str, Any] | None = None
     for sha, canonical in _papers(sources, set()):
-        index = build_index([(sha, canonical)], BASE_KB, previous=index, model=BGE_ID)
+        index = build_index([(sha, canonical)], BASE_KB, previous=index)
     if index is None:
         raise ValueError("no document was indexed")
     return write_release(Path(corpus), index)
@@ -234,7 +228,7 @@ def write_release(directory: Path, index: Mapping[str, Any]) -> dict[str, Any]:
         "knowledgebase": index["knowledgebase"],
         "index_path": RELEASE_INDEX,
         "gzip_sha256": _write_gzip(directory / RELEASE_INDEX, index),
-        "dense": {key: dense[key] for key in ("model", "dim", "query_instruction", "passage_instruction", "encoder_revision", "chunk_ids")},
+        "dense": {key: dense[key] for key in (*research._BGE_RECIPE, "chunk_ids")},
         "abstention": {"floor": ABSTENTION["floor"]},
         "n_vectors": len(dense["vectors"]),
         "n_chunks": len(index["chunks"]),
