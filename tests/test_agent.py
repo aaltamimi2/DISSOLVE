@@ -2706,6 +2706,55 @@ def test_interactive_path_draws_banner_models_and_prompt(tmp_path, monkeypatch):
     assert prompts == ["\n[bold cyan]>[/]", "\n[bold cyan]>[/]"]
 
 
+def _interactive_plant_question(tmp_path, monkeypatch, at_the_sheet):
+    """An interactive session in which the model asks for a TEA of LDPE in dodecane at 140 °C and then answers.
+    ``at_the_sheet`` maps a prompt of the confirmation sheet to what the person types; every other prompt is accepted
+    as it stands. Returns the console text, the prompts shown, and what the model was told about its tool call."""
+    asked = {"mode": "evaluate", "process_config": _complete_ldpe_dodecane_c1_cache_scenario(dissolution_temp_c=140.0)}
+    told, prompts, typed = [], [], iter(["What does LDPE in dodecane cost?", "quit"])
+
+    def model(messages, tools, **kwargs):
+        if messages[-1]["role"] == "user":
+            return {"text": "", "tool_calls": [{"id": "p1", "name": "evaluate_process", "args": asked}]}
+        told.append(json.loads(messages[-1]["content"]))
+        return {"text": "Costed.", "tool_calls": []}
+
+    def person(prompt, default="", **kwargs):
+        prompts.append(prompt)
+        return next(typed) if prompt == "\n[bold cyan]>[/]" else at_the_sheet.get(prompt, default)
+
+    monkeypatch.setattr(agent, "complete", model)
+    monkeypatch.setattr(cli.Prompt, "ask", person)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    app, buf = _app(tmp_path, monkeypatch, persist=False)
+    app.run()
+    assert len(told) == 1
+    return buf.getvalue(), prompts, told[0]
+
+
+def test_an_interactive_question_opens_the_sheet_and_runs_what_the_person_confirmed(tmp_path, monkeypatch):
+    """The sheet reaches the model's tool calls only because run() puts its own dispatch where the turn loop looks it
+    up. The other sheet tests call that dispatch by hand, so they pass even when the loop no longer goes through it."""
+    dispatch_before = agent.dispatch
+    shown, prompts, told = _interactive_plant_question(tmp_path, monkeypatch, {"dissolution_temperature_c": "145"})
+    assert prompts[0] == prompts[-1] == "\n[bold cyan]>[/]"
+    assert prompts[1] == "target_polymer" and prompts[-2] == "edit field=value, run, or abort"
+    assert "standing:" in shown and "Costed." in shown
+    assert told["available"] is True and told["source_basis"] == "tea_cache_exact"
+    assert told["data"]["process_confirmation"] == "confirmed_on_sheet"
+    row = told["data"]["comparison_rows"][0]
+    assert row["dissolution_temperature_c"] == 145.0  # the person's value; the model had asked for 140
+    assert agent.dispatch is dispatch_before
+
+
+def test_a_sheet_the_person_aborts_runs_nothing_and_tells_the_model(tmp_path, monkeypatch):
+    _forbid_live(monkeypatch)
+    _shown, prompts, told = _interactive_plant_question(tmp_path, monkeypatch, {"solvent": "abort"})
+    assert prompts[1:-1] == ["target_polymer", "solvent"]
+    assert told == {"success": False, "error": "Process confirmation aborted; the model args did not run.",
+                    "error_code": "process_confirmation_aborted"}
+
+
 def test_ask_prints_turnresult_answer_only(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _ok_turn)
     app, buf = _app(tmp_path, monkeypatch)
