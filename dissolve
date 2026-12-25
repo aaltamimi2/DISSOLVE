@@ -8,9 +8,9 @@
 #   - the pinned literature models (BGE encoder, reranker, Docling), about 2 GB, once.
 # Later runs only start the agent. `./dissolve doctor` checks the setup; `./dissolve test` runs the test suite.
 #
-# The model key comes from the environment or from ~/.dissolve/credentials.env. Live TEA also needs the
-# plastics process model in vendor/plastics. New COSMO surfaces need ORCA and openCOSMO-RS; `./dissolve doctor`
-# says where to get them.
+# The model key comes from the environment or from ~/.dissolve/credentials.env; an exported key wins over the
+# file. Live TEA also needs the plastics process model in vendor/plastics. New COSMO surfaces need ORCA and
+# openCOSMO-RS; `./dissolve doctor` says where to get them.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 say() { printf 'dissolve: %s\n' "$*" >&2; }
@@ -27,12 +27,13 @@ fi
 [ -d "$ROOT/.venv" ] || say "first run: building the agent environment (.venv)"
 "$UV" sync --project "$ROOT" --locked --quiet
 
-if [ ! -f "$ROOT/.venv/.dissolve-tea-ready" ]; then
+# The environment keeps a copy of the pins it was installed from: no copy, or another one, means install.
+if ! cmp -s "$ROOT/requirements-tea.txt" "$ROOT/.venv-tea/.dissolve-pins"; then
   say "building the live-TEA worker environment (.venv-tea, Python 3.12)"
   # --no-config: the agent's pins in pyproject.toml are not the worker's
   [ -x "$ROOT/.venv-tea/bin/python" ] || "$UV" venv --no-config --quiet --python 3.12 "$ROOT/.venv-tea"
   "$UV" pip install --no-config --quiet --python "$ROOT/.venv-tea/bin/python" -r "$ROOT/requirements-tea.txt"
-  touch "$ROOT/.venv/.dissolve-tea-ready"
+  cp "$ROOT/requirements-tea.txt" "$ROOT/.venv-tea/.dissolve-pins"
 fi
 
 if [ ! -f "$ROOT/.venv/.dissolve-models-ready" ]; then
@@ -49,13 +50,17 @@ if [ "${1:-}" = test ]; then
   cd "$ROOT" && exec "$ROOT/.venv/bin/python" -m pytest "$@"
 fi
 
-if [ -z "${OPENROUTER_API_KEY:-}" ]; then
-  CREDENTIALS="${DISSOLVE_HOME:-$HOME/.dissolve}/credentials.env"
-  if [ -r "$CREDENTIALS" ]; then
-    set -a; . "$CREDENTIALS"; set +a
-  elif [ -z "${META_MUSE_API_KEY:-}${GOOGLE_API_KEY:-}${ANTHROPIC_API_KEY:-}" ]; then
-    say "no model key: export one, or put it in $CREDENTIALS (OPENROUTER_API_KEY for the default model;"
-    say "GOOGLE_API_KEY with --model gemini; ANTHROPIC_API_KEY with --model claude; META_MUSE_API_KEY with --model muse)"
-  fi
+CREDENTIALS=${DISSOLVE_HOME:-${HOME:-~}/.dissolve}/credentials.env
+if [ -r "$CREDENTIALS" ]; then
+  exported=()  # keys and settings that are exported and not empty win over the file
+  for name in $(compgen -e | grep -E '_KEY$|^DISSOLVE_|^ORCA_BIN$'); do
+    [ -z "${!name}" ] || exported+=("$name=${!name}")
+  done
+  # a line that fails says so itself and does not keep the agent from starting
+  set -a +eu; . "$CREDENTIALS" || true; set +a -eu
+  [ ${#exported[@]} -eq 0 ] || export "${exported[@]}"
+elif [ -z "${OPENROUTER_API_KEY:-}${META_MUSE_API_KEY:-}${GOOGLE_API_KEY:-}${ANTHROPIC_API_KEY:-}" ]; then
+  say "no model key: export one, or put it in $CREDENTIALS (OPENROUTER_API_KEY for the default model;"
+  say "GOOGLE_API_KEY with --model gemini; ANTHROPIC_API_KEY with --model claude; META_MUSE_API_KEY with --model muse)"
 fi
 exec "$ROOT/.venv/bin/dissolve" "$@"
