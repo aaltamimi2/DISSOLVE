@@ -1352,22 +1352,19 @@ def test_boltzmann_combine_refuses_mismatched_lengths():
         cl.boltzmann_combine([1.0, 2.0], [0.0])
 
 
-@pytest.mark.parametrize(
-    ('value_2', 'value_3', 'value_4'),
-    [
-        pytest.param(11.453, 2.043, 5.31, id='published'),
-        pytest.param(25.989, 3.155, 12.11, id='measured_dehp'),
-        pytest.param(17.316, 2.512, 8.06, id='measured_bbp'),
-        pytest.param(16.039, 2.737, 7.61, id='measured_dbp'),
-    ],
-)
-def test_delta_log_d_reproduces_the_dcm_water_value(value_2, value_3, value_4):
+@pytest.mark.parametrize("ln_gamma_water, ln_gamma_dcm, delta", [
+    pytest.param(11.453, -2.043, 5.31, id="published"),
+    pytest.param(25.989, -3.155, 12.11, id="measured_dehp"),
+    pytest.param(17.316, -2.512, 8.06, id="measured_bbp"),
+    pytest.param(16.039, -2.737, 7.61, id="measured_dbp"),
+])
+def test_delta_log_d_reproduces_the_dcm_water_value(ln_gamma_water, ln_gamma_dcm, delta):
     value = cl.delta_log_d(
-        -value_3, value_2,
+        ln_gamma_dcm, ln_gamma_water,
         volume_a=cl.MOLAR_VOLUMES_CM3["dichloromethane"],
         volume_b=cl.MOLAR_VOLUMES_CM3["water"],
     )
-    assert value == pytest.approx(value_4, abs=0.01)
+    assert value == pytest.approx(delta, abs=0.01)
 
 
 def test_delta_log_d_is_antisymmetric():
@@ -1410,113 +1407,31 @@ def test_unit_slope_test_separates_the_two_recorded_fits():
     assert not loose.contains_unit_slope()
 
 
-def test_evaluate_anchor_pairs_accepts_the_published_stage1_numbers():
-    result = cl.evaluate_anchor_pairs({
-        "dichloromethane-water": 5.31, "cyclohexanol-water": 3.79,
-        "hexane-water": 3.36, "dichloromethane-methanol": 1.45,
-    })
-    assert result["accept"]
-    assert result["n_passing"] == 4
-    assert result["water_free_passes"]
+_ANCHORS = ("dichloromethane-water", "cyclohexanol-water", "hexane-water", "dichloromethane-methanol")
 
 
-def test_evaluate_anchor_pairs_refuses_when_only_water_pairs_pass():
-    """Three of four passing is enough ONLY if the water-free pair is among
-    them. This case would pass a naive 3-of-4 count and must not pass here."""
-    result = cl.evaluate_anchor_pairs({
-        "dichloromethane-water": 5.31, "cyclohexanol-water": 3.79,
-        "hexane-water": 3.36, "dichloromethane-methanol": 9.99,
-    })
-    assert result["n_passing"] == 3
-    assert not result["water_free_passes"]
-    assert not result["accept"]
-
-
-def test_evaluate_anchor_pairs_refuses_a_missing_pair():
-    result = cl.evaluate_anchor_pairs({"dichloromethane-water": 5.31})
-    assert not result["accept"]
-
-
-def test_dep_stage1_numbers_do_not_pass_the_dbp_accept():
-    """Replaying the closed DEP measurement must not satisfy L1."""
-    result = cl.evaluate_anchor_pairs(
-        {
-            "dichloromethane-water": 5.31, "cyclohexanol-water": 3.79,
-            "hexane-water": 3.36, "dichloromethane-methanol": 1.45,
-        },
-        pairs=cl.DBP_ANCHOR_PAIRS,
-    )
-    assert not result["accept"]
-
-
-@pytest.mark.parametrize(
-    "dcm_water, cyclohexanol_water, hexane_water, dcm_methanol, pairs",
-    [
-        pytest.param(7.05, 5.17, 4.98, 2.18, "DBP_ANCHOR_PAIRS", id="dbp_numbers_on_dbp_pairs"),
-        pytest.param(7.61, 5.88, 5.64, 1.92, "DBP_ANCHOR_PAIRS", id="the_measured_dbp_stage1_numbers"),
-        pytest.param(7.18, 5.04, 4.61, 2.14, "BBP_ANCHOR_PAIRS", id="bbp_table_deltas_on_bbp_pairs"),
-        pytest.param(8.06, 6.3, 5.94, 1.92, "BBP_ANCHOR_PAIRS", id="the_measured_bbp_stage1_numbers"),
-        pytest.param(9.98, 8.13, 8.33, 2.6, "DEHP_ANCHOR_PAIRS", id="dehp_table_deltas_on_dehp_pairs"),
-    ],
-)
-def test_evaluate_anchor_pairs_accepts(dcm_water, cyclohexanol_water, hexane_water, dcm_methanol, pairs):
-    result = cl.evaluate_anchor_pairs(
-        {
-            "dichloromethane-water": dcm_water,
-            "cyclohexanol-water": cyclohexanol_water,
-            "hexane-water": hexane_water,
-            "dichloromethane-methanol": dcm_methanol,
-        },
-        pairs=getattr(cl, pairs),
-    )
-    assert result["accept"]
-    assert result["n_passing"] == 4
-    assert result["water_free_passes"]
-
-
-def test_measured_dehp_stage1_numbers_do_not_accept():
-    """L3 stage-1: water-free passes; the three water pairs miss by ~2.1.
-    This is the recorded fail. Do not weaken 1.5 to make it pass."""
-    result = cl.evaluate_anchor_pairs(
-        {
-            "dichloromethane-water": 12.11, "cyclohexanol-water": 10.20,
-            "hexane-water": 10.34, "dichloromethane-methanol": 2.73,
-        },
-        pairs=cl.DEHP_ANCHOR_PAIRS,
-    )
-    assert result["water_free_passes"]
-    assert result["n_passing"] == 1
+@pytest.mark.parametrize("deltas, pairs, n_passing, water_free_passes, accept", [
+    pytest.param((5.31, 3.79, 3.36, 1.45), cl.ANCHOR_PAIRS, 4, True, True, id="published dep numbers"),
+    # Three of four are enough only if the water-free pair is one of them.
+    pytest.param((5.31, 3.79, 3.36, 9.99), cl.ANCHOR_PAIRS, 3, False, False, id="only the water pairs pass"),
+    pytest.param((5.31,), cl.ANCHOR_PAIRS, 1, False, False, id="pairs are missing"),
+    pytest.param((9.98, 8.13, 8.33, 2.60), cl.ANCHOR_PAIRS, 1, True, False, id="dehp table on dep pairs"),
+    pytest.param((7.18, 5.04, 4.61, 2.14), cl.ANCHOR_PAIRS, 1, True, False, id="bbp table on dep pairs"),
+    pytest.param((5.31, 3.79, 3.36, 1.45), cl.DBP_ANCHOR_PAIRS, 2, True, False, id="dep numbers on dbp pairs"),
+    pytest.param((7.05, 5.17, 4.98, 2.18), cl.DBP_ANCHOR_PAIRS, 4, True, True, id="dbp table"),
+    pytest.param((7.61, 5.88, 5.64, 1.92), cl.DBP_ANCHOR_PAIRS, 4, True, True, id="measured dbp"),
+    pytest.param((7.18, 5.04, 4.61, 2.14), cl.BBP_ANCHOR_PAIRS, 4, True, True, id="bbp table"),
+    pytest.param((8.06, 6.30, 5.94, 1.92), cl.BBP_ANCHOR_PAIRS, 4, True, True, id="measured bbp"),
+    pytest.param((9.98, 8.13, 8.33, 2.60), cl.DEHP_ANCHOR_PAIRS, 4, True, True, id="dehp table"),
+    # The recorded fail: the three water pairs miss by about 2.1. Do not widen the tolerance to make it pass.
+    pytest.param((12.11, 10.20, 10.34, 2.73), cl.DEHP_ANCHOR_PAIRS, 1, True, False, id="measured dehp"),
+    pytest.param((8.06, 6.30, 5.94, 1.92), cl.DEHP_ANCHOR_PAIRS, 1, True, False, id="measured bbp on dehp pairs"),
+])
+def test_a_molecule_is_accepted_on_its_own_anchor_pairs_only(deltas, pairs, n_passing, water_free_passes, accept):
+    result = cl.evaluate_anchor_pairs(dict(zip(_ANCHORS, deltas)), pairs=pairs)
+    assert (result["n_passing"], result["water_free_passes"]) == (n_passing, water_free_passes)
+    assert bool(result["accept"]) is accept
     assert result["tolerance"] == 1.5
-    assert not result["accept"]
-
-
-def test_measured_bbp_stage1_numbers_do_not_pass_the_dehp_accept():
-    """L2's recorded Δ are not L3's accept surface."""
-    result = cl.evaluate_anchor_pairs(
-        {
-            "dichloromethane-water": 8.06, "cyclohexanol-water": 6.30,
-            "hexane-water": 5.94, "dichloromethane-methanol": 1.92,
-        },
-        pairs=cl.DEHP_ANCHOR_PAIRS,
-    )
-    assert not result["accept"]
-
-
-@pytest.mark.parametrize(
-    ('value', 'value_2', 'value_3', 'value_4'),
-    [
-        pytest.param(9.98, 8.13, 8.33, 2.6, id='dehp'),
-        pytest.param(7.18, 5.04, 4.61, 2.14, id='bbp'),
-    ],
-)
-def test_table_deltas_do_not_pass_the_dep_accept(value, value_2, value_3, value_4):
-    result = cl.evaluate_anchor_pairs(
-        {
-            "dichloromethane-water": value, "cyclohexanol-water": value_2,
-            "hexane-water": value_3, "dichloromethane-methanol": value_4,
-        },
-    )
-    assert not result["accept"]
 
 
 def test_chloroform_exclusion_is_recorded_with_a_mechanism():
@@ -1601,108 +1516,19 @@ def test_real_cosmo_geometry_comes_out_in_angstrom():
 
 
 @pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_identity_of_the_real_dep_file_binds_to_the_expected_inchikey(tmp_path):
-    found = cl.verify_identity(
-        COSMOBASE / "diethylphthalate_c0.cosmo", cl.DEP_INCHIKEY, scratch=tmp_path
-    )
-    assert found == cl.DEP_INCHIKEY
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_identity_check_rejects_a_molecule_that_is_not_the_target(tmp_path):
-    """The must-refuse side. A check with no failing input has not been tested."""
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "diethylphthalate_c0.cosmo",
-            _TEREPHTHALATES["DEP"][1],
-            scratch=tmp_path,
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_identity_of_the_real_dbp_file_binds_to_the_expected_inchikey(tmp_path):
-    found = cl.verify_identity(
-        COSMOBASE / "dibutylphthalate_c0.cosmo", cl.DBP_INCHIKEY, scratch=tmp_path
-    )
-    assert found == cl.DBP_INCHIKEY
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_dbp_identity_refuses_the_terephthalate_decoy(tmp_path):
-    """Must-refuse: formula-colliding 1,4-isomer key is not this structure."""
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "dibutylphthalate_c0.cosmo",
-            _TEREPHTHALATES["DBP"][1],
-            scratch=tmp_path,
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_dbp_file_is_not_dep(tmp_path):
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "dibutylphthalate_c0.cosmo", cl.DEP_INCHIKEY, scratch=tmp_path
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_identity_of_the_real_bbp_file_binds_to_the_expected_inchikey(tmp_path):
-    found = cl.verify_identity(
-        COSMOBASE / "butylbenzylphthalate_c0.cosmo", cl.BBP_INCHIKEY, scratch=tmp_path
-    )
-    assert found == cl.BBP_INCHIKEY
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_bbp_identity_refuses_the_terephthalate_decoy(tmp_path):
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "butylbenzylphthalate_c0.cosmo",
-            _TEREPHTHALATES["BBP"][1],
-            scratch=tmp_path,
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_bbp_file_is_not_dbp_or_dep(tmp_path):
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "butylbenzylphthalate_c0.cosmo", cl.DBP_INCHIKEY, scratch=tmp_path
-        )
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "butylbenzylphthalate_c0.cosmo", cl.DEP_INCHIKEY, scratch=tmp_path
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_identity_of_the_real_dehp_file_binds_to_the_perceived_stereo_key(tmp_path):
-    found = cl.verify_identity(
-        COSMOBASE / "di-2-ethylhexylphthalate_c0.cosmo", cl.DEHP_INCHIKEY, scratch=tmp_path
-    )
-    assert found == cl.DEHP_INCHIKEY
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_dehp_file_refuses_the_nostereo_catalog_key(tmp_path):
-    """The local file is a specified stereoisomer, not the racemic catalog key."""
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "di-2-ethylhexylphthalate_c0.cosmo",
-            "BJQHLKABXJIVAM-UHFFFAOYSA-N",
-            scratch=tmp_path,
-        )
-
-
-@pytest.mark.skipif(not (HAS_COSMOBASE and HAS_OBABEL), reason="needs COSMObase and obabel")
-def test_dehp_identity_refuses_the_terephthalate_decoy(tmp_path):
-    with pytest.raises(cl.CosmoIdentityError):
-        cl.verify_identity(
-            COSMOBASE / "di-2-ethylhexylphthalate_c0.cosmo",
-            _TEREPHTHALATES["DEHP"][1],
-            scratch=tmp_path,
-        )
+@pytest.mark.parametrize("stem, inchikey, others", [
+    ("diethylphthalate", cl.DEP_INCHIKEY, [_TEREPHTHALATES["DEP"][1]]),
+    ("dibutylphthalate", cl.DBP_INCHIKEY, [_TEREPHTHALATES["DBP"][1], cl.DEP_INCHIKEY]),
+    ("butylbenzylphthalate", cl.BBP_INCHIKEY, [_TEREPHTHALATES["BBP"][1], cl.DBP_INCHIKEY, cl.DEP_INCHIKEY]),
+    # The file holds one stereoisomer, so it is not the catalog's key without stereochemistry either.
+    ("di-2-ethylhexylphthalate", cl.DEHP_INCHIKEY, [_TEREPHTHALATES["DEHP"][1], "BJQHLKABXJIVAM-UHFFFAOYSA-N"]),
+])
+def test_a_real_phthalate_file_is_that_molecule_and_no_other(stem, inchikey, others, tmp_path):
+    path = COSMOBASE / f"{stem}_c0.cosmo"
+    assert cl.verify_identity(path, inchikey, scratch=tmp_path) == inchikey
+    for other in others:
+        with pytest.raises(cl.CosmoIdentityError):
+            cl.verify_identity(path, other, scratch=tmp_path)
 
 
 @pytest.mark.skipif(not ARTIFACTS.is_dir(), reason="rescued ORCA artifacts not present")
@@ -1719,38 +1545,18 @@ def test_a_smiles_that_does_not_parse_is_refused_by_name():
         cl.generate_conformers("not_a_smiles", n_embed=2)
 
 
-def test_conformer_generation_produces_distinct_geometries_of_one_molecule():
-    pytest.importorskip("rdkit")
-    confs = cl.generate_conformers(cl.DEP_SMILES, n_embed=40, seed=12345)
-    assert len(confs) >= 2
-    assert all(len(atoms) == 30 for atoms, _ in confs)
-    energies = [e for _, e in confs]
-    assert energies == sorted(energies), "returned lowest-energy first"
-    assert energies[0] == pytest.approx(0.0)
-
-
-def test_dbp_conformer_generation_is_one_molecule_of_42_atoms():
-    pytest.importorskip("rdkit")
-    confs = cl.generate_conformers(cl.DBP_SMILES, n_embed=20, seed=12345)
-    assert len(confs) >= 1
-    assert all(len(atoms) == 42 for atoms, _ in confs)
-    assert confs[0][1] == pytest.approx(0.0)
-
-
-def test_bbp_conformer_generation_is_one_molecule_of_43_atoms():
-    pytest.importorskip("rdkit")
-    confs = cl.generate_conformers(cl.BBP_SMILES, n_embed=20, seed=12345)
-    assert len(confs) >= 1
-    assert all(len(atoms) == 43 for atoms, _ in confs)
-    assert confs[0][1] == pytest.approx(0.0)
-
-
-def test_dehp_conformer_generation_is_one_molecule_of_66_atoms():
-    pytest.importorskip("rdkit")
-    confs = cl.generate_conformers(cl.DEHP_SMILES, n_embed=20, seed=12345)
-    assert len(confs) >= 1
-    assert all(len(atoms) == 66 for atoms, _ in confs)
-    assert confs[0][1] == pytest.approx(0.0)
+@pytest.mark.parametrize("smiles, n_embed, at_least, n_atoms", [
+    pytest.param(cl.DEP_SMILES, 40, 2, 30, id="dep"),
+    pytest.param(cl.DBP_SMILES, 20, 1, 42, id="dbp"),
+    pytest.param(cl.BBP_SMILES, 20, 1, 43, id="bbp"),
+    pytest.param(cl.DEHP_SMILES, 20, 1, 66, id="dehp"),
+])
+def test_conformers_are_geometries_of_one_molecule_lowest_energy_first(smiles, n_embed, at_least, n_atoms):
+    conformers = cl.generate_conformers(smiles, n_embed=n_embed, seed=12345)
+    assert len(conformers) >= at_least
+    assert {len(atoms) for atoms, _energy in conformers} == {n_atoms}
+    energies = [energy for _atoms, energy in conformers]
+    assert energies == sorted(energies) and energies[0] == pytest.approx(0.0)
 
 
 def test_tea_separation_contaminants_do_not_import_cosmo_logp():
@@ -2249,18 +2055,25 @@ def test_batch_absolute_refuses_each_line_without_aborting(tmp_path):
     assert payload["dft_ran"] is False
 
 
-def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
-    from dissolve import contaminants
-    from dissolve.contracts import parse_tool_result
+_DEP = "diethyl phthalate (DEP)"
+_OVERLAY = {"solvent_key": "xylene", "delta_logd": 1.25, "reference": "water", "field_origin": cl.FIELD_ORIGIN_COMPUTED,
+            "inchikey": cl.DEP_INCHIKEY}  # the workbook has no logD in xylene
 
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "toluene")
-    contaminant = row["contaminants"][0]
+
+def _leaching_row(solvent, contaminants=(_DEP,), computed_deltas=None):
+    """The leaching screen's row of one solvent, its contaminants by name, and the whole answer."""
+    requested = contaminants if isinstance(contaminants, str) else list(contaminants)
+    payload = _data(contaminant_workbook.screen_contaminant_leaching(
+        "LDPE", requested, solvents=[solvent], computed_deltas=computed_deltas))
+    (row,) = [item for item in payload["candidate_solvents"] if item["solvent"] == solvent]
+    return row, {item["contaminant"]: item for item in row["contaminants"]}, payload
+
+
+def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
+    _row, by_name, _payload = _leaching_row("toluene")
+    contaminant = by_name[_DEP]
     assert contaminant["logd"] is not None
-    assert contaminant["field_origin"] == cl.FIELD_ORIGIN_TABULATED
-    assert contaminant["field_origin"] != cl.FIELD_ORIGIN_COMPUTED
+    assert contaminant["field_origin"] == cl.FIELD_ORIGIN_TABULATED != cl.FIELD_ORIGIN_COMPUTED
     assert contaminant["tabulated_logd"] == contaminant["logd"]
     assert contaminant["computed_delta_logd"] is None
     with pytest.raises(duckdb.InvalidInputException, match="read-only"):
@@ -2268,173 +2081,49 @@ def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
 
 
 def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulated():
-    from dissolve.contracts import parse_tool_result
-
-    overlay = [{
-        "solvent_key": "toluene",
-        "delta_logd": 9.99,
-        "reference": "water",
-        "field_origin": cl.FIELD_ORIGIN_TABULATED,
-        "inchikey": cl.DEP_INCHIKEY,
-    }]
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
-        computed_deltas=overlay,
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "toluene")
-    contaminant = row["contaminants"][0]
+    _row, by_name, _payload = _leaching_row("toluene", computed_deltas=[
+        {**_OVERLAY, "solvent_key": "toluene", "delta_logd": 9.99, "field_origin": cl.FIELD_ORIGIN_TABULATED}])
+    contaminant = by_name[_DEP]
     assert contaminant["field_origin"] == cl.FIELD_ORIGIN_TABULATED
-    assert contaminant["logd"] == contaminant["tabulated_logd"]
-    assert contaminant["logd"] != pytest.approx(9.99)
+    assert contaminant["logd"] == contaminant["tabulated_logd"] != pytest.approx(9.99)
     assert contaminant["computed_delta_logd"] == pytest.approx(9.99)
     assert contaminant["computed_field_origin"] == cl.FIELD_ORIGIN_COMPUTED
-    assert contaminant["computed_field_origin"] != cl.FIELD_ORIGIN_TABULATED
     assert contaminant["computed_reference"] == "water"
 
 
 def test_leaching_uses_computed_delta_when_table_logd_is_missing():
-    from dissolve.contracts import parse_tool_result
-
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "query": "xylene",
-            "delta_logd": 1.25,
-            "reference": "water",
-            "field_origin": cl.FIELD_ORIGIN_COMPUTED,
-            "inchikey": cl.DEP_INCHIKEY,
-        }],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "xylene")
-    contaminant = row["contaminants"][0]
+    row, by_name, payload = _leaching_row("xylene", computed_deltas=[{**_OVERLAY, "query": "xylene"}])
+    contaminant = by_name[_DEP]
     assert contaminant["tabulated_logd"] is None
-    assert contaminant["logd"] == pytest.approx(1.25)
-    assert contaminant["field_origin"] == cl.FIELD_ORIGIN_COMPUTED
-    assert contaminant["computed_delta_logd"] == pytest.approx(1.25)
-    assert contaminant["computed_field_origin"] == cl.FIELD_ORIGIN_COMPUTED
+    assert contaminant["logd"] == contaminant["computed_delta_logd"] == pytest.approx(1.25)
+    assert contaminant["field_origin"] == contaminant["computed_field_origin"] == cl.FIELD_ORIGIN_COMPUTED
     assert row["contaminant_logd_pass"] is True
     assert any("field_origin=computed" in warning for warning in payload["warnings"])
-    assert "o-xylene" not in str(payload).split("xylene")[0]
 
 
-def test_leaching_overlay_does_not_inform_a_different_contaminant():
-    from dissolve.contracts import parse_tool_result
-
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE",
-        ["diethyl phthalate (DEP)", "di-n-butyl phthalate (DBP)"],
-        solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "delta_logd": 1.25,
-            "reference": "water",
-            "field_origin": cl.FIELD_ORIGIN_COMPUTED,
-            "inchikey": cl.DEP_INCHIKEY,
-        }],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "xylene")
-    by_name = {item["contaminant"]: item for item in row["contaminants"]}
-    dep = by_name["diethyl phthalate (DEP)"]
-    dbp = by_name["di-n-butyl phthalate (DBP)"]
-    assert dep["tabulated_logd"] is None
-    assert dep["logd"] == pytest.approx(1.25)
-    assert dep["field_origin"] == cl.FIELD_ORIGIN_COMPUTED
-    assert dbp["tabulated_logd"] is None
-    assert dbp["logd"] is None
-    assert dbp["field_origin"] is None
-    assert dbp["computed_delta_logd"] is None
-    assert "o-xylene" not in str(payload).split("xylene")[0]
+@pytest.mark.parametrize("requested", [(_DEP, "di-n-butyl phthalate (DBP)"), "phthalates"])
+def test_leaching_overlay_does_not_inform_a_different_contaminant(requested):
+    _row, by_name, _payload = _leaching_row("xylene", requested, computed_deltas=[_OVERLAY])
+    dep = by_name.pop(_DEP)
+    assert (dep["tabulated_logd"], dep["logd"], dep["field_origin"]) == (None, 1.25, cl.FIELD_ORIGIN_COMPUTED)
+    assert "di-n-butyl phthalate (DBP)" in by_name
+    for other in by_name.values():
+        assert other["tabulated_logd"] is other["logd"] is None
+        assert other["field_origin"] is other["computed_delta_logd"] is None
 
 
-def test_leaching_family_expansion_does_not_share_one_overlay():
-    from dissolve.contracts import parse_tool_result
-
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", "phthalates", solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "delta_logd": 1.25,
-            "field_origin": cl.FIELD_ORIGIN_COMPUTED,
-            "inchikey": cl.DEP_INCHIKEY,
-        }],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "xylene")
-    by_name = {item["contaminant"]: item for item in row["contaminants"]}
-    assert len(by_name) > 1
-    assert by_name["diethyl phthalate (DEP)"]["logd"] == pytest.approx(1.25)
-    assert by_name["diethyl phthalate (DEP)"]["field_origin"] == cl.FIELD_ORIGIN_COMPUTED
-    others = [
-        item for name, item in by_name.items() if name != "diethyl phthalate (DEP)"
-    ]
-    assert others
-    assert all(item["logd"] is None for item in others)
-    assert all(item.get("computed_delta_logd") is None for item in others)
-
-
-def test_leaching_unstamped_overlay_and_bare_map_do_not_inform():
-    from dissolve.contracts import parse_tool_result
-
-    unstamped = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "delta_logd": 1.25,
-            "inchikey": cl.DEP_INCHIKEY,
-        }],
-    ))["data"]
-    row = next(item for item in unstamped["candidate_solvents"] if item["solvent"] == "xylene")
-    contaminant = row["contaminants"][0]
-    assert contaminant["logd"] is None
-    assert contaminant["field_origin"] is None
-
-    bare = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
-        computed_deltas={"xylene": 1.25},
-    ))["data"]
-    row = next(item for item in bare["candidate_solvents"] if item["solvent"] == "xylene")
-    contaminant = row["contaminants"][0]
-    assert contaminant["logd"] is None
-    assert contaminant["field_origin"] is None
-
-
-def test_leaching_tabulated_stamp_does_not_fill_a_missing_table_cell():
-    from dissolve.contracts import parse_tool_result
-
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "delta_logd": 1.25,
-            "field_origin": cl.FIELD_ORIGIN_TABULATED,
-            "inchikey": cl.DEP_INCHIKEY,
-        }],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "xylene")
-    contaminant = row["contaminants"][0]
-    assert contaminant["tabulated_logd"] is None
-    assert contaminant["logd"] is None
-    assert contaminant["field_origin"] is None
-    assert contaminant["computed_delta_logd"] == pytest.approx(1.25)
-    assert contaminant["computed_field_origin"] == cl.FIELD_ORIGIN_COMPUTED
-
-
-def test_leaching_overlay_without_identity_does_not_inform():
-    from dissolve.contracts import parse_tool_result
-
-    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
-        "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
-        computed_deltas=[{
-            "solvent_key": "xylene",
-            "delta_logd": 1.25,
-            "field_origin": cl.FIELD_ORIGIN_COMPUTED,
-        }],
-    ))["data"]
-    row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "xylene")
-    contaminant = row["contaminants"][0]
-    assert contaminant["logd"] is None
-    assert contaminant["field_origin"] is None
-    assert contaminant["computed_delta_logd"] is None
+@pytest.mark.parametrize("overlay, shown", [
+    pytest.param([{**_OVERLAY, "field_origin": cl.FIELD_ORIGIN_TABULATED}], (1.25, cl.FIELD_ORIGIN_COMPUTED), id="stamped tabulated"),
+    pytest.param([{key: _OVERLAY[key] for key in ("solvent_key", "delta_logd", "inchikey")}], None, id="without an origin"),
+    pytest.param({"xylene": 1.25}, None, id="a bare map"),
+    pytest.param([{key: _OVERLAY[key] for key in ("solvent_key", "delta_logd", "field_origin")}], (None, None), id="without a molecule"),
+])
+def test_a_missing_table_cell_is_filled_only_by_a_computed_value_of_that_molecule(overlay, shown):
+    _row, by_name, _payload = _leaching_row("xylene", computed_deltas=overlay)
+    contaminant = by_name[_DEP]
+    assert contaminant["tabulated_logd"] is contaminant["logd"] is contaminant["field_origin"] is None
+    if shown is not None:
+        assert (contaminant["computed_delta_logd"], contaminant["computed_field_origin"]) == shown
 
 
 # ------------------------------------------------------------- P-4b engine bridge
@@ -2753,70 +2442,65 @@ def test_p4c_dep_reuse_serves_held_orca_delta_without_new_dft(tmp_path):
     assert by_key["dichloromethane"]["parameterisation"] == "24a"
 
 
-def test_p4c_identity_changed_refuses_delta(tmp_path, obabel):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
+_METHANOL_XYZ = """6
+methanol
+C    0.000000    0.000000    0.000000
+O    1.400000    0.000000    0.000000
+H   -0.500000    0.900000    0.000000
+H   -0.500000   -0.900000    0.000000
+H    0.500000    0.000000    0.900000
+H    1.700000    0.400000    0.800000
+"""
 
+
+def _wrong_molecule_runner(surfaces: list[Path], by_geometry: bool):
+    """A calculation that writes the surfaces and ends as methanol: in its geometry, or by its own identity check."""
     def runner(ctx):
-        work = Path(ctx["work_dir"])
-        work.mkdir(parents=True, exist_ok=True)
-        xyz = work / "decoy.xyz"
-        xyz.write_text(
-            "6\nmethanol decoy\n"
-            "C    0.000000    0.000000    0.000000\n"
-            "O    1.400000    0.000000    0.000000\n"
-            "H   -0.500000    0.900000    0.000000\n"
-            "H   -0.500000   -0.900000    0.000000\n"
-            "H    0.500000    0.000000    0.900000\n"
-            "H    1.700000    0.400000    0.800000\n"
-        )
-        dest = Path(ctx["artifacts_dir"]) / f"{ctx['inchikey']}_cosmo.solute.orcacosmo"
-        dest.write_text("dummy-surface\n")
-        return {"orcacosmo": dest, "opt_xyz": xyz}
+        for path in surfaces:
+            path.write_text("dummy-surface\n")
+        if not by_geometry:
+            raise cl.CosmoIdentityError("identity_changed")
+        xyz = _touch(Path(ctx["work_dir"]) / "decoy.xyz", _METHANOL_XYZ)
+        return {"orcacosmo": surfaces[0], "opt_xyz": xyz}
+    return runner
 
-    record = cl.submit_solute_dft_job(
-        "CCO",
-        ["dichloromethane"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        ln_gamma=lambda *a, **k: 1.0,
-        runner=runner,
-        background=False,
-    )
-    assert record["status"] == "failed"
-    assert record["error_code"] == "identity_changed"
-    assert record.get("result") in (None, {})
-    dest = artifacts / f"{record['inchikey']}_cosmo.solute.orcacosmo"
-    assert not dest.is_file()
-    assert cl.orca_solute_cosmo_path(
-        record["inchikey"], artifacts_dir=artifacts,
-    ) is None
 
+def _assert_nothing_is_kept(submit, surfaces: list[Path], by_geometry: bool) -> dict:
+    """The job fails by name, its surfaces are gone, and the next job calculates anew. Returns the failed job."""
+    failed = submit(_wrong_molecule_runner(surfaces, by_geometry))
+    assert (failed["status"], failed["error_code"]) == ("failed", "identity_changed")
+    assert failed.get("result") in (None, {})
+    assert [path.name for path in surfaces if path.exists()] == []
     calls: list[object] = []
 
-    def refuse_reuse(ctx):
+    def calculates_anew(ctx):
         calls.append(ctx)
-        raise RuntimeError("failed-identity leftover must not bind the artifact store")
+        raise RuntimeError("the surface left behind must not be reused")
 
-    second = cl.submit_solute_dft_job(
-        "CCO",
-        ["dichloromethane"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        ln_gamma=lambda *a, **k: 1.0,
-        runner=refuse_reuse,
-        background=False,
-    )
-    assert calls, "second submit must not reuse a leftover surface"
-    assert second.get("reused") is not True
+    second = submit(calculates_anew)
+    assert calls, "the second job reused a surface of the wrong molecule"
+    assert second.get("reused") is not True and second["status"] == "failed"
     assert second.get("result") in (None, {})
-    if second.get("result"):
-        for row in second["result"].get("results") or []:
-            assert row.get("delta_logd") is None
+    return failed
+
+
+@pytest.mark.parametrize("smiles, inchikey, surface, by_geometry", [
+    ("CCO", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N_cosmo.solute.orcacosmo", True),
+    pytest.param(cl.DEP_SMILES, cl.DEP_INCHIKEY, "dep_cosmo.solute.orcacosmo", False, id="dep under its short name"),
+])
+def test_a_solute_surface_of_the_wrong_molecule_is_never_used(smiles, inchikey, surface, by_geometry, tmp_path, obabel):
+    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+    folders = {"artifacts_dir": artifacts, "solvents_dir": solvents, "ln_gamma": lambda *a, **k: 1.0}
+    (artifacts / surface).unlink(missing_ok=True)
+    failed = _assert_nothing_is_kept(
+        lambda runner: cl.submit_solute_dft_job(smiles, ["dichloromethane"], reference="water", jobs_dir=tmp_path / "jobs",
+                                                runner=runner, background=False, **folders),
+        [artifacts / surface], by_geometry)
+    assert failed["inchikey"] == inchikey
+    assert cl.orca_solute_cosmo_path(inchikey, artifacts_dir=artifacts) is None
+    if inchikey == cl.DEP_INCHIKEY:  # the licensed file still answers, under its own name
+        (row,) = cl.compute_delta_logd(smiles, ["dichloromethane"], **folders)["results"]
+        assert (row["route"], row["parameterisation"]) == (cl.COSMOBASE_ROUTE, "2002")
 
 
 @pytest.mark.parametrize("ending", ["leaves", "is killed"])
@@ -3075,204 +2759,23 @@ def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
     assert cl.resolve_solvent("toluene", **folders)["error_code"] == "solvent_not_available"
 
 
-def test_p4d_identity_changed_refuses_and_does_not_serve_delta(tmp_path, obabel):
+@pytest.mark.parametrize("surfaces, by_geometry", [
+    (["octanol_cosmo.solute.orcacosmo", "octanol_cosmo.solvent.orcacosmo"], True),
+    (["octanol_cosmo.solvent.orcacosmo"], False),
+])
+def test_a_solvent_surface_of_the_wrong_molecule_is_never_used(surfaces, by_geometry, tmp_path, obabel):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
-
-    def runner(ctx):
-        work = Path(ctx["work_dir"])
-        work.mkdir(parents=True, exist_ok=True)
-        xyz = work / "decoy.xyz"
-        xyz.write_text(
-            "6\nmethanol decoy\n"
-            "C    0.000000    0.000000    0.000000\n"
-            "O    1.400000    0.000000    0.000000\n"
-            "H   -0.500000    0.900000    0.000000\n"
-            "H   -0.500000   -0.900000    0.000000\n"
-            "H    0.500000    0.000000    0.900000\n"
-            "H    1.700000    0.400000    0.800000\n"
-        )
-        dest = Path(ctx["artifacts_dir"]) / "octanol_cosmo.solute.orcacosmo"
-        dest.write_text("dummy-surface\n")
-        (Path(ctx["artifacts_dir"]) / "octanol_cosmo.solvent.orcacosmo").write_text(
-            "dummy-solvent-surface\n"
-        )
-        return {"orcacosmo": dest, "opt_xyz": xyz}
-
-    record = cl.submit_solvent_dft_job(
-        "1-octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=runner,
-        background=False,
-    )
-    assert record["status"] == "failed"
-    assert record["error_code"] == "identity_changed"
-    assert record.get("result") in (None, {})
-    leftover = artifacts / "octanol_cosmo.solute.orcacosmo"
-    assert not leftover.is_file()
-    assert not (artifacts / "octanol_cosmo.solvent.orcacosmo").is_file()
-    assert cl.orca_solvent_cosmo_path(
-        "1-octanol", artifacts_dir=artifacts,
-    ) is None
-
-    calls: list[object] = []
-
-    def refuse_reuse(ctx):
-        calls.append(ctx)
-        raise RuntimeError("failed-identity leftover must not bind the solvent library")
-
-    second = cl.submit_solvent_dft_job(
-        "1-octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=refuse_reuse,
-        background=False,
-    )
-    assert calls, "second submit must not reuse a leftover 1-octanol surface"
-    assert second.get("reused") is not True
-    assert second.get("status") != "done"
-    assert second.get("error_code") == "solvent_dft_failed"
-    still_2002 = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["1-octanol"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
-    row = still_2002["results"][0]
-    assert row["route"] == cl.COSMOBASE_ROUTE
-    assert row["parameterisation"] == "2002"
-    assert row["parameterisation"] != "24a"
-    sanity = cl.octanol_water_sanity(
-        cl.DEP_SMILES, 0.0,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
-    assert sanity["success"] is False
-    assert sanity["error_code"] == "octanol_orca_unavailable"
-    assert sanity.get("parameterisation") != "24a"
-    assert sanity.get("parameterisation") != cl.ORCA_PARAMETERISATION
-
-
-def test_identity_changed_discards_solvent_lookup_alias_leftover(tmp_path):
-    """Lookup-alias leftover after identity_changed must not bind as ORCA 24a."""
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
-    alias = artifacts / "octanol_cosmo.solvent.orcacosmo"
-
-    def plant_alias_then_refuse(ctx):
-        Path(ctx["artifacts_dir"]).mkdir(parents=True, exist_ok=True)
-        alias.write_text("dummy-lookup-alias\n")
-        raise cl.CosmoIdentityError("identity_changed")
-
-    record = cl.submit_solvent_dft_job(
-        "1-octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=plant_alias_then_refuse,
-        background=False,
-    )
-    assert record["status"] == "failed"
-    assert record["error_code"] == "identity_changed"
-    assert not alias.is_file()
-    assert not (artifacts / "octanol_cosmo.solute.orcacosmo").is_file()
+    folders = {"artifacts_dir": artifacts, "solvents_dir": solvents, "ln_gamma": lambda *a, **k: 0.5}
+    _assert_nothing_is_kept(
+        lambda runner: cl.submit_solvent_dft_job("1-octanol", jobs_dir=tmp_path / "jobs", artifacts_dir=artifacts,
+                                                 runner=runner, background=False),
+        [artifacts / name for name in surfaces], by_geometry)
     assert cl.orca_solvent_cosmo_path("1-octanol", artifacts_dir=artifacts) is None
-
-    calls: list[object] = []
-
-    def never_runner(ctx):
-        calls.append(ctx)
-        raise RuntimeError("lookup-alias leftover must not bind as 24a reuse")
-
-    second = cl.submit_solvent_dft_job(
-        "1-octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=never_runner,
-        background=False,
-    )
-    assert calls, "second submit must not reuse a lookup-alias leftover"
-    assert second.get("reused") is not True
-    assert second.get("status") != "done"
-    assert second.get("error_code") == "solvent_dft_failed"
-    still_2002 = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["1-octanol"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
-    row = still_2002["results"][0]
-    assert row["route"] == cl.COSMOBASE_ROUTE
-    assert row["parameterisation"] == "2002"
-    assert row["parameterisation"] != "24a"
-    sanity = cl.octanol_water_sanity(
-        cl.DEP_SMILES, 0.0,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
-    assert sanity["success"] is False
-    assert sanity["error_code"] == "octanol_orca_unavailable"
-    assert sanity.get("parameterisation") != "24a"
-    assert sanity.get("route") != cl.ORCA_ROUTE
-
-
-def test_identity_changed_discards_solute_stem_alias_leftover(tmp_path):
-    """Stage-1 stem alias leftover after identity_changed must not bind as reuse."""
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    (artifacts / "dep_cosmo.solute.orcacosmo").unlink()
-    jobs = tmp_path / "jobs"
-    stem_alias = artifacts / "dep_cosmo.solute.orcacosmo"
-
-    def plant_stem_then_refuse(ctx):
-        Path(ctx["artifacts_dir"]).mkdir(parents=True, exist_ok=True)
-        stem_alias.write_text("dummy-stem-alias\n")
-        raise cl.CosmoIdentityError("identity_changed")
-
-    record = cl.submit_solute_dft_job(
-        cl.DEP_SMILES,
-        ["dichloromethane"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        ln_gamma=lambda *a, **k: 1.0,
-        runner=plant_stem_then_refuse,
-        background=False,
-    )
-    assert record["status"] == "failed"
-    assert record["error_code"] == "identity_changed"
-    assert not stem_alias.is_file()
-    assert not (
-        artifacts / f"{cl.DEP_INCHIKEY}_cosmo.solute.orcacosmo"
-    ).is_file()
-    assert cl.orca_solute_cosmo_path(
-        cl.DEP_INCHIKEY, artifacts_dir=artifacts,
-    ) is None
-
-    calls: list[object] = []
-
-    def never_runner(ctx):
-        calls.append(ctx)
-        raise RuntimeError("solute stem-alias leftover must not bind as 24a reuse")
-
-    second = cl.submit_solute_dft_job(
-        cl.DEP_SMILES,
-        ["dichloromethane"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        ln_gamma=lambda *a, **k: 1.0,
-        runner=never_runner,
-        background=False,
-    )
-    assert calls, "second submit must not reuse a solute stem-alias leftover"
-    assert second.get("reused") is not True
-    assert second.get("status") != "done"
-    still_2002 = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 1.0,
-    )
-    row = still_2002["results"][0]
-    assert row["route"] == cl.COSMOBASE_ROUTE
-    assert row["parameterisation"] == "2002"
-    assert row["parameterisation"] != "24a"
+    (row,) = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], **folders)["results"]
+    assert (row["route"], row["parameterisation"]) == (cl.COSMOBASE_ROUTE, "2002")
+    sanity = cl.octanol_water_sanity(cl.DEP_SMILES, 0.0, **folders)
+    assert sanity["success"] is False and sanity["error_code"] == "octanol_orca_unavailable"
+    assert sanity.get("parameterisation") != cl.ORCA_PARAMETERISATION and sanity.get("route") != cl.ORCA_ROUTE
 
 
 def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path, held_files_only):
@@ -3388,9 +2891,6 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
 _PAIR_CAMPAIGN = tea_ranking.SHIPPED_CAMPAIGN / "run_definition.json"
 
 
-_SECONDS_PER_PAIR = 6991.363639038995 / 462
-
-
 def _minimal_v2(**overrides):
     definition = {
         "schema": tea_ranking.CAMPAIGN_DEFINITION_SCHEMA_V2,
@@ -3445,45 +2945,11 @@ def test_pair_campaign_projects_and_is_not_incomplete():
     assert twelve <= set(roles)
 
 
-def test_sixty_fifteen_c2_is_exactly_three_held_mismatches():
-    run = json.loads(_PAIR_CAMPAIGN.read_text(encoding="utf-8"))
-    projected = tea_ranking.project_campaign_basis_v1(run)
-    result = tea_ranking.held_field_mismatches(
-        projected,
-        {
-            "target_mass_percent": 60.0,
-            "processing_capacity_mt_per_yr": 15_000.0,
-            "energy_case": "C2",
-        },
-        seconds_per_pair=_SECONDS_PER_PAIR,
-    )
-    assert result["error_code"] == "campaign_basis_mismatch"
-    fields = [row["field"] for row in result["mismatches"]]
-    assert fields == [
-        "target_mass_percent",
-        "processing_capacity_mt_per_yr",
-        "energy_case",
-    ]
-    by_field = {row["field"]: row for row in result["mismatches"]}
-    assert by_field["target_mass_percent"]["campaign_value"] == pytest.approx(55)
-    assert by_field["target_mass_percent"]["requested_value"] == pytest.approx(60)
-    assert by_field["processing_capacity_mt_per_yr"]["campaign_value"] == pytest.approx(
-        20_000
-    )
-    assert by_field["energy_case"]["campaign_value"] == "C1"
-    assert by_field["energy_case"]["requested_value"] == "C2"
-    assert "burn_leftover_plastic" not in fields
-    quote = result["live_rerun_quote"]
-    assert quote["n_pairs"] == 462
-    assert quote["estimated_wall_seconds"] == pytest.approx(6991.363639038995)
-
-
 def test_burn_true_is_switch_mismatch_not_a_ranking():
     projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"burn_leftover_plastic": True},
-    )
+    result = tea_ranking.held_field_mismatches(projected, {"burn_leftover_plastic": True}, seconds_per_pair=7.0)
     assert result["error_code"] == "campaign_basis_mismatch"
+    assert result["live_rerun_quote"] == {"n_pairs": 2, "seconds_per_pair": 7.0, "estimated_wall_seconds": 14.0}
     assert result["mismatches"] == [
         {
             "field": "burn_leftover_plastic",
@@ -3494,157 +2960,56 @@ def test_burn_true_is_switch_mismatch_not_a_ranking():
     ]
 
 
-@pytest.mark.parametrize(
-    ('value', 'key', 'value_2', 'value_3', 'value_4'),
-    [
-        pytest.param('irr', 'irr', 0.15, 0.1, 0.15, id='irr'),
-        pytest.param('income_tax', 'income_tax', 0.3, 0.21, 0.3, id='income_tax'),
-        pytest.param('operating_days', 'operating_days', 300.0, 350.4, 300.0, id='operating_days'),
-        pytest.param('labor_burden', 'labor_burden', 0.5, 0.9, 0.5, id='labor_burden'),
-        pytest.param('finance_interest', 'finance_interest', 0.12, 0.08, 0.12, id='finance_interest'),
-        pytest.param('finance_years', 'finance_years', 15, 10, 15, id='finance_years'),
-        pytest.param('finance_fraction', 'finance_fraction', 0.4, 0.0, 0.4, id='finance_fraction'),
-        pytest.param('startup_months', 'startup_months', 6, 3, 6, id='startup_months'),
-        pytest.param('startup_FOCfrac', 'startup_FOCfrac', 0.5, 1, 0.5, id='startup_FOCfrac'),
-        pytest.param('startup_VOCfrac', 'startup_VOCfrac', 0.5, 0.75, 0.5, id='startup_VOCfrac'),
-        pytest.param('startup_salesfrac', 'startup_salesfrac', 0.8, 0.5, 0.8, id='startup_salesfrac'),
-        pytest.param('WC_over_FCI', 'WC_over_FCI', 0.1, 0.05, 0.1, id='wc_over_fci'),
-        pytest.param('warehouse', 'warehouse', 0.08, 0.04, 0.08, id='warehouse'),
-        pytest.param('site_development', 'site_development', 0.18, 0.09, 0.18, id='site_development'),
-        pytest.param('additional_piping', 'additional_piping', 0.09, 0.045, 0.09, id='additional_piping'),
-        pytest.param('proratable_costs', 'proratable_costs', 0.2, 0.1, 0.2, id='proratable_costs'),
-        pytest.param('field_expenses', 'field_expenses', 0.2, 0.1, 0.2, id='field_expenses'),
-        pytest.param('construction', 'construction', 0.4, 0.2, 0.4, id='construction'),
-        pytest.param('contingency', 'contingency', 0.8, 0.4, 0.8, id='contingency'),
-        pytest.param('other_indirect_costs', 'other_indirect_costs', 0.2, 0.1, 0.2, id='other_indirect_costs'),
-        pytest.param('property_insurance', 'property_insurance', 0.014, 0.007, 0.014, id='property_insurance'),
-        pytest.param('maintenance', 'maintenance', 0.06, 0.03, 0.06, id='maintenance'),
-    ],
-)
-def test_override_is_coefficient_mismatch(value, key, value_2, value_3, value_4):
+@pytest.mark.parametrize("field, held, asked", [
+    ("irr", 0.1, 0.15),
+    ("income_tax", 0.21, 0.3),
+    ("operating_days", 350.4, 300.0),
+    ("labor_burden", 0.9, 0.5),
+    ("finance_interest", 0.08, 0.12),
+    ("finance_years", 10, 15),
+    ("finance_fraction", 0.0, 0.4),
+    ("startup_months", 3, 6),
+    ("startup_FOCfrac", 1, 0.5),
+    ("startup_VOCfrac", 0.75, 0.5),
+    ("startup_salesfrac", 0.5, 0.8),
+    ("WC_over_FCI", 0.05, 0.1),
+    ("warehouse", 0.04, 0.08),
+    ("site_development", 0.09, 0.18),
+    ("additional_piping", 0.045, 0.09),
+    ("proratable_costs", 0.1, 0.2),
+    ("field_expenses", 0.1, 0.2),
+    ("construction", 0.2, 0.4),
+    ("contingency", 0.4, 0.8),
+    ("other_indirect_costs", 0.1, 0.2),
+    ("property_insurance", 0.007, 0.014),
+    ("maintenance", 0.03, 0.06),
+    ("lang_factor", None, 3.0),
+    ("depreciation", "MACRS7", "MACRS5"),
+    ("steam_power_depreciation", "MACRS20", "MACRS7"),
+    ("duration", [2025, 2055], [2025, 2045]),
+    ("construction_schedule", [0.08, 0.60, 0.32], [0.5, 0.5]),
+])
+def test_only_a_value_other_than_the_held_one_is_a_mismatch(field, held, asked):
     projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {key: value_2},
-    )
+    result = tea_ranking.held_field_mismatches(projected, {field: asked})
     assert result["error_code"] == "campaign_basis_mismatch"
-    row = result["mismatches"][0]
-    assert row["field"] == value
-    assert row["campaign_value"] == pytest.approx(value_3)
-    assert row["requested_value"] == pytest.approx(value_4)
+    (row,) = result["mismatches"]
+    assert row["field"] == field
+    assert row["campaign_value"] == pytest.approx(held)
+    assert row["requested_value"] == pytest.approx(asked)
+    same = tea_ranking.held_field_mismatches(projected, {field: held})
+    assert same["mismatches"] == [] and "error_code" not in same
 
 
-@pytest.mark.parametrize(
-    ('value', 'value_2', 'value_3', 'key', 'value_4'),
-    [
-        pytest.param('depreciation', 'MACRS7', 'MACRS5', 'depreciation', 'MACRS5', id='depreciation_override_is_coefficient_mismatch'),
-        pytest.param('steam_power_depreciation', 'MACRS20', 'MACRS7', 'steam_power_depreciation', 'MACRS7', id='steam_power'),
-    ],
-)
-def test_depreciation_override_is_coefficient_mismatch_2(value, value_2, value_3, key, value_4):
+@pytest.mark.parametrize("request_", [
+    pytest.param({"target_mass_percent": 55.0, "processing_capacity_mt_per_yr": 20_000.0, "energy_case": "C1",
+                  "burn_leftover_plastic": False, "irr": 0.10}, id="every held value"),
+    pytest.param({"target_polymer": "LDPE", "solvent": "Toluene"}, id="fields the campaign varies"),
+])
+def test_a_request_within_the_campaign_is_not_a_mismatch(request_):
     projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {key: value_4},
-    )
-    assert result["error_code"] == "campaign_basis_mismatch"
-    row = result["mismatches"][0]
-    assert row["field"] == value
-    assert row["campaign_value"] == value_2
-    assert row["requested_value"] == value_3
-
-
-@pytest.mark.parametrize(
-    ('key', 'value'),
-    [
-        pytest.param('depreciation', 'MACRS7', id='default_depreciation'),
-        pytest.param('steam_power_depreciation', 'MACRS20', id='default_steam_power_depreciation'),
-        pytest.param('lang_factor', None, id='none_lang_factor'),
-    ],
-)
-def test_matching_is_not_a_held_mismatch(key, value):
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {key: value},
-    )
-    assert result["mismatches"] == []
-    assert "error_code" not in result
-
-
-def test_duration_override_is_coefficient_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"duration": [2025, 2045]},
-    )
-    assert result["error_code"] == "campaign_basis_mismatch"
-    row = result["mismatches"][0]
-    assert row["field"] == "duration"
-    assert tuple(row["campaign_value"]) == (2025, 2055)
-    assert tuple(row["requested_value"]) == (2025, 2045)
-
-
-def test_matching_default_duration_is_not_a_held_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"duration": [2025, 2055]},
-    )
-    assert result["mismatches"] == []
-    assert "error_code" not in result
-
-
-def test_construction_schedule_override_is_coefficient_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"construction_schedule": [0.5, 0.5]},
-    )
-    assert result["error_code"] == "campaign_basis_mismatch"
-    row = result["mismatches"][0]
-    assert row["field"] == "construction_schedule"
-    assert tuple(row["campaign_value"]) == (0.08, 0.60, 0.32)
-    assert tuple(row["requested_value"]) == (0.5, 0.5)
-
-
-def test_matching_default_construction_schedule_is_not_a_held_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"construction_schedule": [0.08, 0.60, 0.32]},
-    )
-    assert result["mismatches"] == []
-    assert "error_code" not in result
-
-
-def test_lang_factor_override_is_coefficient_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"lang_factor": 3.0},
-    )
-    assert result["error_code"] == "campaign_basis_mismatch"
-    assert [row["field"] for row in result["mismatches"]] == ["lang_factor"]
-    row = result["mismatches"][0]
-    assert row["campaign_value"] is None
-    assert row["requested_value"] == pytest.approx(3.0)
-
-
-def test_polymer_only_is_not_a_held_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected, {"target_polymer": "LDPE", "solvent": "Toluene"},
-    )
-    assert result["mismatches"] == []
-    assert "error_code" not in result
-
-
-def test_matching_held_values_are_not_mismatch():
-    projected = tea_ranking.project_campaign_basis_v1(_minimal_v2())
-    result = tea_ranking.held_field_mismatches(
-        projected,
-        {
-            "target_mass_percent": 55.0,
-            "processing_capacity_mt_per_yr": 20_000.0,
-            "energy_case": "C1",
-            "burn_leftover_plastic": False,
-            "irr": 0.10,
-        },
-    )
-    assert result["mismatches"] == []
+    result = tea_ranking.held_field_mismatches(projected, request_)
+    assert result["mismatches"] == [] and "error_code" not in result
 
 
 def test_held_values_come_from_the_run_definition_not_a_constant():
@@ -3977,53 +3342,21 @@ def test_polymer_filter_dumps_matching_rows(monkeypatch, tmp_path):
     assert len(tea._records()) == 24
 
 
-def test_sixty_fifteen_c2_is_held_mismatch_not_a_ranking(monkeypatch, tmp_path):
+@pytest.mark.parametrize("request_", [
+    pytest.param({"process_config": {"target_mass_percent": 60.0, "processing_capacity_mt_per_yr": 15_000.0},
+                  "energy_cases": ["C2"]}, id="public names"),
+    pytest.param({"process_config": {"target_plastic_percent": 60.0, "processing_capacity": 15_000.0,
+                                     "energy_case": "C2"}}, id="the worker's names"),
+])
+def test_sixty_fifteen_c2_is_held_mismatch_not_a_ranking(request_, monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-        process_config={
-            "target_mass_percent": 60.0,
-            "processing_capacity_mt_per_yr": 15_000.0,
-        },
-        energy_cases=["C2"],
-    )
-    assert data["success"] is False
-    assert data["error_code"] == "campaign_basis_mismatch"
-    fields = [row["field"] for row in data["mismatches"]]
-    assert fields == [
-        "target_mass_percent",
-        "processing_capacity_mt_per_yr",
-        "energy_case",
-    ]
+    data = _lookup(monkeypatch, registry, source="campaign", campaign_fingerprint=_CANONICAL, **request_)
+    assert data["success"] is False and data["error_code"] == "campaign_basis_mismatch"
+    assert [(row["field"], row["campaign_value"], row["requested_value"]) for row in data["mismatches"]] == [
+        ("target_mass_percent", 55, 60), ("processing_capacity_mt_per_yr", 20_000, 15_000), ("energy_case", "C1", "C2")]
     assert data["n_held_mismatches"] == 3
-    quote = data["live_rerun_quote"]
-    assert quote["n_pairs"] == 462
-    assert quote["estimated_wall_seconds"] == pytest.approx(6991.363639038995)
-
-
-def test_worker_names_bind_on_consume(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-        process_config={
-            "target_plastic_percent": 60.0,
-            "processing_capacity": 15_000.0,
-            "energy_case": "C2",
-        },
-    )
-    assert data["error_code"] == "campaign_basis_mismatch"
-    fields = [row["field"] for row in data["mismatches"]]
-    assert fields == [
-        "target_mass_percent",
-        "processing_capacity_mt_per_yr",
-        "energy_case",
-    ]
+    assert data["live_rerun_quote"]["n_pairs"] == 462
+    assert data["live_rerun_quote"]["estimated_wall_seconds"] == pytest.approx(6991.363639038995)
 
 
 def test_burn_true_is_switch_mismatch_on_lookup(monkeypatch, tmp_path):
@@ -4911,29 +4244,34 @@ def test_the_benzothiazole_family_holds_the_ring_not_its_benzisothiazole_isomer(
     assert out["evaluated"] == _family_counts("Benzothiazoles")[0] >= 9 and out["unsupported_contaminants"] == []
 
 
-def test_family_builder_refuses_ambiguous_names_and_says_why_members_are_missing(tmp_path, monkeypatch):
-    """The family builder reads the PlastChem workbook's layout: section headers, then column names, then entries."""
+def _plastchem_workbook(path: Path, group: str, entries: list[tuple]) -> Path:
+    """A PlastChem workbook of these entries (ID, CAS, name, SMILES, InChIKey, molecular weight, the columns that hold
+    a 1). The family builder reads this layout: section headers, then column names, then entries."""
     openpyxl = pytest.importorskip("openpyxl")
-    asset = tmp_path / "asset.duckdb"
-    plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    columns = ["plastchem_ID", "cas", "pubchem_name", "isomeric_smiles", "canonical_smiles", "inchikey",
-               "molecular_weight", "inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures", "esters"]
-    entries = [  # the release computes AAAA-A and DDDD-D; the rest are PlastChem entries it lacks
-        (1, "111-11-1", "Alphaester", "CCOC(C)=O", None, "AAAA-A", 88, None, None, None, None, None, 1),
-        (4, "", "Deltaone", "CC(C)=O", None, "DDDD-D", 58, None, None, None, None, None, 1),
-        (9, "", "Thioester", "CCSC(C)=O", None, "SSSS-S", 104, None, None, None, None, None, 1),
-        (10, "", "Ester blend", None, None, None, None, None, None, 1, None, None, 1),
-        (11, "", "Not an ester", "CCO", None, "ZZZZ-Z", 46, None, None, None, None, None, None),
-    ]
+    flags = ["inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures", group]
     book = openpyxl.Workbook()
     sheet = book.active
     sheet.title = "Full database"
-    sheet.append(["Identifiers"] + [None] * (len(columns) - 1))
-    sheet.append(columns)
-    for entry in entries:
-        sheet.append(list(entry))
-    workbook = tmp_path / "plastchem.xlsx"
-    book.save(workbook)
+    sheet.append(["Identifiers"])
+    sheet.append(["plastchem_ID", "cas", "pubchem_name", "isomeric_smiles", "canonical_smiles", "inchikey",
+                  "molecular_weight", *flags])
+    for number, cas, name, smiles, inchikey, weight, flagged in entries:
+        sheet.append([number, cas, name, smiles, None, inchikey, weight, *(1 if flag in flagged else None for flag in flags)])
+    book.save(path)
+    return path
+
+
+def test_family_builder_refuses_ambiguous_names_and_says_why_members_are_missing(tmp_path, monkeypatch):
+    asset = tmp_path / "asset.duckdb"
+    plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
+    workbook = _plastchem_workbook(tmp_path / "plastchem.xlsx", "esters", [
+        # the release computes AAAA-A and DDDD-D; the rest are PlastChem entries it lacks
+        (1, "111-11-1", "Alphaester", "CCOC(C)=O", "AAAA-A", 88, ["esters"]),
+        (4, "", "Deltaone", "CC(C)=O", "DDDD-D", 58, ["esters"]),
+        (9, "", "Thioester", "CCSC(C)=O", "SSSS-S", 104, ["esters"]),
+        (10, "", "Ester blend", None, None, None, ["UVCBs", "esters"]),
+        (11, "", "Not an ester", "CCO", "ZZZZ-Z", 46, []),
+    ])
     spec = {"name": "Esters", "term": "esters", "group": "esters", "aliases": ("ester",), "description": "esters",
             "examples": ("Alphaester",)}
     out = tmp_path / "families.json"
@@ -4952,32 +4290,16 @@ def test_family_builder_takes_a_matching_structure_outside_the_plastchem_group(t
     phthalate family missed 48 computed ones (2026-10-07). A family now also takes, outside its group, an entry whose
     structure matches: Deltaone, a phthalate diester outside the group, joins; a tetrachlorophthalate and a trimellitate
     stay out; a matching entry the release lacks is listed with its reason."""
-    openpyxl = pytest.importorskip("openpyxl")
     asset = tmp_path / "asset.duckdb"
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    columns = ["plastchem_ID", "cas", "pubchem_name", "isomeric_smiles", "canonical_smiles", "inchikey",
-               "molecular_weight", "inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures",
-               "orthophthalates"]
-    entries = [  # the release computes AAAA-A and DDDD-D
-        (1, "", "Alphaester", "CCCCOC(=O)c1ccccc1C(=O)O", None, "AAAA-A", 222, None, None, None, None, None, 1),
-        (4, "", "Deltaone", "CCC(CC)COC(=O)c1ccccc1C(=O)OCC(CC)CC", None, "DDDD-D", 334, None, None, None, None, None,
-         None),
-        (6, "", "Heptyl undecyl phthalate", "CCCCCCCCCCCOC(=O)c1ccccc1C(=O)OCCCCCCC", None, "PPPP-P", 418, None, None,
-         None, None, None, None),
-        (7, "", "Dipropyl tetrachlorophthalate", "CCCOC(=O)c1c(Cl)c(Cl)c(Cl)c(Cl)c1C(=O)OCCC", None, "TTTT-T", 388,
-         None, None, None, None, None, None),
-        (8, "", "Trimellitate diester", "CCCCC(CC)COC(=O)c1ccc(C(=O)O)cc1C(=O)OCC(CC)CCCC", None, "MMMM-M", 434, None,
-         None, None, None, None, None),
-    ]
-    book = openpyxl.Workbook()
-    sheet = book.active
-    sheet.title = "Full database"
-    sheet.append(["Identifiers"] + [None] * (len(columns) - 1))
-    sheet.append(columns)
-    for entry in entries:
-        sheet.append(list(entry))
-    workbook = tmp_path / "plastchem.xlsx"
-    book.save(workbook)
+    workbook = _plastchem_workbook(tmp_path / "plastchem.xlsx", "orthophthalates", [
+        # the release computes AAAA-A and DDDD-D
+        (1, "", "Alphaester", "CCCCOC(=O)c1ccccc1C(=O)O", "AAAA-A", 222, ["orthophthalates"]),
+        (4, "", "Deltaone", "CCC(CC)COC(=O)c1ccccc1C(=O)OCC(CC)CC", "DDDD-D", 334, []),
+        (6, "", "Heptyl undecyl phthalate", "CCCCCCCCCCCOC(=O)c1ccccc1C(=O)OCCCCCCC", "PPPP-P", 418, []),
+        (7, "", "Dipropyl tetrachlorophthalate", "CCCOC(=O)c1c(Cl)c(Cl)c(Cl)c(Cl)c1C(=O)OCCC", "TTTT-T", 388, []),
+        (8, "", "Trimellitate diester", "CCCCC(CC)COC(=O)c1ccc(C(=O)O)cc1C(=O)OCC(CC)CCCC", "MMMM-M", 434, []),
+    ])
     spec = {"name": "Phthalates", "term": "phthalates", "group": "orthophthalates",
             "or_any": ("ortho_phthalate_diester",), "aliases": ("phthalate",), "description": "phthalates",
             "examples": ("Deltaone",)}
@@ -5079,18 +4401,8 @@ def test_a_salt_joins_its_parents_family_through_the_release(tmp_path):
     it, and the patterns are matched on that served structure: the sodium phenolate of a hindered phenol is an
     antioxidant through its parent. Counterfactual: when the row does not list the salt, the salt joins nothing (its own
     SMILES has two fragments, so no pattern can be matched on it) and the family's example no longer resolves."""
-    openpyxl = pytest.importorskip("openpyxl")
-    columns = ["plastchem_ID", "cas", "pubchem_name", "isomeric_smiles", "canonical_smiles", "inchikey",
-               "molecular_weight", "inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures"]
-    book = openpyxl.Workbook()
-    sheet = book.active
-    sheet.title = "Full database"
-    sheet.append(["Identifiers"] + [None] * (len(columns) - 1))
-    sheet.append(columns)
-    sheet.append([44, "444-44-4", "Sodium deltaphenolate", "[Na+].CC1=CC(C(C)(C)C)=C([O-])C(C(C)(C)C)=C1", None,
-                  "SALT-S", 242, None, None, None, None, None])
-    workbook = tmp_path / "plastchem.xlsx"
-    book.save(workbook)
+    workbook = _plastchem_workbook(tmp_path / "plastchem.xlsx", "antioxidants", [
+        (44, "444-44-4", "Sodium deltaphenolate", "[Na+].CC1=CC(C(C)(C)C)=C([O-])C(C(C)(C)C)=C1", "SALT-S", 242, [])])
     spec = {"name": "Antioxidants", "term": "antioxidants", "any": ("hindered_phenol",), "aliases": ("antioxidant",),
             "description": "antioxidants", "examples": ("Deltaone",)}
     bht = "CC1=CC(=C(C(=C1)C(C)(C)C)O)C(C)(C)C"
@@ -5118,20 +4430,10 @@ def test_a_counter_ions_group_does_not_carry_its_family_to_the_parent(tmp_path):
     """PlastChem flags melamine phosphate an organophosphate for its counter-ion. Served through its parent (A-13 8b),
     the salt would have put melamine, urea and bisphenol A in the Organophosphates family; an element family requires
     the served structure to hold its element. Counterfactual: without the requirement the parent joins."""
-    openpyxl = pytest.importorskip("openpyxl")
-    columns = ["plastchem_ID", "cas", "pubchem_name", "isomeric_smiles", "canonical_smiles", "inchikey",
-               "molecular_weight", "inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures",
-               "organophosphates"]
-    book = openpyxl.Workbook()
-    sheet = book.active
-    sheet.title = "Full database"
-    sheet.append(["Identifiers"] + [None] * (len(columns) - 1))
-    sheet.append(columns)
-    sheet.append([44, "", "Melamine phosphate", "NC1=NC(N)=NC(N)=N1.OP(O)(O)=O", None, "SALT-S", 224, None, None, None,
-                  None, None, 1])
-    sheet.append([46, "", "Trimethyl phosphate", "COP(=O)(OC)OC", None, "PPPP-P", 140, None, None, None, None, None, 1])
-    workbook = tmp_path / "plastchem.xlsx"
-    book.save(workbook)
+    workbook = _plastchem_workbook(tmp_path / "plastchem.xlsx", "organophosphates", [
+        (44, "", "Melamine phosphate", "NC1=NC(N)=NC(N)=N1.OP(O)(O)=O", "SALT-S", 224, ["organophosphates"]),
+        (46, "", "Trimethyl phosphate", "COP(=O)(OC)OC", "PPPP-P", 140, ["organophosphates"]),
+    ])
     rel = _reseal(_plastchem_release(tmp_path), rows={"DDDD-D": {"plastchem_id": "4;44", "smiles": "NC1=NC(N)=NC(N)=N1"},
                                                       "AAAA-A": {"plastchem_id": "1;46", "smiles": "COP(=O)(OC)OC"}})
     asset = tmp_path / "asset.duckdb"
