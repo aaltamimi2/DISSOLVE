@@ -561,6 +561,8 @@ def optimize_waste_pathway(
     technologies = milp.with_location(data_layer.DOWNSTREAM_TECHNOLOGIES, distances)
     paths = data_layer.pathways_from_table(table, feed, int(max_washes))
     problem = milp.PathwayProblem.build(paths, technologies, feed, economics, bounds=bounds)
+    if not pareto and objective not in milp.OBJECTIVES:
+        raise ValueError(f"objective must be one of {sorted(milp.OBJECTIVES)}")
     fronts = {name: milp.pareto_front(problem.candidates, *pair) for name, pair in _FRONT_PAIRS.items()}
     optima = {name: milp.optimize(problem, name) for name in milp.OBJECTIVES}
     warnings = solvent_notes + _table_warnings(table, feed, labels, economics, include_shredder)

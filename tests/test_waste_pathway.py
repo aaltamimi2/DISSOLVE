@@ -267,6 +267,11 @@ def test_the_tool_returns_the_optimum_with_its_basis_and_checks(monkeypatch):
     assert agent.source_basis_for("optimize_waste_pathway", data, {}) == "tea_live"
 
 
+def test_an_unknown_objective_is_refused_by_name(monkeypatch):
+    with pytest.raises(ValueError, match="objective must be one of .*'max_circularity', 'max_profit', 'min_emissions'"):
+        _call(monkeypatch, _stub_table(), objective="cheapest")
+
+
 def test_the_tool_traces_a_pareto_front(monkeypatch):
     out = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")
     data = out["data"]
