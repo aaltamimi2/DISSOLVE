@@ -1041,13 +1041,13 @@ def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
     assert os.path.expanduser(snap["path"]) == str(_SNAPSHOT)
     methods = by_name["Published hazard Methods"]
     assert methods["detail"] == (
-        "n=990 GSK=130 GreenSolventDB=840 neither=20 both=128 "
+        "n=990 GSK=130 GreenSolventDB=846 neither=14 (published 130/840/20) both=128 "
         "MAE=0.30 signed=+0.01 floor=6.0 unsourced"
     )
     assert methods["n"] == 990
     assert methods["served_gsk"] == 130
-    assert methods["served_green"] == 840
-    assert methods["served_neither"] == 20
+    assert methods["served_green"] == 846
+    assert methods["served_neither"] == 14
     assert methods["both_table_hits"] == 128
     assert methods["mae_2dp"] == 0.3
     assert methods["default_minimum_g_score"] == 6.0
@@ -1509,12 +1509,12 @@ _KEEP_OUTS = (
 _FENCE = (
     "safety  published Methods 5ec2521  measured 1d97a73\n"
     "enumerating_function=get_available_solvents  scope=all  origin=built_in  n=990\n"
-    "served GSK=130  GreenSolventDB=840  neither=20\n"
+    "served GSK=130  GreenSolventDB=846  neither=14  (published: 130, 840, 20)\n"
     "both_table=128  leftover=1,2-dimethoxyethane (110-71-4), cis-decalin (493-01-6)\n"
     "average MAE=0.30  signed_mean=+0.01  green_lookup=LIMIT 1 no ORDER BY\n"
     "green_screen=screen_green_solvent_candidates  network=offline  floor=6.0 unsourced\n"
-    "route=screen_route_solvent_substitutions  include_pubchem=True (default)\n"
-    "card=get_solvent_safety_card  include_pubchem=True (default)\n"
+    "route=screen_route_solvent_substitutions  include_pubchem=False (default)\n"
+    "card=get_solvent_safety_card  include_pubchem=False (default)\n"
 )
 
 
@@ -1637,12 +1637,32 @@ def _package_files_run_by(monkeypatch, call) -> set[str]:
     return files
 
 
-def test_safety_helper_is_format_only(tmp_path, monkeypatch):
-    """/safety prints frozen numbers: it runs nothing of the package but the command line's own code."""
+def test_safety_and_doctor_count_the_scores_the_data_serves(tmp_path, monkeypatch):
+    """Both name what a safety answer rests on. When the lookup finds one solvent less, /safety says so and doctor
+    fails; when the data cannot be read, or the published file changed, doctor fails with the reason."""
     app, buf = _app(tmp_path, monkeypatch)
-    assert _package_files_run_by(monkeypatch, lambda: app.handle_command("/safety")) == {
-        "cli.py", "doctor.py"}
-    assert _plain(buf) == _FENCE
+    lookup = safety._grid_gscore
+    monkeypatch.setattr(safety, "_grid_gscore", lambda key: {} if key == "camphor" else lookup(key))
+    app.handle_command("/safety")
+    assert "served GSK=130  GreenSolventDB=845  neither=15  (published: 130, 840, 20)" in _plain(buf)
+    check = published_hazard_methods_doctor_check(_CENSUS_JSON)
+    assert (check["status"], check["served_green"], check["served_neither"]) == ("fail", 845, 15)
+    assert check["detail"].startswith("census drift, expected 990/130/846/14: n=990 GSK=130 GreenSolventDB=845 neither=15")
+
+    def unreadable(key):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(safety, "_grid_gscore", unreadable)
+    check = published_hazard_methods_doctor_check(_CENSUS_JSON)
+    assert check["status"] == "fail" and check["detail"].endswith("could not be counted: OSError: no such file")
+    monkeypatch.setattr(safety, "_grid_gscore", lookup)
+    other = tmp_path / "HAZARD_METHODS.v1.json"
+    other.write_text("{}")
+    check = published_hazard_methods_doctor_check(other)
+    assert check["status"] == "fail" and "HAZARD_METHODS.v1.json changed" in check["detail"]
+
+
+def test_the_chem21_score_of_given_inputs_reads_no_data(monkeypatch):
     assert _package_files_run_by(monkeypatch, lambda: safety.score_chem21_she("water", inputs=_inputs())) == {
         "safety.py", "chem21.py", "pubchem_readers.py"}
 
@@ -1654,7 +1674,7 @@ def test_keep_outs_ident_parent_tree():
 
 
 _DOCTOR_DETAIL = (
-    "n=990 GSK=130 GreenSolventDB=840 neither=20 both=128 "
+    "n=990 GSK=130 GreenSolventDB=846 neither=14 (published 130/840/20) both=128 "
     "MAE=0.30 signed=+0.01 floor=6.0 unsourced"
 )
 
@@ -1678,23 +1698,14 @@ def test_doctor_published_hazard_methods_detail_and_facts(tmp_path, monkeypatch)
     assert check["detail"] == _DOCTOR_DETAIL
     assert check["n"] == copy_row["n"] == 990
     assert check["served_gsk"] == copy_row["served_gsk"] == 130
-    assert check["served_green"] == copy_row["served_green"] == 840
-    assert check["served_neither"] == copy_row["served_neither"] == 20
+    assert (check["served_green"], copy_row["served_green"]) == (846, 840)
+    assert (check["served_neither"], copy_row["served_neither"]) == (14, 20)
     assert check["both_table_hits"] == copy_row["both_table_hits"] == 128
     assert check["mae_2dp"] == copy_row["mae_2dp"] == 0.3
     assert check["signed_mean_2dp"] == copy_row["signed_mean_2dp"] == 0.01
     assert check["default_minimum_g_score"] == copy_row["default_minimum_g_score"] == 6.0
     assert check["measured_on_builder_sha"] == copy_row["measured_on_builder_sha"]
     assert check["census_json"] == _CENSUS_SHA256
-
-
-def test_doctor_check_helper_is_format_only(monkeypatch):
-    asset = _KEEP_OUTS[0][1]
-    rows = []
-    files = _package_files_run_by(monkeypatch, lambda: rows.append(
-        published_hazard_methods_doctor_check(asset_sha256=asset, census_json_path=_CENSUS_JSON)))
-    assert files == {"doctor.py"}
-    assert rows[0]["status"] == "pass" and rows[0]["detail"] == _DOCTOR_DETAIL
 
 
 def test_doctor_detail_omits_strike_phrases():

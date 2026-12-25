@@ -1,10 +1,11 @@
-"""`dissolve doctor`: what is installed and configured, and the counts behind the published hazard scores."""
+"""`dissolve doctor`: what is installed and configured, and how many solvents each hazard score source serves."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import shutil
+from collections import Counter
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -17,8 +18,7 @@ from dissolve import agent, analysis, contaminants, safety, tea, thermodynamics
 from dissolve.models import DEFAULT_MODEL, MODELS, resolve_model
 from dissolve.session_store import _home_dir
 
-# The counts HAZARD_METHODS.v1.json publishes, written out here so /safety only prints: it opens no asset and calls no
-# score helper.
+# What HAZARD_METHODS.v1.json published. The G-score lookup finds more now, so the counts it serves are read from the data.
 PUBLISHED_HAZARD_METHODS_COPY = MappingProxyType({
     "published_sha": "5ec2521",
     "measured_on_builder_sha": "1d97a737c231357f87041e42f43ec18de99db869",
@@ -40,97 +40,82 @@ PUBLISHED_HAZARD_METHODS_COPY = MappingProxyType({
 })
 
 
-def format_published_hazard_methods_copy(
-    copy: MappingProxyType | dict[str, Any] | None = None,
-) -> str:
-    row = PUBLISHED_HAZARD_METHODS_COPY if copy is None else copy
+# How many grid solvents each G-score source is known to serve. Other counts mean that the data or the lookup changed.
+_SERVED_GSCORES = {"n": 990, "served_gsk": 130, "served_green": 846, "served_neither": 14}
+
+
+def served_gscore_counts() -> dict[str, int]:
+    """How many grid solvents get their G-score from each source, counted in the data."""
+    solvents = thermodynamics.get_available_solvents()
+    sources = Counter(safety._grid_gscore(solvent).get("source") for solvent in solvents)
+    return {
+        "n": len(solvents), "served_gsk": sources["GSK_dataset.csv"],
+        "served_green": sources["GreenSolventDB_10k.csv"], "served_neither": sources[None],
+    }
+
+
+def _pubchem_default(tool: str) -> bool:
+    """Whether the agent's calls of a tool look a solvent up in PubChem when the model does not say."""
+    return agent.tool_schema_for(tool)["parameters"]["properties"]["include_pubchem"]["default"]
+
+
+def format_published_hazard_methods_copy() -> str:
+    """The text of /safety."""
+    row = PUBLISHED_HAZARD_METHODS_COPY
+    served = served_gscore_counts()
     leftover = ", ".join(f"{key} ({cas})" for key, cas in row["leftover"])
-    measured = str(row["measured_on_builder_sha"])[:7]
-    mae = f"{float(row['mae_2dp']):.2f}"
-    signed = f"{float(row['signed_mean_2dp']):+.2f}"
-    floor = row["default_minimum_g_score"]
+    route, card = "screen_route_solvent_substitutions", "get_solvent_safety_card"
     return (
-        f"safety  published Methods {row['published_sha']}  measured {measured}\n"
+        f"safety  published Methods {row['published_sha']}  measured {row['measured_on_builder_sha'][:7]}\n"
         f"enumerating_function={row['enumerating_function']}  "
-        f"scope={row['scope_token']}  origin={row['scope_origin']}  n={row['n']}\n"
-        f"served GSK={row['served_gsk']}  GreenSolventDB={row['served_green']}  "
-        f"neither={row['served_neither']}\n"
+        f"scope={row['scope_token']}  origin={row['scope_origin']}  n={served['n']}\n"
+        f"served GSK={served['served_gsk']}  GreenSolventDB={served['served_green']}  "
+        f"neither={served['served_neither']}  "
+        f"(published: {row['served_gsk']}, {row['served_green']}, {row['served_neither']})\n"
         f"both_table={row['both_table_hits']}  leftover={leftover}\n"
-        f"average MAE={mae}  signed_mean={signed}  green_lookup=LIMIT 1 no ORDER BY\n"
+        f"average MAE={row['mae_2dp']:.2f}  signed_mean={row['signed_mean_2dp']:+.2f}  "
+        f"green_lookup=LIMIT 1 no ORDER BY\n"
         f"green_screen=screen_green_solvent_candidates  network=offline  "
-        f"floor={floor} unsourced\n"
-        f"route=screen_route_solvent_substitutions  include_pubchem=True (default)\n"
-        f"card=get_solvent_safety_card  include_pubchem=True (default)\n"
+        f"floor={row['default_minimum_g_score']} unsourced\n"
+        f"route={route}  include_pubchem={_pubchem_default(route)} (default)\n"
+        f"card={card}  include_pubchem={_pubchem_default(card)} (default)\n"
     )
 
 
-_PUBLISHED_HAZARD_METHODS_DETAIL = (
-    "n=990 GSK=130 GreenSolventDB=840 neither=20 both=128 "
-    "MAE=0.30 signed=+0.01 floor=6.0 unsourced"
-)
-_SAFETY_ASSET_SHA256 = (
-    "88ce0d09ac28de17045702a8a283de6610b5fe1ab33aa5f90bf6e98edfd75a74"
-)
 _CENSUS_JSON_SHA256 = (
     "8540e6fe2f3ee780989ea15beb1b9ce0fe2aac2c81a073e271fd073997ecb150"
 )
-_EXPECTED_LEFTOVER = (
-    ("1,2-dimethoxyethane", "110-71-4"),
-    ("cis-decalin", "493-01-6"),
-)
 
 
-def published_hazard_methods_doctor_check(
-    *,
-    asset_sha256: str | None,
-    census_json_path: Path,
-) -> dict[str, Any]:
-    """Format-only doctor row from PUBLISHED_HAZARD_METHODS_COPY. Not a query."""
-    row = PUBLISHED_HAZARD_METHODS_COPY
-    leftover_ok = tuple(row["leftover"]) == _EXPECTED_LEFTOVER
-    mapping_ok = (
-        row["n"] == 990
-        and row["served_gsk"] == 130
-        and row["served_green"] == 840
-        and row["served_neither"] == 20
-        and row["both_table_hits"] == 128
-        and row["mae_2dp"] == 0.3
-        and row["signed_mean_2dp"] == 0.01
-        and row["default_minimum_g_score"] == 6.0
-        and leftover_ok
-        and str(row["measured_on_builder_sha"]).startswith("1d97a73")
-    )
-    pin_ok = asset_sha256 == _SAFETY_ASSET_SHA256
-    if census_json_path.is_file():
-        census_json = hashlib.sha256(census_json_path.read_bytes()).hexdigest()
-        json_ok = census_json == _CENSUS_JSON_SHA256
-    else:
-        census_json = "not_shipped"
-        json_ok = True
-    ok = mapping_ok and pin_ok and json_ok
-    mae = f"{float(row['mae_2dp']):.2f}"
-    signed = f"{float(row['signed_mean_2dp']):+.2f}"
-    shaped = (
-        f"n={row['n']} GSK={row['served_gsk']} "
-        f"GreenSolventDB={row['served_green']} neither={row['served_neither']} "
-        f"both={row['both_table_hits']} MAE={mae} signed={signed} "
+def published_hazard_methods_doctor_check(census_json_path: Path) -> dict[str, Any]:
+    """The doctor row for the hazard scores: the counts the data serves are the known ones, and the published file is
+    unchanged."""
+    name, row = "Published hazard Methods", PUBLISHED_HAZARD_METHODS_COPY
+    try:
+        served = served_gscore_counts()
+    except Exception as error:  # noqa: BLE001  a data file is missing or damaged
+        return _check(name, "fail", f"the served G-scores could not be counted: {type(error).__name__}: {error}")
+    census_json = (
+        hashlib.sha256(census_json_path.read_bytes()).hexdigest() if census_json_path.is_file() else "not_shipped")
+    problems = []
+    if served != _SERVED_GSCORES:
+        problems.append("expected " + "/".join(str(count) for count in _SERVED_GSCORES.values()))
+    if census_json not in (_CENSUS_JSON_SHA256, "not_shipped"):
+        problems.append(f"{census_json_path.name} changed")
+    detail = (
+        f"n={served['n']} GSK={served['served_gsk']} GreenSolventDB={served['served_green']} "
+        f"neither={served['served_neither']} "
+        f"(published {row['served_gsk']}/{row['served_green']}/{row['served_neither']}) both={row['both_table_hits']} MAE={row['mae_2dp']:.2f} signed={row['signed_mean_2dp']:+.2f} "
         f"floor={row['default_minimum_g_score']} unsourced"
     )
-    return {
-        "name": "Published hazard Methods",
-        "status": "pass" if ok else "fail",
-        "detail": _PUBLISHED_HAZARD_METHODS_DETAIL if ok else f"census drift: {shaped}",
-        "n": row["n"],
-        "served_gsk": row["served_gsk"],
-        "served_green": row["served_green"],
-        "served_neither": row["served_neither"],
-        "both_table_hits": row["both_table_hits"],
-        "mae_2dp": row["mae_2dp"],
-        "signed_mean_2dp": row["signed_mean_2dp"],
-        "default_minimum_g_score": row["default_minimum_g_score"],
-        "measured_on_builder_sha": row["measured_on_builder_sha"],
-        "census_json": census_json,
-    }
+    return _check(
+        name, "fail" if problems else "pass",
+        f"census drift, {'; '.join(problems)}: {detail}" if problems else detail,
+        **served,
+        **{key: row[key] for key in (
+            "both_table_hits", "mae_2dp", "signed_mean_2dp", "default_minimum_g_score", "measured_on_builder_sha")},
+        census_json=census_json,
+    )
 
 
 def _check(name: str, status: str, detail: str, **facts: Any) -> dict[str, Any]:
@@ -155,7 +140,7 @@ def _model_provider_check(model_alias: str | None) -> dict[str, Any]:
 
 
 def _asset_checks() -> list[dict[str, Any]]:
-    """The scientific assets against their pinned hashes, and the published hazard counts that rest on the safety one."""
+    """The scientific assets against their pinned hashes, and the counts of the hazard scores they serve."""
     modules = {
         "thermodynamics": thermodynamics, "safety": safety, "contaminants": contaminants, "analysis": analysis, "tea": tea,
     }
@@ -170,10 +155,7 @@ def _asset_checks() -> list[dict[str, Any]]:
             f"{len(modules)} checksums verified" if not bad else "mismatch/missing: " + ", ".join(bad),
             checked=len(modules), failures=bad,
         ),
-        published_hazard_methods_doctor_check(
-            asset_sha256=digests["safety"],
-            census_json_path=Path(__file__).with_name("data") / "HAZARD_METHODS.v1.json",
-        ),
+        published_hazard_methods_doctor_check(Path(__file__).with_name("data") / "HAZARD_METHODS.v1.json"),
     ]
 
 
