@@ -25,12 +25,6 @@ def _keys(data: dict) -> set[str]:
     return {row["inchikey"] for row in data["matches"]}
 
 
-def _smiles() -> dict[str, tuple[str, bool]]:
-    """inchikey -> (SMILES, computed)."""
-    rows = contaminants._plastchem().execute("SELECT inchikey, smiles, computed FROM contaminants").fetchall()
-    return {key: (smiles, bool(computed)) for key, smiles, computed in rows}
-
-
 _TOKEN = re.compile(r"\[(?:\d*)([A-Z][a-z]?|[bcnops])[^\]]*\]|(Cl|Br|[BCNOPSFI]|[bcnops])")
 
 
@@ -44,11 +38,16 @@ def _elements_in(smiles: str) -> set[str]:
     return found
 
 
-def test_an_element_search_finds_what_the_smiles_text_holds_and_names_by_symbol_or_word():
-    release = _smiles()
-    elements = {key: _elements_in(smiles) for key, (smiles, _) in release.items()}
-    computed = {key for key, (_, done) in release.items() if done}
-    held = set().union(*(elements[key] for key in computed)) | {"H"}
+@pytest.fixture(scope="module")
+def release() -> dict[str, tuple[set[str], bool]]:
+    """inchikey -> (the elements its SMILES holds, computed), for every contaminant of the release."""
+    rows = contaminants._plastchem().execute("SELECT inchikey, smiles, computed FROM contaminants").fetchall()
+    return {key: (_elements_in(smiles), bool(computed)) for key, smiles, computed in rows}
+
+
+def test_an_element_search_finds_what_the_smiles_text_holds_and_names_by_symbol_or_word(release):
+    elements = {key: found for key, (found, _done) in release.items()}
+    held = set().union(*(found for found, done in release.values() if done)) | {"H"}
     # phosphorus and silicon came in with the coverage campaign (A-13, promotion-v4); no compound holds boron
     assert set(search.release_elements()) == held and {"S", "P", "Si"} <= held and "B" not in held
     # the campaign computes sulfur compounds itself since promotion-v4 (in promotion-v3 sulfur came only from the
@@ -68,7 +67,7 @@ def test_an_element_search_finds_what_the_smiles_text_holds_and_names_by_symbol_
     assert both["described"] == "containing N and O"
 
 
-def test_a_search_for_an_element_the_release_lacks_is_valid_finds_nothing_and_says_why():
+def test_a_search_for_an_element_the_release_lacks_is_valid_finds_nothing_and_says_why(release):
     """Boron is a real element no structure in the release contains (openCOSMO-RS 24a has no boron parameters, so the
     coverage campaign leaves it out), so the answer is an explained empty result, not a refusal, and it names what the
     release holds. Phosphorus was this example until the coverage campaign computed phosphorus compounds (A-13,
@@ -81,11 +80,9 @@ def test_a_search_for_an_element_the_release_lacks_is_valid_finds_nothing_and_sa
         assert data["success"] is True and data["total"] == 0 and data["matches"] == []
         assert "contains B:" in data["empty_because"] and ", ".join(held[:-1]) + " and " + held[-1] in data["empty_because"]
         assert "PFAS" not in data["empty_because"]  # no PFAS holds boron
-    release = _smiles()
-    with_s = {key for key, (smiles, _done) in release.items() if "S" in _elements_in(smiles)}
-    computed_s = {key for key in with_s if release[key][1]}
+    with_s = [done for found, done in release.values() if "S" in found]
     sulfur = _data(search.find_plastchem_contaminants(elements="sulfur"))
-    assert (sulfur["total"], sulfur["with_partition_data"]) == (len(with_s), len(computed_s)) and len(computed_s) > 11
+    assert (sulfur["total"], sulfur["with_partition_data"]) == (len(with_s), sum(with_s)) and sum(with_s) > 11
     assert "empty_because" not in sulfur and "scope_note" not in sulfur
     assert _data(search.find_plastchem_contaminants(exclude_elements="B"))["total"] == len(release)
     assert "empty_because" not in _data(search.find_plastchem_contaminants(elements="N", mw_max_g_mol=1.0))
@@ -229,13 +226,13 @@ def test_a_screen_for_boron_compounds_is_empty_and_explained(solvent):
 
 
 @pytest.mark.parametrize("element", ["S", "P", "Si"])
-def test_a_screen_for_sulfur_phosphorus_or_silicon_reaches_the_campaigns_compounds(element):
+def test_a_screen_for_sulfur_phosphorus_or_silicon_reaches_the_campaigns_compounds(release, element):
     """The coverage campaign (A-13, promotion-v4) computes sulfur, phosphorus and silicon compounds: a screen by any of
     them selects every computed compound holding it, with no scope note (in promotion-v3 a sulfur screen reached only
     the paper's 11 PFAS and said so, and phosphorus and silicon found nothing)."""
-    computed = {key for key, (smiles, done) in _smiles().items() if done and element in _elements_in(smiles)}
+    computed = sum(done for found, done in release.values() if element in found)
     data = _data(contaminants.screen_contaminant_partitioning("PVC", solvent="ethanol", elements=element))
-    assert data["success"] is True and data["structure_selected"] == len(computed) > 0 and "empty_because" not in data
+    assert data["success"] is True and data["structure_selected"] == computed > 0 and "empty_because" not in data
     assert "scope_note" not in data
 
 
