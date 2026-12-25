@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
 from . import tea_polymer_parameters, tea_sweep_store, tea_worker
 from . import thermodynamics as thermo
-from .contracts import parse_tool_result, tool_error, tool_success
+from .contracts import indented_json, parse_tool_result, tool_error, tool_success
 from .session import current_tool_session, handle_rows, load_handle
 from .thermodynamics import _InputError, _polymer_ambiguity_detail
 
@@ -6204,9 +6204,7 @@ def _stamp_screen_to_economics_order(raw: str, order: str) -> str:
     data = envelope.get("data")
     if isinstance(data, dict):
         data["screen_to_economics_order"] = order
-    return json.dumps(
-        envelope, ensure_ascii=False, indent=2, allow_nan=False,
-    )
+    return indented_json(envelope)
 
 
 def _batch_field_origin(
@@ -6265,9 +6263,7 @@ def _stamp_evaluate_silent_defaults(
         inherited=_first_row_field_origin(data),
     )
     data["process_basis"] = list(evaluate_process_basis_names(energy_case=energy_case))
-    return json.dumps(
-        envelope, ensure_ascii=False, indent=2, allow_nan=False,
-    )
+    return indented_json(envelope)
 
 
 # The interactive CLI sets this around a call whose plant a person confirmed on the process sheet. --once, the web
@@ -6288,9 +6284,7 @@ def _evaluate_process_envelope(
         data["screen_to_economics_order"] = screen_to_economics_order
         if plant_run:
             data["process_confirmation"] = PROCESS_CONFIRMATION.get()
-    return json.dumps(
-        envelope, ensure_ascii=False, indent=2, allow_nan=False,
-    )
+    return indented_json(envelope)
 
 
 def _project_route_comparison_rows(raw: str) -> str:
@@ -6305,9 +6299,7 @@ def _project_route_comparison_rows(raw: str) -> str:
     if not isinstance(stages, list) or not stages:
         return raw
     data["comparison_rows"] = stages
-    return json.dumps(
-        envelope, ensure_ascii=False, indent=2, allow_nan=False,
-    )
+    return indented_json(envelope)
 
 
 def _planner_route_shape(value: Any) -> bool:
