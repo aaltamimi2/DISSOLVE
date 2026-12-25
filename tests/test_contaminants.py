@@ -131,6 +131,12 @@ def _meta(key: str) -> str:
     ).fetchone()[0]
 
 
+def test_the_folder_variables_keep_their_names():
+    """People and job scripts set these by name; every other test here takes the name from the module."""
+    assert (cl.JOBS_DIR_ENV, cl.SLOTS_DIR_ENV, cl.ARTIFACTS_DIR_ENV) == (
+        "DISSOLVE_COSMO_JOBS_DIR", "DISSOLVE_COSMO_DFT_SLOTS_DIR", "DISSOLVE_COSMO_ARTIFACTS_DIR")
+
+
 def test_held_file_and_pin_are_the_verified_bytes():
     assert hashlib.sha256(_HELD.read_bytes()).hexdigest() == _HELD_SHA256
     assert json.loads(_HELD.read_text())["schema"] == (
@@ -549,10 +555,6 @@ def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
 
 
 def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
-    from dissolve import cosmo_logp as cl
-
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
     try:
         _parse_contaminant_slash(["logp", "--smiles", "CC", "--job", "abc"])
         raise AssertionError("expected ValueError")
@@ -570,13 +572,13 @@ def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
     assert app.handle_command("/contaminant logp --job missing-handle") is False
     assert "job_not_found" in buf.getvalue()
     assert "banana" not in buf.getvalue()
-    assert not (tmp_path / "jobs").exists()
+    assert not (tmp_path / "cosmo-jobs").exists()
 
 
 _FOREVER_S = 60.0  # longer than any run here takes on a busy machine; only a failing test waits this long
 
 
-def _ended_job(handle: str, jobs_dir: Path) -> dict:
+def _ended_job(handle: str, jobs_dir: Path | None = None) -> dict:
     deadline = time.monotonic() + _FOREVER_S
     while time.monotonic() < deadline:
         record = cl.solute_dft_job_status(handle, jobs_dir=jobs_dir)
@@ -589,11 +591,6 @@ def _ended_job(handle: str, jobs_dir: Path) -> dict:
 def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
     tmp_path, monkeypatch,
 ):
-    from dissolve import cosmo_logp as cl
-
-    jobs = tmp_path / "jobs"
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(jobs))
-    monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
     release, finished = threading.Event(), threading.Event()
 
     def runner(ctx):
@@ -622,7 +619,7 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
         if token.startswith("handle="):
             handle = token.split("=", 1)[1]
     assert handle
-    assert _ended_job(handle, jobs)["dft_ran"] is True
+    assert _ended_job(handle)["dft_ran"] is True
     app2, buf2 = _app(tmp_path, monkeypatch)
     assert app2.handle_command(f"/contaminant logp --job {handle}") is False
     status = buf2.getvalue()
@@ -631,10 +628,6 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
 
 
 def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch):
-    from dissolve import cosmo_logp as cl
-
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
     release, finished = threading.Event(), threading.Event()
 
     def runner(ctx):
@@ -662,8 +655,6 @@ def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch)
 
 
 def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, held_files_only):
-    from dissolve import cosmo_logp as cl
-
     parsed = _parse_contaminant_slash(
         ["logp", "--smiles", "CCO", "--literature-logp", "-0.31"],
     )
@@ -677,8 +668,6 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     except ValueError as error:
         assert "usage: /contaminant logp" in str(error)
 
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
     monkeypatch.setattr(
         cl, "submit_solute_dft_job",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sanity must not start DFT")),
@@ -694,9 +683,9 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     assert "validated_ok=no" in text
     assert "handle=" not in text
     assert "dft=not_run" in text
-    assert not (tmp_path / "jobs").exists()
+    assert not (tmp_path / "cosmo-jobs").exists()
 
-    artifacts = tmp_path / "orca"
+    artifacts = tmp_path / "cosmo-artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "water_cosmo.solute.orcacosmo").write_text("dummy-water\n")
     (artifacts / "dep_cosmo.solute.orcacosmo").write_text("dummy-dep\n")
@@ -912,25 +901,6 @@ def _candidate_contaminant_planner_embed(payload: dict, solvent: str | None = No
         if str(row.get("solvent") or "").casefold() == wanted:
             return row
     return {}
-
-
-def _published_routes(payload: dict) -> list[dict]:
-    routes = list(payload.get("top_k_sequences") or [])
-    if payload.get("steps") and payload not in routes:
-        routes = [payload, *routes]
-    return routes
-
-
-def _ldpe_step(payload: dict, *, others: set[str] | None = None) -> dict:
-    for route in _published_routes(payload):
-        for item in route.get("steps") or []:
-            if item.get("dissolved_polymer") != "LDPE":
-                continue
-            if others is None or set(item.get("other_polymers") or []) == others:
-                return item
-    raise AssertionError(
-        f"planner emitted no LDPE dissolution with others={others}"
-    )
 
 
 def test_no_parallel_planner(monkeypatch):
@@ -3675,7 +3645,6 @@ def test_plastchem_screen_serves_one_polymer_one_solvent(tmp_path, monkeypatch):
     missing = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane"))
     assert missing["error_code"] == "plastchem_data_unavailable"
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     every = _data(contaminants.screen_contaminant_partitioning("PE", "dodecane"))  # PE means LDPE
     assert every["polymer"] == "LDPE" and every["polymer_model"].startswith("pe oligomer ensemble (31")
     assert every["miscibility_regime"] == "rt" and every["polymer_state"]["status"] != "dissolving"
@@ -3708,7 +3677,6 @@ def test_plastchem_screen_states_the_partition_size_and_bounds_extremes(tmp_path
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     extremes = {"AAAA-A": 19.45, "BBBB-B": -0.15, "CCCC-C": -24.0, "DDDD-D": 0.004}
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path, logp=extremes), asset)
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane"))
     rows = {row["contaminant"]: row for row in out["rows"]}
     assert rows["Betaamide"]["leaching_verdict"] == "stays in polymer"
@@ -3735,20 +3703,10 @@ def test_plastchem_contaminants_are_found_by_common_abbreviation(tmp_path, monke
     _reseal(rel)
     info = plastchem_release.promote_opencosmo_release(rel, asset)
     assert info["abbreviations"] == "1"  # only DEHP's CAS is in this release
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane", ["DEHP", "dehp", "BPA"]))
     assert [row["contaminant"] for row in out["rows"]] == ["Alphaester"]  # DEHP twice is still one contaminant
     assert out["unsupported_contaminants"] == ["BPA"] and "built from C, H, N and O," in out["coverage"]
     assert info["elements"] == "C,H,N,O" and "containing fluorine, chlorine" in out["coverage"]  # read from the asset
-
-
-def _reseal(rel):
-    """Rewrite a test release's manifest after editing one of its files."""
-    import hashlib
-    manifest = json.loads((rel / "manifest.json").read_text())
-    manifest["files"] = {path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-                         for path in rel.iterdir() if path.name != "manifest.json"}
-    (rel / "manifest.json").write_text(json.dumps(manifest))
 
 
 def _temperature_cut(root, asset, *, skip=(), name="partition_by_temperature.duckdb", final=False, declared=None):
@@ -3821,7 +3779,6 @@ def test_plastchem_screen_reads_logp_at_the_requested_temperature_and_25_c_from_
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(tmp_path / "absent.parquet"))
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     screen, lookup = contaminants.screen_contaminant_partitioning, contaminants.lookup_plastchem_contaminants
     before = (screen("LDPE", "toluene"), screen("PP", None, ["Alphaester", "Gammaol"]), lookup(["Alphaester"], "toluene"))
     assert _data(screen("LDPE", "toluene", temperature_c=60))["error_code"] == "logp_temperature_unavailable"
@@ -3848,7 +3805,6 @@ def test_plastchem_screen_reads_logp_at_the_requested_temperature_and_25_c_from_
     other.mkdir()
     plastchem_release.promote_opencosmo_release(_plastchem_release(other, logp={"AAAA-A": 1.0}), other / "asset.duckdb")
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(other / "asset.duckdb"))
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     assert _data(screen("LDPE", "toluene", temperature_c=60))["error_code"] == "logp_temperature_release_mismatch"
 
 
@@ -3864,7 +3820,6 @@ def test_a_contaminant_the_temperature_extension_lacks_is_named_and_a_boiling_so
     packed = tmp_path / "temperature.parquet"
     plastchem_release.promote_temperature_release(_temperature_cut(tmp_path, asset, skip={"DDDD-D"}), packed, served=asset)
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(packed))
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     screen, lookup = contaminants.screen_contaminant_partitioning, contaminants.lookup_plastchem_contaminants
     refused = _data(screen("LDPE", "toluene", temperature_c=120))
     assert refused["error_code"] == "solvent_boils_below_temperature"
@@ -3942,7 +3897,6 @@ def test_a_final_temperature_cut_holds_every_contaminant_the_served_asset_comput
     final = plastchem_release.promote_temperature_release(_temperature_cut(tmp_path, asset, final=True), packed, served=asset)
     assert [(info["status"], info["contaminants"]) for info in (partial, final)] == [("partial", 3), ("final", 4)]
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(packed))
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     ranked = json.loads(contaminants.screen_contaminant_partitioning("LDPE", None, ["Alphaester", "Deltaone"],
                                                                      temperature_c=60))
     assert ranked["data"]["logp_temperature_release"]["status"] == "final"
@@ -4068,7 +4022,6 @@ def test_plastchem_extension_release_adds_solvents_for_the_same_contaminants(tmp
     info = plastchem_release.promote_opencosmo_release(base, asset, extensions=[ext])
     assert (info["solvents"], info["partition"], info["computed"]) == (3, 24, 4)
     assert [(r["release"], r["solvents"]) for r in json.loads(info["releases"])] == [("release", 2), ("ext39", 1)]
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     added = _data(contaminants.screen_contaminant_partitioning("LDPE", "anisole"))
     assert added["solvent"] == "anisole" and added["evaluated"] == 4
     missing = _data(contaminants.screen_contaminant_partitioning("LDPE", "benzene"))
@@ -4349,7 +4302,6 @@ def test_a_joined_cas_field_answers_to_each_number_and_tbbpa_finds_it(tmp_path, 
     _reseal(rel)
     info = plastchem_release.promote_opencosmo_release(rel, asset)
     assert info["abbreviations"] == "1"  # TBBPA: the other abbreviations' numbers are not in this release
-    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.lookup_plastchem_contaminants(["79-94-7", "25639-54-7", "25639-54-7;79-94-7", "TBBPA"]))
     assert [row["contaminant"] for row in out["rows"]] == ["Alphaester"] and out["unsupported_contaminants"] == []
     shared = tmp_path / "shared"
