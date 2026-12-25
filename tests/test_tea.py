@@ -7838,11 +7838,11 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
     assert origin["solvent_loss_pct"] == "mixed_by_scenario"
     assert by_scenario["solvent_loss_pct"] == ["default", "supplied"]
     assert "solvent_loss_pct" not in silent
-    raw = json.dumps({"display": "", "data": {"success": True, "comparison_rows": []}})
-    stamped = json.loads(tea._stamp_evaluate_silent_defaults(
-        raw, field_origin=origin, silently_defaulted=silent, field_origin_by_scenario=by_scenario,
-    ))["data"]
-    assert stamped["field_origin_by_scenario"]["solvent_loss_pct"] == ["default", "supplied"]
+    basis = tea._evaluate_basis(
+        {"success": True, "comparison_rows": []},
+        field_origin=origin, silently_defaulted=silent, field_origin_by_scenario=by_scenario,
+    )
+    assert basis["field_origin_by_scenario"]["solvent_loss_pct"] == ["default", "supplied"]
 
 
 @pytest.mark.parametrize("energy_case", ["C1", "C2"])

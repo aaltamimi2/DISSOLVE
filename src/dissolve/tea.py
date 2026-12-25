@@ -4671,36 +4671,13 @@ def _lookup_campaign_process_records(
             error_code="missing_campaign_fingerprint",
             **tea_ranking.campaign_discovery(),
         )
-    if process_config is not None and not isinstance(process_config, dict):
-        return tool_error(
-            tool,
-            "process_config must be an object.",
-            error_code="invalid_admitted_record_query",
-        )
-    requested = dict(process_config or {})
-    if energy_cases:
-        requested["energy_cases"] = list(energy_cases)
-    if dissolution_temperature_c is not None:
-        requested["dissolution_temperature_c"] = dissolution_temperature_c
-    if processing_capacity_mt_per_yr is not None:
-        requested["processing_capacity_mt_per_yr"] = (
-            processing_capacity_mt_per_yr
-        )
-    polymers = None
-    resolved_solvent = None
     try:
-        if target_polymer not in (None, "", []):
-            supplied_polymers = (
-                target_polymer
-                if isinstance(target_polymer, list)
-                else [target_polymer]
-            )
-            polymers = _expand_polymers(supplied_polymers, "target polymer")
-        if solvent:
-            resolved_solvent = _resolve_solvent(solvent)
-    except ValueError as error:
-        return _refusal(tool, error, "invalid_admitted_record_query")
-    try:
+        requested = _campaign_request(process_config, energy_cases)
+        if dissolution_temperature_c is not None:
+            requested["dissolution_temperature_c"] = dissolution_temperature_c
+        if processing_capacity_mt_per_yr is not None:
+            requested["processing_capacity_mt_per_yr"] = processing_capacity_mt_per_yr
+        polymers, resolved_solvent = _campaign_filters(target_polymer, solvent)
         payload = tea_ranking.consume_campaign_lookup(
             fingerprint=campaign_fingerprint,
             requested=requested,
@@ -4708,7 +4685,7 @@ def _lookup_campaign_process_records(
             solvent=resolved_solvent,
             allow_partial=allow_partial_campaign,
         )
-    except tea_ranking.CampaignConsumeError as error:
+    except (_ScenarioInputError, _InputError, tea_ranking.CampaignConsumeError) as error:
         return _refusal(tool, error)
     return tool_success(
         tool,
@@ -5234,14 +5211,6 @@ def _screen_to_economics_order_token(value: Any) -> str:
     )
 
 
-def _stamp_screen_to_economics_order(raw: str, order: str) -> str:
-    envelope = json.loads(raw)
-    data = envelope.get("data")
-    if isinstance(data, dict):
-        data["screen_to_economics_order"] = order
-    return indented_json(envelope)
-
-
 def _batch_field_origin(
     callers: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, Any] | None, dict[str, str], dict[str, list[str]] | None]:
@@ -5273,32 +5242,23 @@ def _batch_field_origin(
     return silent, merged, by_scenario or None
 
 
-def _stamp_evaluate_silent_defaults(
-    raw: str,
+def _evaluate_basis(
+    data: Mapping[str, Any],
     *,
-    field_origin: Optional[Mapping[str, str]] = None,
-    silently_defaulted: Optional[Mapping[str, Any]] = None,
+    field_origin: Mapping[str, str],
+    silently_defaulted: Optional[Mapping[str, Any]],
     energy_case: str = "C1",
     field_origin_by_scenario: Optional[Mapping[str, list[str]]] = None,
-) -> str:
-    """Name the plant fields an answer rests on, where each value came from, and which were silently defaulted."""
-    envelope = json.loads(raw)
-    data = envelope.get("data")
-    if not isinstance(data, dict):
-        return raw
-    if field_origin_by_scenario:
-        data["field_origin_by_scenario"] = {
-            name: list(tokens) for name, tokens in field_origin_by_scenario.items()
-        }
-    if silently_defaulted:
-        data["silently_defaulted"] = dict(silently_defaulted)
-    data["field_origin"] = _complete_evaluate_basis_origin(
-        field_origin,
-        energy_case=energy_case,
-        inherited=_first_row_field_origin(data),
-    )
-    data["process_basis"] = list(evaluate_process_basis_names(energy_case=energy_case))
-    return indented_json(envelope)
+) -> dict[str, Any]:
+    """The plant fields an answer rests on, where each value came from, and which were silently defaulted."""
+    return {
+        **({"field_origin_by_scenario": field_origin_by_scenario} if field_origin_by_scenario else {}),
+        **({"silently_defaulted": silently_defaulted} if silently_defaulted else {}),
+        "field_origin": _complete_evaluate_basis_origin(
+            field_origin, energy_case=energy_case, inherited=_first_row_field_origin(data),
+        ),
+        "process_basis": list(evaluate_process_basis_names(energy_case=energy_case)),
+    }
 
 
 # The interactive CLI sets this around a call whose plant a person confirmed on the process sheet. --once, the web
@@ -5311,29 +5271,19 @@ def _evaluate_process_envelope(
     *,
     screen_to_economics_order: str,
     plant_run: bool = False,
+    basis: Optional[Mapping[str, Any]] = None,
 ) -> str:
+    """An engine's answer as evaluate_process gives it. basis: what _evaluate_basis needs to name the plant fields."""
     envelope = json.loads(raw)
-    data = envelope.get("data")
-    if isinstance(data, dict):
-        data["tool_name"] = "evaluate_process"
-        data["screen_to_economics_order"] = screen_to_economics_order
-        if plant_run:
-            data["process_confirmation"] = PROCESS_CONFIRMATION.get()
-    return indented_json(envelope)
-
-
-def _project_route_comparison_rows(raw: str) -> str:
-    """Publish stage rows as comparison_rows so dispatch can issue a handle."""
-    envelope = json.loads(raw)
-    data = envelope.get("data")
-    if not isinstance(data, dict) or data.get("success") is not True:
-        return raw
-    if data.get("comparison_rows"):
-        return raw
-    stages = data.get("stage_results")
-    if not isinstance(stages, list) or not stages:
-        return raw
-    data["comparison_rows"] = stages
+    data = envelope["data"]
+    if basis is not None:
+        data.update(_evaluate_basis(data, **basis))
+    data["tool_name"] = "evaluate_process"
+    data["screen_to_economics_order"] = screen_to_economics_order
+    if plant_run:
+        data["process_confirmation"] = PROCESS_CONFIRMATION.get()
+    if data.get("success") is True and data.get("stage_results") and not data.get("comparison_rows"):
+        data["comparison_rows"] = data["stage_results"]  # a route's stages, so that dispatch can issue a handle
     return indented_json(envelope)
 
 
@@ -5677,14 +5627,15 @@ def evaluate_process(
         silent, origin, by_scenario = _batch_field_origin(callers)
         energy = _evaluate_energy_case(*callers[:1], held_process_basis)
         return _evaluate_process_envelope(
-            _stamp_evaluate_silent_defaults(
-                evaluate_tea_lca_scenarios(scenarios, **forwarded),
-                field_origin=origin,
-                silently_defaulted=silent,
-                energy_case=energy,
-                field_origin_by_scenario=by_scenario,
-            ),
-            screen_to_economics_order=order, plant_run=True,
+            evaluate_tea_lca_scenarios(scenarios, **forwarded),
+            screen_to_economics_order=order,
+            plant_run=True,
+            basis={
+                "field_origin": origin,
+                "silently_defaulted": silent,
+                "energy_case": energy,
+                "field_origin_by_scenario": by_scenario,
+            },
         )
     if token == "sensitivity":
         if process_config is not None and not isinstance(process_config, dict):
@@ -5751,9 +5702,7 @@ def evaluate_process(
         raw = evaluate_stored_route_tea_lca(**forwarded)
     finally:
         _STORED_ROUTE_OVERRIDE.reset(override)
-    return _project_route_comparison_rows(
-        _evaluate_process_envelope(raw, screen_to_economics_order=order, plant_run=True),
-    )
+    return _evaluate_process_envelope(raw, screen_to_economics_order=order, plant_run=True)
 
 
 def _load_process_rows_handle(
@@ -6240,123 +6189,46 @@ def _planner_grouping(exact: Mapping[str, Any]) -> dict[str, Any]:
     return grouping
 
 
-def _rank_planner_routes(
-    *,
-    operation: str,
-    handle: Any,
-    objective: Any,
-    x_metric: Any,
-    y_metric: Any,
-    order: str,
-    campaign_fingerprint: Any,
-    process_config: Any,
-    polymer_grouping: str,
-    target_polymer: Any,
-    solvent: Any,
-    energy_cases: Any,
-    allow_partial_campaign: bool,
-) -> str:
-    tool = "rank_landscape"
-    inapplicable = [
-        name for name, value in (
-            ("campaign_fingerprint", campaign_fingerprint),
-            ("process_config", process_config),
-            ("target_polymer", target_polymer),
-            ("solvent", solvent),
-            ("energy_cases", energy_cases),
-        )
-        if value not in (None, "", [])
-    ]
-    if polymer_grouping != "per_target_polymer":
-        inapplicable.append("polymer_grouping")
-    if allow_partial_campaign:
-        inapplicable.append("allow_partial_campaign")
+def _not_applicable_in_source(source: str, message: str, **details: Any) -> _ScenarioInputError:
+    return _ScenarioInputError(message, error_code="not_applicable_in_source", source=source, **details)
+
+
+def _check_planner_request(
+    operation: str, objective: Any, x_metric: Any, y_metric: Any, process_row_fields: Mapping[str, Any],
+) -> None:
+    """Refuse what only the ranking of process rows takes, and the arguments of the other operation."""
+    source = "planner_routes"
+    inapplicable = [name for name, value in process_row_fields.items() if value not in (None, "", [])]
     if inapplicable:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "those fields are not applicable on source=planner_routes",
-                error_code="not_applicable_in_source",
-                source="planner_routes",
-                inapplicable_fields=inapplicable,
-            ),
-            order,
+        raise _not_applicable_in_source(
+            source, "those fields are not applicable on source=planner_routes", inapplicable_fields=inapplicable,
         )
     if operation in {"optimum", "epsilon"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "optimum and epsilon are not legal on source=planner_routes",
-                error_code="not_applicable_in_source",
-                source="planner_routes",
-                operation=operation,
-            ),
-            order,
+        raise _not_applicable_in_source(
+            source, "optimum and epsilon are not legal on source=planner_routes", operation=operation,
         )
     if operation not in {"sort", "pareto_dominance"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "operation must be sort or pareto_dominance on planner_routes.",
-                error_code="not_applicable_in_source",
-                source="planner_routes",
-                operation=operation,
-            ),
-            order,
+        raise _not_applicable_in_source(
+            source, "operation must be sort or pareto_dominance on planner_routes.", operation=operation,
         )
     if operation == "pareto_dominance" and objective is not None:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "objective is not applicable on source=planner_routes "
-                "operation=pareto_dominance",
-                error_code="not_applicable_in_source",
-                source="planner_routes",
-                operation=operation,
-                inapplicable_fields=["objective"],
-            ),
-            order,
+        raise _not_applicable_in_source(
+            source, "objective is not applicable on source=planner_routes operation=pareto_dominance",
+            operation=operation, inapplicable_fields=["objective"],
         )
-    if operation == "sort":
-        mismatched = [
-            name for name, value in (
-                ("x_metric", x_metric),
-                ("y_metric", y_metric),
-            )
-            if value is not None
-        ]
-        if mismatched:
-            return _stamp_screen_to_economics_order(
-                tool_error(
-                    tool,
-                    "x_metric and y_metric are not applicable on "
-                    "source=planner_routes operation=sort",
-                    error_code="not_applicable_in_source",
-                    source="planner_routes",
-                    operation=operation,
-                    inapplicable_fields=mismatched,
-                ),
-                order,
-            )
-    token = handle.strip() if isinstance(handle, str) else ""
-    if not isinstance(handle, str) or not token:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool, "unknown handle", error_code="unknown_handle", handle=handle,
-            ),
-            order,
+    axes = [name for name, value in (("x_metric", x_metric), ("y_metric", y_metric)) if value is not None]
+    if operation == "sort" and axes:
+        raise _not_applicable_in_source(
+            source, "x_metric and y_metric are not applicable on source=planner_routes operation=sort",
+            operation=operation, inapplicable_fields=axes,
         )
-    record = current_tool_session()
-    stored = load_handle(record, token) if record is not None else None
-    if stored is None:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool, "unknown handle", error_code="unknown_handle", handle=token,
-            ),
-            order,
-        )
-    exact = stored.get("exact") if isinstance(stored, dict) else None
-    source_tool = stored.get("tool") if isinstance(stored, dict) else None
+
+
+def _load_plan(handle: Any) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """The handle's name, the plan stored under it, and the plan's routes."""
+    token, stored = _stored_handle(handle)
+    exact = stored.get("exact")
+    source_tool = stored.get("tool")
     sequences = exact.get("top_k_sequences") if isinstance(exact, dict) else None
     if (
         source_tool != "plan_multistage_separation"
@@ -6365,207 +6237,283 @@ def _rank_planner_routes(
         or not isinstance(sequences, list)
         or not any(isinstance(item, dict) for item in sequences)
     ):
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "handle is not a plan success with ranked paths",
-                error_code="not_plan_handle",
-                handle=token,
-                source_tool=source_tool,
-            ),
-            order,
+        raise _ScenarioInputError(
+            "handle is not a plan success with ranked paths",
+            error_code="not_plan_handle", handle=token, source_tool=source_tool,
         )
-    routes = [item for item in sequences if isinstance(item, dict)]
     breadth = exact.get("breadth")
     rule = str(exact.get("branch_rule") or "count").strip().casefold()
-    missing_or_one = breadth is None or breadth == 1
-    if missing_or_one and rule != "window":
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "rerank of a plan handle requires stage branching (m>1 or window)",
-                error_code="rerank_requires_stage_branch",
-                handle=token,
-                breadth=breadth,
-                branch_rule=rule,
-            ),
-            order,
+    if breadth in (None, 1) and rule != "window":
+        raise _ScenarioInputError(
+            "rerank of a plan handle requires stage branching (m>1 or window)",
+            error_code="rerank_requires_stage_branch", handle=token, breadth=breadth, branch_rule=rule,
         )
-    if operation == "sort":
-        if objective is None or str(objective).strip() == "":
-            return _stamp_screen_to_economics_order(
-                tool_error(
-                    tool,
-                    "source=planner_routes operation=sort requires objective",
-                    error_code="missing_objective",
-                    source="planner_routes",
-                ),
-                order,
-            )
-        objective_token = str(objective).strip()
-        objective_token = _PLANNER_OBJECTIVE_ALIASES.get(objective_token, objective_token)
-        if objective_token not in _PLANNER_SORT_OBJECTIVES:
-            return _stamp_screen_to_economics_order(
-                tool_error(
-                    tool,
-                    "objective is not applicable on source=planner_routes",
-                    error_code="not_applicable_in_source",
-                    source="planner_routes",
-                    requested=objective_token,
-                ),
-                order,
-            )
-        direction = _PLANNER_SORT_OBJECTIVES[objective_token]
-        density_extra: dict[str, Any] = {}
-        if objective_token == "max_stage_specific_volume_l_per_kg":
-            try:
-                _density_table()
-            except DensityTableRefuse as error:
-                return _stamp_screen_to_economics_order(
-                    tool_error(tool, error.message, error_code=error.error_code, **error.data),
-                    order,
-                )
-            _axis = dict(_SPECIFIC_VOLUME_AXIS)
-            _axis["table_coverage"] = _density_table()["coverage"]
-            density_extra = {
-                "specific_volume_axis": _axis,
-                "specific_volume_excluded_routes": _planner_specific_volume_exclusions(routes),
-            }
+    return token, exact, [item for item in sequences if isinstance(item, dict)]
 
-        def sort_key(route: dict[str, Any]) -> tuple[Any, ...]:
-            value = _planner_route_metric(route, objective_token)
-            missing = value is None
-            incomplete = _planner_unresolved_stages(route, objective_token) > 0
-            original = int(route.get("rank") or 0)
-            if direction == "max":
-                return (missing, incomplete, -(value or 0.0), original)
-            return (missing, incomplete, value if value is not None else math.inf, original)
 
-        ranked = sorted(routes, key=sort_key)
-        points = [
-            _planner_route_point(
-                route,
-                handle=token,
-                original_rank=int(route.get("rank") or index),
-                new_rank=index,
-                objective=objective_token,
-                x_metric=None,
-                y_metric=None,
-            )
-            for index, route in enumerate(ranked, 1)
+def _planner_objective(objective: Any) -> str:
+    if objective is None or str(objective).strip() == "":
+        raise _ScenarioInputError(
+            "source=planner_routes operation=sort requires objective",
+            error_code="missing_objective", source="planner_routes",
+        )
+    name = str(objective).strip()
+    name = _PLANNER_OBJECTIVE_ALIASES.get(name, name)
+    if name not in _PLANNER_SORT_OBJECTIVES:
+        raise _not_applicable_in_source(
+            "planner_routes", "objective is not applicable on source=planner_routes", requested=name,
+        )
+    return name
+
+
+def _mark_ties(points: list[dict[str, Any]], objective: str) -> None:
+    """Routes whose every stage has a value and whose values are equal are ties: the planner's order only breaks
+    them, so the answer must say so rather than present one as safer or greener."""
+    for point in points:
+        point["tied_with_ranks"] = [
+            other["rank"] for other in points
+            if other is not point and point[objective] is not None
+            and other[objective] == point[objective]
+            and other["unresolved_stages"] == 0 and point["unresolved_stages"] == 0
         ]
-        if objective_token in _STAGE_VALUES:
-            # Routes whose every stage has a value and whose values are equal are ties: the planner's order only
-            # breaks them, so the answer must say so rather than present one as safer or greener.
-            for route, point in zip(ranked, points):
-                point["unresolved_stages"] = _planner_unresolved_stages(route, objective_token)
-            for point in points:
-                point["tied_with_ranks"] = [
-                    other["rank"] for other in points
-                    if other is not point and point[objective_token] is not None
-                    and other[objective_token] == point[objective_token]
-                    and other["unresolved_stages"] == 0 and point["unresolved_stages"] == 0
-                ]
-        return _stamp_screen_to_economics_order(
-            tool_success(
-                tool,
-                analysis_type="planner_routes_landscape",
-                source="planner_routes",
-                operation="sort",
-                objective=objective_token,
-                objective_direction=direction,
-                landscape_points=points,
-                n_landscape_points=len(points),
-                n_returned=len(points),
-                **density_extra,
-            ),
-            order,
-        )
-    x_token = str(x_metric).strip() if x_metric is not None else _PLANNER_PARETO_X
-    y_token = str(y_metric).strip() if y_metric is not None else _PLANNER_PARETO_Y
-    if {x_token, y_token} != {_PLANNER_PARETO_X, _PLANNER_PARETO_Y}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-                tool,
-                "pareto axes on source=planner_routes are "
-                "bottleneck_selectivity_pct and min_stage_g_score",
-                error_code="not_applicable_in_source",
-                source="planner_routes",
-                x_metric=x_token,
-                y_metric=y_token,
-            ),
-            order,
-        )
-    usable = []
-    excluded_routes = []
-    for route in routes:
-        x_value = _planner_route_metric(route, x_token)
-        y_value = _planner_route_metric(route, y_token)
-        if x_value is None or y_value is None:
-            missing_axes = [name for name, value in ((x_token, x_value), (y_token, y_value)) if value is None]
-            excluded_routes.append({
-                "original_rank": int(route.get("rank") or 0),
-                "missing_axes": missing_axes,
-                "unresolved_stages": {
-                    name: _planner_unresolved_stages(route, name) for name in missing_axes
-                },
-                "reason": "no value on " + " and ".join(missing_axes) + ": the route cannot be placed on the frontier",
-            })
-            continue
-        usable.append((route, x_value, y_value))
 
-    def dominates(left: tuple[Any, float, float], right: tuple[Any, float, float]) -> bool:
-        return (
-            left[1] >= right[1] and left[2] >= right[2]
-            and (left[1] > right[1] or left[2] > right[2])
-        )
 
-    frontier_ids = {
-        id(item[0]) for item in usable
-        if not any(
-            other[0] is not item[0] and dominates(other, item)
-            for other in usable
+def _sort_planner_routes(routes: list[dict[str, Any]], handle: str, objective: str) -> dict[str, Any]:
+    direction = _PLANNER_SORT_OBJECTIVES[objective]
+    density_fields: dict[str, Any] = {}
+    if objective == "max_stage_specific_volume_l_per_kg":
+        density_fields = {
+            "specific_volume_axis": {**_SPECIFIC_VOLUME_AXIS, "table_coverage": _density_table()["coverage"]},
+            "specific_volume_excluded_routes": _planner_specific_volume_exclusions(routes),
+        }
+
+    def sort_key(route: dict[str, Any]) -> tuple[Any, ...]:
+        value = _planner_route_metric(route, objective)
+        incomplete = _planner_unresolved_stages(route, objective) > 0
+        original = int(route.get("rank") or 0)
+        if value is None:
+            return (True, incomplete, 0.0, original)
+        return (False, incomplete, -value if direction == "max" else value, original)
+
+    ranked = sorted(routes, key=sort_key)
+    points = [
+        _planner_route_point(
+            route,
+            handle=handle,
+            original_rank=int(route.get("rank") or index),
+            new_rank=index,
+            objective=objective,
+            x_metric=None,
+            y_metric=None,
         )
+        for index, route in enumerate(ranked, 1)
+    ]
+    if objective in _STAGE_VALUES:
+        for route, point in zip(ranked, points):
+            point["unresolved_stages"] = _planner_unresolved_stages(route, objective)
+        _mark_ties(points, objective)
+    return {
+        "analysis_type": "planner_routes_landscape",
+        "source": "planner_routes",
+        "operation": "sort",
+        "objective": objective,
+        "objective_direction": direction,
+        "landscape_points": points,
+        "n_landscape_points": len(points),
+        "n_returned": len(points),
+        **density_fields,
     }
+
+
+def _planner_pareto_axes(x_metric: Any, y_metric: Any) -> tuple[str, str]:
+    x_axis = str(x_metric).strip() if x_metric is not None else _PLANNER_PARETO_X
+    y_axis = str(y_metric).strip() if y_metric is not None else _PLANNER_PARETO_Y
+    if {x_axis, y_axis} != {_PLANNER_PARETO_X, _PLANNER_PARETO_Y}:
+        raise _not_applicable_in_source(
+            "planner_routes",
+            "pareto axes on source=planner_routes are bottleneck_selectivity_pct and min_stage_g_score",
+            x_metric=x_axis, y_metric=y_axis,
+        )
+    return x_axis, y_axis
+
+
+def _excluded_planner_route(route: dict[str, Any], missing_axes: list[str]) -> dict[str, Any]:
+    return {
+        "original_rank": int(route.get("rank") or 0),
+        "missing_axes": missing_axes,
+        "unresolved_stages": {name: _planner_unresolved_stages(route, name) for name in missing_axes},
+        "reason": "no value on " + " and ".join(missing_axes) + ": the route cannot be placed on the frontier",
+    }
+
+
+def _planner_route_frontier(
+    routes: list[dict[str, Any]], handle: str, exact: dict[str, Any], x_axis: str, y_axis: str,
+) -> dict[str, Any]:
+    usable = []
+    excluded = []
+    for route in routes:
+        values = {name: _planner_route_metric(route, name) for name in (x_axis, y_axis)}
+        missing = [name for name, value in values.items() if value is None]
+        if missing:
+            excluded.append(_excluded_planner_route(route, missing))
+        else:
+            usable.append((route, values[x_axis], values[y_axis]))
+
+    def dominated(item: tuple[Any, float, float]) -> bool:
+        return any(
+            x >= item[1] and y >= item[2] and (x > item[1] or y > item[2])
+            for _route, x, y in usable
+        )
+
     landscape = []
-    for index, (route, _, _) in enumerate(
-        sorted(usable, key=lambda item: (-item[1], -item[2], int(item[0].get("rank") or 0))),
-        1,
-    ):
+    ordered = sorted(usable, key=lambda item: (-item[1], -item[2], int(item[0].get("rank") or 0)))
+    for index, item in enumerate(ordered, 1):
+        route = item[0]
         point = _planner_route_point(
             route,
-            handle=token,
+            handle=handle,
             original_rank=int(route.get("rank") or index),
             new_rank=index,
             objective=None,
-            x_metric=x_token,
-            y_metric=y_token,
+            x_metric=x_axis,
+            y_metric=y_axis,
         )
-        point["is_frontier"] = id(route) in frontier_ids
+        point["is_frontier"] = not dominated(item)
         landscape.append(point)
-    frontier = [point for point in landscape if point.get("is_frontier") is True]
-    n_landscape = len(landscape)
-    n_frontier = len(frontier)
-    quality = _planner_pareto_quality(landscape, frontier, x_token, y_token)
-    return _stamp_screen_to_economics_order(
-        tool_success(
-            tool,
-            analysis_type="planner_routes_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            x_metric=x_token,
-            y_metric=y_token,
-            landscape_points=landscape,
-            frontier_points=frontier,
-            n_landscape_points=n_landscape,
-            n_frontier_points=n_frontier,
-            n_routes_considered=len(routes),
-            excluded_routes=excluded_routes,
-            grouping=_planner_grouping(exact),
-            **quality,
-        ),
-        order,
-    )
+    frontier = [point for point in landscape if point["is_frontier"]]
+    return {
+        "analysis_type": "planner_routes_landscape",
+        "source": "planner_routes",
+        "operation": "pareto_dominance",
+        "x_metric": x_axis,
+        "y_metric": y_axis,
+        "landscape_points": landscape,
+        "frontier_points": frontier,
+        "n_landscape_points": len(landscape),
+        "n_frontier_points": len(frontier),
+        "n_routes_considered": len(routes),
+        "excluded_routes": excluded,
+        "grouping": _planner_grouping(exact),
+        **_planner_pareto_quality(landscape, frontier, x_axis, y_axis),
+    }
+
+
+def _rank_planner_routes(
+    *, operation: str, handle: Any, objective: Any, x_metric: Any, y_metric: Any, process_row_fields: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The answer to a rerank of the routes of a stored plan."""
+    _check_planner_request(operation, objective, x_metric, y_metric, process_row_fields)
+    token, exact, routes = _load_plan(handle)
+    if operation == "sort":
+        return _sort_planner_routes(routes, token, _planner_objective(objective))
+    return _planner_route_frontier(routes, token, exact, *_planner_pareto_axes(x_metric, y_metric))
+
+
+def _process_rows_sort_metric(operation: str, objective: Any, x_metric: Any, y_metric: Any) -> str | None:
+    """What process rows are sorted by, or None for the frontier; refuses the arguments only a plan's routes take."""
+    sort_metric = None
+    if operation == "sort":
+        name = "msp_usd_per_kg" if objective is None else str(objective).strip()
+        sort_metric = name if name in _PROCESS_ROWS_SORT_OBJECTIVES else None
+    given = {
+        "objective": objective if sort_metric is None else None,
+        "x_metric": x_metric,
+        "y_metric": y_metric,
+    }
+    inapplicable = [name for name, value in given.items() if value is not None]
+    if inapplicable:
+        raise _not_applicable_in_source(
+            "process_rows",
+            "objective, x_metric, and y_metric are not applicable on source=process_rows",
+            inapplicable_fields=inapplicable,
+        )
+    if operation in {"optimum", "epsilon"}:
+        raise _not_applicable_in_source(
+            "process_rows", "optimum and epsilon are not legal on source=process_rows", operation=operation,
+        )
+    if operation not in {"sort", "pareto_dominance"}:
+        raise _not_applicable_in_source(
+            "process_rows", "operation must be sort or pareto_dominance on process_rows.", operation=operation,
+        )
+    return sort_metric
+
+
+def _campaign_request(process_config: Any, energy_cases: Any) -> dict[str, Any]:
+    if process_config is not None and not isinstance(process_config, dict):
+        raise _ScenarioInputError("process_config must be an object.", error_code="invalid_admitted_record_query")
+    requested = dict(process_config or {})
+    if energy_cases:
+        requested["energy_cases"] = list(energy_cases)
+    return requested
+
+
+def _campaign_filters(target_polymer: Any, solvent: Any) -> tuple[list[str] | None, str | None]:
+    """The polymers and the solvent to keep rows of, by their own names; None where the caller named none."""
+    polymers = None
+    try:
+        if target_polymer not in (None, "", []):
+            polymers = _expand_polymers(
+                target_polymer if isinstance(target_polymer, list) else [target_polymer], "target polymer",
+            )
+        return polymers, _resolve_solvent(solvent) if solvent else None
+    except (_ScenarioInputError, _InputError):
+        raise
+    except ValueError as error:
+        raise _ScenarioInputError(str(error), error_code="invalid_admitted_record_query") from None
+
+
+def _rank_process_rows(
+    *,
+    handle: Any,
+    campaign_fingerprint: Any,
+    requested: dict[str, Any],
+    allow_partial: bool,
+    target_polymer: Any,
+    solvent: Any,
+    **ranking: Any,
+) -> dict[str, Any]:
+    """The answer to a ranking of runs that exist already: those of a handle, or those of a registered campaign."""
+    from . import tea_ranking
+
+    polymers, resolved_solvent = _campaign_filters(target_polymer, solvent)
+    ranking.update(polymers=polymers, solvent=resolved_solvent)
+    campaign = {
+        "analysis_type": "campaign_process_rows_landscape", "engine_mode": "campaign", "source": "process_rows",
+    }
+    if handle is None:
+        bound = tea_ranking.prepare_registered_campaign(
+            fingerprint=campaign_fingerprint, requested=requested, allow_partial=allow_partial,
+        )
+        return {**campaign, **tea_ranking.rank_process_rows(bound, **ranking)}
+    _source_tool, rows, stored = _load_process_rows_handle(handle)
+    campaign_exact = _campaign_handle_exact(stored)
+    if campaign_exact is None:
+        return {
+            "analysis_type": "process_rows_landscape",
+            "engine_mode": _rank_handle_engine_mode(rows),
+            "source": "process_rows",
+            **tea_ranking.rank_handle_process_rows(rows, **ranking),
+        }
+    fingerprint = str(campaign_exact.get("campaign_fingerprint") or "").strip()
+    supplied = str(campaign_fingerprint or "").strip()
+    if supplied and supplied.casefold() != fingerprint.casefold():
+        raise tea_ranking.CampaignConsumeError(
+            "campaign_fingerprint disagrees with the handle",
+            error_code="campaign_fingerprint_mismatch",
+            supplied=supplied,
+            canonical=fingerprint,
+        )
+    if requested:
+        tea_ranking.prepare_registered_campaign(
+            fingerprint=fingerprint, requested=requested, allow_partial=allow_partial,
+        )
+    return {**campaign, **tea_ranking.rank_handle_process_rows(
+        rows,
+        **ranking,
+        skip_campaign_identity=False,
+        canonical=fingerprint.casefold(),
+        extra_census=_campaign_rank_census(campaign_exact),
+    )}
 
 
 def _live_tea_unless_planner_routes(function: Callable[..., str]) -> Callable[..., str]:
@@ -6627,236 +6575,54 @@ def rank_landscape(
         order = _screen_to_economics_order_token(screen_to_economics_order)
     except _ScenarioInputError as error:
         return _refusal(tool, error)
-    source_token = str(source or "process_rows").strip().casefold()
-    operation_token = str(operation or "pareto_dominance").strip().casefold()
-    grouping_token = str(
-        polymer_grouping or "per_target_polymer"
-    ).strip().casefold()
-    if grouping_token not in {"per_target_polymer", "mixed_polymer"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "polymer_grouping must be per_target_polymer or mixed_polymer.",
-            error_code="invalid_admitted_record_query",
-        ), order,
-        )
-    if source_token not in {"process_rows", "planner_routes"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "source must be process_rows or planner_routes.",
-            error_code="invalid_admitted_record_query",
-        ), order,
-        )
-    if source_token == "planner_routes":
-        return _rank_planner_routes(
-            operation=operation_token,
-            handle=handle,
-            objective=objective,
-            x_metric=x_metric,
-            y_metric=y_metric,
-            order=order,
-            campaign_fingerprint=campaign_fingerprint,
-            process_config=process_config,
-            polymer_grouping=grouping_token,
-            target_polymer=target_polymer,
-            solvent=solvent,
-            energy_cases=energy_cases,
-            allow_partial_campaign=allow_partial_campaign,
-        )
-    process_rows_sort_metric = None
-    if operation_token == "sort":
-        if objective is None:
-            process_rows_sort_metric = "msp_usd_per_kg"
-        elif str(objective).strip() in _PROCESS_ROWS_SORT_OBJECTIVES:
-            process_rows_sort_metric = str(objective).strip()
-    inapplicable_fields = [
-        name for name, value in (
-            ("objective", objective),
-            ("x_metric", x_metric),
-            ("y_metric", y_metric),
-        )
-        if value is not None
-        and not (
-            name == "objective"
-            and process_rows_sort_metric is not None
-            and objective is not None
-        )
-    ]
-    if inapplicable_fields:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "objective, x_metric, and y_metric are not applicable on "
-            "source=process_rows",
-            error_code="not_applicable_in_source",
-            source=source_token,
-            inapplicable_fields=inapplicable_fields,
-        ), order,
-        )
-    if operation_token in {"optimum", "epsilon"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "optimum and epsilon are not legal on source=process_rows",
-            error_code="not_applicable_in_source",
-            source=source_token,
-            operation=operation_token,
-        ), order,
-        )
-    if operation_token not in {"sort", "pareto_dominance"}:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "operation must be sort or pareto_dominance on process_rows.",
-            error_code="not_applicable_in_source",
-            source=source_token,
-            operation=operation_token,
-        ), order,
-        )
-    if process_config is not None and not isinstance(process_config, dict):
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool,
-            "process_config must be an object.",
-            error_code="invalid_admitted_record_query",
-        ), order,
-        )
     from . import tea_ranking
 
-    requested = dict(process_config or {})
-    if energy_cases:
-        requested["energy_cases"] = list(energy_cases)
-    polymers = None
-    resolved_solvent = None
+    source = str(source or "process_rows").strip().casefold()
+    operation = str(operation or "pareto_dominance").strip().casefold()
+    polymer_grouping = str(polymer_grouping or "per_target_polymer").strip().casefold()
     try:
-        if target_polymer not in (None, "", []):
-            supplied = (
-                target_polymer
-                if isinstance(target_polymer, list)
-                else [target_polymer]
+        if polymer_grouping not in {"per_target_polymer", "mixed_polymer"}:
+            raise _ScenarioInputError(
+                "polymer_grouping must be per_target_polymer or mixed_polymer.",
+                error_code="invalid_admitted_record_query",
             )
-            polymers = _expand_polymers(supplied, "target polymer")
-        if solvent:
-            resolved_solvent = _resolve_solvent(solvent)
-    except _ScenarioInputError as error:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        ), order,
-        )
-    except _InputError as error:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        ), order,
-        )
-    except ValueError as error:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool, str(error), error_code="invalid_admitted_record_query",
-        ), order,
-        )
-    if handle is not None:
-        try:
-            _source_tool, rows, stored = _load_process_rows_handle(handle)
-            campaign_exact = _campaign_handle_exact(stored)
-            if campaign_exact is not None:
-                handle_fp = str(
-                    campaign_exact.get("campaign_fingerprint") or "",
-                ).strip()
-                supplied_fp = str(campaign_fingerprint or "").strip()
-                if supplied_fp and supplied_fp.casefold() != handle_fp.casefold():
-                    raise tea_ranking.CampaignConsumeError(
-                        "campaign_fingerprint disagrees with the handle",
-                        error_code="campaign_fingerprint_mismatch",
-                        supplied=supplied_fp,
-                        canonical=handle_fp,
-                    )
-                if requested:
-                    tea_ranking.prepare_registered_campaign(
-                        fingerprint=handle_fp,
-                        requested=requested,
-                        allow_partial=allow_partial_campaign,
-                    )
-                payload = tea_ranking.rank_handle_process_rows(
-                    rows,
-                    polymers=polymers,
-                    solvent=resolved_solvent,
-                    polymer_grouping=grouping_token,
-                    operation=operation_token,
-                    skip_campaign_identity=False,
-                    canonical=handle_fp.casefold(),
-                    extra_census=_campaign_rank_census(campaign_exact),
-                    sort_metric=process_rows_sort_metric,
-                )
-                return _stamp_screen_to_economics_order(
-                    tool_success(
-                    tool,
-                    analysis_type="campaign_process_rows_landscape",
-                    engine_mode="campaign",
-                    source="process_rows",
-                    **payload,
-                ), order,
-                )
-            payload = tea_ranking.rank_handle_process_rows(
-                rows,
-                polymers=polymers,
-                solvent=resolved_solvent,
-                polymer_grouping=grouping_token,
-                operation=operation_token,
-                sort_metric=process_rows_sort_metric,
+        if source not in {"process_rows", "planner_routes"}:
+            raise _ScenarioInputError(
+                "source must be process_rows or planner_routes.", error_code="invalid_admitted_record_query",
             )
-        except _ScenarioInputError as error:
-            return _stamp_screen_to_economics_order(
-                tool_error(
-                tool, str(error), error_code=error.error_code, **error.details,
-            ), order,
+        if source == "planner_routes":
+            answer = _rank_planner_routes(
+                operation=operation,
+                handle=handle,
+                objective=objective,
+                x_metric=x_metric,
+                y_metric=y_metric,
+                process_row_fields={
+                    "campaign_fingerprint": campaign_fingerprint,
+                    "process_config": process_config,
+                    "target_polymer": target_polymer,
+                    "solvent": solvent,
+                    "energy_cases": energy_cases,
+                    "polymer_grouping": polymer_grouping if polymer_grouping != "per_target_polymer" else None,
+                    "allow_partial_campaign": allow_partial_campaign or None,
+                },
             )
-        except tea_ranking.CampaignConsumeError as error:
-            return _stamp_screen_to_economics_order(
-                tool_error(
-                tool, str(error), error_code=error.error_code, **error.details,
-            ), order,
+        else:
+            sort_metric = _process_rows_sort_metric(operation, objective, x_metric, y_metric)
+            answer = _rank_process_rows(
+                handle=handle,
+                campaign_fingerprint=campaign_fingerprint,
+                requested=_campaign_request(process_config, energy_cases),
+                sort_metric=sort_metric,
+                allow_partial=allow_partial_campaign,
+                target_polymer=target_polymer,
+                solvent=solvent,
+                polymer_grouping=polymer_grouping,
+                operation=operation,
             )
-        return _stamp_screen_to_economics_order(
-            tool_success(
-            tool,
-            analysis_type="process_rows_landscape",
-            engine_mode=_rank_handle_engine_mode(rows),
-            source="process_rows",
-            **payload,
-        ), order,
-        )
-    try:
-        bound = tea_ranking.prepare_registered_campaign(
-            fingerprint=campaign_fingerprint,
-            requested=requested,
-            allow_partial=allow_partial_campaign,
-        )
-        payload = tea_ranking.rank_process_rows(
-            bound,
-            polymers=polymers,
-            solvent=resolved_solvent,
-            polymer_grouping=grouping_token,
-            operation=operation_token,
-            sort_metric=process_rows_sort_metric,
-        )
-    except tea_ranking.CampaignConsumeError as error:
-        return _stamp_screen_to_economics_order(
-            tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        ), order,
-        )
-    return _stamp_screen_to_economics_order(
-        tool_success(
-        tool,
-        analysis_type="campaign_process_rows_landscape",
-        engine_mode="campaign",
-        source="process_rows",
-        **payload,
-    ), order,
-    )
+    except (_ScenarioInputError, _InputError, tea_ranking.CampaignConsumeError) as error:
+        return _refusal(tool, error, screen_to_economics_order=order)
+    return tool_success(tool, **answer, screen_to_economics_order=order)
 
 
 @_requires_live_tea
