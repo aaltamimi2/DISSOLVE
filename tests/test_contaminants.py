@@ -656,7 +656,7 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
         finished.set()
         return {"orcacosmo": dest}
 
-    monkeypatch.setattr(cl, "_SOLUTE_DFT_RUNNER", runner)
+    monkeypatch.setattr(cl, "run_dft_orca", runner)
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/contaminant logp --smiles CCO") is False
     assert not finished.is_set()  # the command is back while its run is still held
@@ -698,7 +698,7 @@ def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch)
         finished.set()
         return {"orcacosmo": dest}
 
-    monkeypatch.setattr(cl, "_SOLVENT_DFT_RUNNER", runner)
+    monkeypatch.setattr(cl, "run_dft_orca", runner)
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/contaminant logp --solvent-dft 1-octanol") is False
     assert not finished.is_set()  # the command is back while its run is still held
@@ -1403,7 +1403,7 @@ def test_new_simulations_are_optional_and_the_doctor_says_where_to_get_them(monk
     with pytest.raises(cl.CosmoDependencyError, match="orcaforum.kofo.mpg.de"):
         monkeypatch.delenv("ORCA_BIN")
         monkeypatch.setattr(shutil, "which", lambda name: None)
-        cl.run_solute_dft_orca({"work_dir": tmp_path, "inchikey": "X", "smiles": "C"})
+        cl.run_dft_orca({"work_dir": tmp_path, "inchikey": "X", "smiles": "C"})
 
 
 def test_orca_opt_input_names_the_parameterised_level():

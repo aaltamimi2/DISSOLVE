@@ -1272,10 +1272,6 @@ def _surface_pairs(
 # P-4c -- async solute DFT job. CLI must not block. Four serial ORCA slots.
 # ======================================================================
 
-_SOLUTE_DFT_RUNNER: Callable[..., dict[str, Any]] | None = None
-_SOLVENT_DFT_RUNNER: Callable[..., dict[str, Any]] | None = None
-
-
 def _jobs_root(jobs_dir: str | Path | None = None) -> Path:
     if jobs_dir is not None:
         return Path(jobs_dir)
@@ -1400,8 +1396,15 @@ def _read_job(handle: str, *, jobs_dir: str | Path | None = None) -> dict[str, A
     return loaded if isinstance(loaded, dict) else None
 
 
-def _canonical_solute_orcacosmo(inchikey: str, artifacts_dir: str | Path) -> Path:
-    return Path(artifacts_dir) / f"{inchikey}_cosmo.solute.orcacosmo"
+def _species(job: Mapping[str, Any]) -> str:
+    """A job that names a ``solvent_key`` makes that library solvent's surface, any other job a solute's."""
+    return "solvent" if job.get("solvent_key") else "solute"
+
+
+def _canonical_orcacosmo(job: Mapping[str, Any], artifacts_dir: str | Path) -> Path:
+    """Where the finished surface of a job is kept."""
+    stem = ORCA_SOLVENT_FILE_STEMS[job["solvent_key"]] if job.get("solvent_key") else job["inchikey"]
+    return Path(artifacts_dir) / f"{stem}_cosmo.solute.orcacosmo"
 
 
 def _unlink_orcacosmo_files(paths: Sequence[Path | str | None]) -> None:
@@ -1423,19 +1426,18 @@ def _unlink_orcacosmo_files(paths: Sequence[Path | str | None]) -> None:
             pass
 
 
-def _discard_unverified_solute_orcacosmo(
-    inchikey: str,
-    artifacts_dir: str | Path,
-    dest: str | Path | None = None,
+def _discard_unverified_orcacosmo(
+    job: Mapping[str, Any], artifacts_dir: str | Path, dest: str | Path | None = None,
 ) -> None:
     """Identity refuse must not leave a surface the next submit can reuse as 24a.
 
-    Discard every path ``orca_solute_cosmo_path`` will accept, plus the runner dest.
+    Discard every path ``orca_solute_cosmo_path`` / ``orca_solvent_cosmo_path`` will accept, plus the runner dest.
     """
-    targets = list(_orca_solute_cosmo_candidates(inchikey, artifacts_dir=artifacts_dir))
-    if dest is not None:
-        targets.append(Path(dest))
-    _unlink_orcacosmo_files(targets)
+    if job.get("solvent_key"):
+        targets = _orca_solvent_cosmo_candidates(job["solvent_key"], artifacts_dir=artifacts_dir)
+    else:
+        targets = _orca_solute_cosmo_candidates(job["inchikey"], artifacts_dir=artifacts_dir)
+    _unlink_orcacosmo_files([*targets, dest])
 
 
 def _classify_job_solvents(
@@ -1466,8 +1468,8 @@ ORCA_MISSING = (
 )
 
 
-def run_solute_dft_orca(ctx: Mapping[str, Any]) -> dict[str, Any]:
-    """Serial ORCA geometry + COSMO surface for one solute. No ``%pal``."""
+def run_dft_orca(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    """Serial ORCA geometry + COSMO surface for one solute or library solvent. No ``%pal``."""
     orca = os.environ.get("ORCA_BIN") or shutil.which("orca")
     if not orca:
         raise CosmoDependencyError(ORCA_MISSING)
@@ -1491,55 +1493,72 @@ def run_solute_dft_orca(ctx: Mapping[str, Any]) -> dict[str, Any]:
         "--orca", str(orca),
     ]
     completed = subprocess.run(argv, check=False, capture_output=True, text=True)
+    species = _species(ctx)
     if completed.returncode != 0:
+        stage = "ORCA solvent stage" if species == "solvent" else "ORCA stage"
         raise CosmoError(
-            f"ORCA stage failed exit={completed.returncode}: "
+            f"{stage} failed exit={completed.returncode}: "
             f"{(completed.stderr or completed.stdout or '')[:300]}"
         )
     produced = work / f"{inchikey}_cosmo.solute.orcacosmo"
     if not produced.is_file():
-        raise CosmoError("ORCA stage produced no solute .orcacosmo")
+        raise CosmoError(f"ORCA stage produced no {species} .orcacosmo")
     opt_xyz = work / f"{inchikey}.opt.xyz"
-    if opt_xyz.is_file():
-        verify_identity(opt_xyz, inchikey)
-    dest = _canonical_solute_orcacosmo(inchikey, ctx["artifacts_dir"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if produced.resolve() != dest.resolve():
-        shutil.copy2(produced, dest)
-    return {
-        "orcacosmo": dest,
-        "opt_xyz": opt_xyz if opt_xyz.is_file() else xyz,
-        "intake_xyz": xyz,
-        "argv": argv,
-        "pal": False,
-        "maxcore_mb": DFT_MAXCORE_MB,
-    }
-
-
-def _active_solute_dft_runner() -> Callable[..., dict[str, Any]]:
-    return _SOLUTE_DFT_RUNNER if _SOLUTE_DFT_RUNNER is not None else run_solute_dft_orca
+    return {"orcacosmo": produced, "opt_xyz": opt_xyz if opt_xyz.is_file() else xyz}
 
 
 def _stamp_job_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _run_solute_dft_worker(
+def _add_held_deltas(
+    record: dict[str, Any],
+    *,
+    artifacts_dir: Path,
+    solvents_dir: str | Path | None,
+    ln_gamma: Callable[..., float] | None,
+) -> None:
+    """The Δ logD a solute job was submitted for, in the solvents that hold a surface."""
+    if not record["held_solvents"]:
+        return
+    computed = compute_delta_logd(
+        record["smiles"],
+        record["held_solvents"],
+        reference=record["reference"],
+        solvents_dir=solvents_dir,
+        artifacts_dir=artifacts_dir,
+        ln_gamma=ln_gamma,
+    )
+    record["result"] = computed
+    record["validation_status"] = computed.get("validation_status")
+    record["validated_ok"] = computed.get("validated_ok")
+
+
+def _run_dft_worker(
     handle: str,
     *,
     jobs_dir: str | Path | None,
     artifacts_dir: Path,
-    solvents_dir: str | Path | None,
-    ln_gamma: Callable[..., float] | None,
     runner: Callable[..., dict[str, Any]],
+    solvents_dir: str | Path | None = None,
+    ln_gamma: Callable[..., float] | None = None,
 ) -> None:
+    """Run a queued job and write how it ended: the surface, kept only when it is the molecule asked for, and for a
+    solute the Δ logD it was submitted for."""
     record = _read_job(handle, jobs_dir=jobs_dir)
     if record is None:
         return
+    species = _species(record)
     record["status"] = "running"
     record["updated_at"] = _stamp_job_now()
     _write_job(record, jobs_dir=jobs_dir)
     produced: dict[str, Any] | None = None
+
+    def failed(error_code: str, error: str) -> None:
+        record.update(status="failed", error_code=error_code, error=error, result=None)
+        if species == "solvent":  # a failed solute job still reads success: true
+            record["success"] = False
+
     try:
         with acquire_dft_slot(jobs_dir=jobs_dir):
             produced = runner({
@@ -1548,63 +1567,56 @@ def _run_solute_dft_worker(
                 "inchikey": record["inchikey"],
                 "work_dir": str(_job_dir(handle, jobs_dir) / "work"),
                 "artifacts_dir": str(artifacts_dir),
-                "solvents": list(record.get("solvents") or []),
-                "reference": record.get("reference") or "water",
+                **{key: record[key] for key in ("solvent_key", "solvents", "reference") if key in record},
             })
         opt_xyz = produced.get("opt_xyz")
         if opt_xyz:
             verify_identity(opt_xyz, record["inchikey"])
         dest = produced.get("orcacosmo")
         if dest is None or not Path(dest).is_file():
-            raise CosmoError("solute DFT runner produced no .orcacosmo")
-        canonical = _canonical_solute_orcacosmo(record["inchikey"], artifacts_dir)
+            raise CosmoError(f"{species} DFT runner produced no .orcacosmo")
+        canonical = _canonical_orcacosmo(record, artifacts_dir)
         if Path(dest).resolve() != canonical.resolve():
             canonical.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dest, canonical)
+        if species == "solvent":
+            _stamp_orca_24a_surface(canonical)
         record["dft_ran"] = True
         record["reused"] = False
-        record["solute_orcacosmo"] = str(canonical)
-        held_keys = list(record.get("held_solvents") or [])
-        if held_keys:
-            computed = compute_delta_logd(
-                record["smiles"],
-                held_keys,
-                reference=record.get("reference") or "water",
-                solvents_dir=solvents_dir,
-                artifacts_dir=artifacts_dir,
-                ln_gamma=ln_gamma,
-            )
-            record["result"] = computed
-            record["validation_status"] = computed.get("validation_status")
-            record["validated_ok"] = computed.get("validated_ok")
-        else:
-            record["validation_status"] = VALIDATION_NO_BASIS
-            record["validated_ok"] = False
+        record[f"{species}_orcacosmo"] = str(canonical)
+        if species == "solute":
+            _add_held_deltas(record, artifacts_dir=artifacts_dir, solvents_dir=solvents_dir, ln_gamma=ln_gamma)
         record["status"] = "done"
         record["error_code"] = None
     except CosmoIdentityError as exc:
-        leftover = None if produced is None else produced.get("orcacosmo")
-        _discard_unverified_solute_orcacosmo(
-            record["inchikey"], artifacts_dir, dest=leftover,
+        _discard_unverified_orcacosmo(
+            record, artifacts_dir, dest=None if produced is None else produced.get("orcacosmo"),
         )
-        record["status"] = "failed"
-        record["error_code"] = "identity_changed"
-        record["error"] = str(exc)
-        record["result"] = None
-        record["dft_ran"] = bool(record.get("dft_ran"))
-        record["solute_orcacosmo"] = None
+        failed("identity_changed", str(exc))
+        record[f"{species}_orcacosmo"] = None
     except CosmoDependencyError as exc:
-        record["status"] = "failed"
-        record["error_code"] = "orca_unavailable"
-        record["error"] = str(exc)
-        record["result"] = None
+        failed("orca_unavailable", str(exc))
     except Exception as exc:
-        record["status"] = "failed"
-        record["error_code"] = record.get("error_code") or "solute_dft_failed"
-        record["error"] = f"{type(exc).__name__}: {exc}"
-        record["result"] = None
+        failed(record.get("error_code") or f"{species}_dft_failed", f"{type(exc).__name__}: {exc}")
     record["updated_at"] = _stamp_job_now()
     _write_job(record, jobs_dir=jobs_dir)
+
+
+def _start_dft_job(
+    record: dict[str, Any], *, jobs_dir: Path, runner: Callable[..., dict[str, Any]] | None, background: bool,
+    **worker: Any,
+) -> dict[str, Any]:
+    """Queue a job, run it in a daemon thread or here and now, and return its record."""
+    handle = record["handle"]
+    _write_job(record, jobs_dir=jobs_dir)
+    worker.update(jobs_dir=jobs_dir, runner=runner if runner is not None else run_dft_orca)
+    if background:
+        threading.Thread(
+            target=_run_dft_worker, args=(handle,), kwargs=worker, daemon=True, name=f"{_species(record)}-dft-{handle}",
+        ).start()
+        return record
+    _run_dft_worker(handle, **worker)
+    return _read_job(handle, jobs_dir=jobs_dir) or record
 
 
 def submit_solute_dft_job(
@@ -1709,53 +1721,17 @@ def submit_solute_dft_job(
         _write_job(record, jobs_dir=jobs_root)
         return record
 
+    deltas = dict(artifacts_dir=artifacts, solvents_dir=solvents_dir, ln_gamma=ln_gamma)
     if existing is not None:
         record["reused"] = True
-        record["dft_ran"] = False
         record["solute_orcacosmo"] = str(existing)
-        if held:
-            computed = compute_delta_logd(
-                smiles,
-                [row["solvent_key"] for row in held],
-                reference=ref_name,
-                solvents_dir=solvents_dir,
-                artifacts_dir=artifacts,
-                ln_gamma=ln_gamma,
-            )
-            record["result"] = computed
-            record["validation_status"] = computed.get("validation_status")
-            record["validated_ok"] = computed.get("validated_ok")
-            record["success"] = computed.get("success")
-        else:
-            record["validation_status"] = ingested.get("validation_status") or VALIDATION_NO_BASIS
-            record["success"] = True
+        _add_held_deltas(record, **deltas)
+        if record["result"] is not None:
+            record["success"] = record["result"].get("success")
         record["status"] = "done"
         _write_job(record, jobs_dir=jobs_root)
         return record
-
-    _write_job(record, jobs_dir=jobs_root)
-    active_runner = runner if runner is not None else _active_solute_dft_runner()
-    kwargs = dict(
-        jobs_dir=jobs_root,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents_dir,
-        ln_gamma=ln_gamma,
-        runner=active_runner,
-    )
-    if background:
-        thread = threading.Thread(
-            target=_run_solute_dft_worker,
-            args=(handle,),
-            kwargs=kwargs,
-            daemon=True,
-            name=f"solute-dft-{handle}",
-        )
-        thread.start()
-        record["status"] = "queued"
-        record["success"] = True
-        return record
-    _run_solute_dft_worker(handle, **kwargs)
-    return _read_job(handle, jobs_dir=jobs_root) or record
+    return _start_dft_job(record, jobs_dir=jobs_root, runner=runner, background=background, **deltas)
 
 
 def solute_dft_job_status(
@@ -1785,26 +1761,6 @@ def solute_dft_job_status(
     return loaded
 
 
-def _canonical_solvent_orcacosmo(key: str, artifacts_dir: str | Path) -> Path:
-    stem = ORCA_SOLVENT_FILE_STEMS[key]
-    return Path(artifacts_dir) / f"{stem}_cosmo.solute.orcacosmo"
-
-
-def _discard_unverified_solvent_orcacosmo(
-    key: str,
-    artifacts_dir: str | Path,
-    dest: str | Path | None = None,
-) -> None:
-    """Identity refuse must not leave a surface the next submit can reuse as 24a.
-
-    Discard every path ``orca_solvent_cosmo_path`` will accept, plus the runner dest.
-    """
-    targets = list(_orca_solvent_cosmo_candidates(key, artifacts_dir=artifacts_dir))
-    if dest is not None:
-        targets.append(Path(dest))
-    _unlink_orcacosmo_files(targets)
-
-
 def _stamp_orca_24a_surface(path: Path) -> Path:
     """Write route/parameterisation onto a new ORCA surface. Never onto COSMObase."""
     stamp = (
@@ -1829,135 +1785,6 @@ def _solvent_library_disposition(key: str) -> str:
     if key in P4D_WAVE2_SOLVENTS or key in ORCA_ROUTE_SOLVENTS:
         return "later_wave"
     return "unknown"
-
-
-def _active_solvent_dft_runner() -> Callable[..., dict[str, Any]]:
-    return _SOLVENT_DFT_RUNNER if _SOLVENT_DFT_RUNNER is not None else run_solvent_dft_orca
-
-
-def run_solvent_dft_orca(ctx: Mapping[str, Any]) -> dict[str, Any]:
-    """Serial ORCA geometry + COSMO surface for one library solvent. No ``%pal``."""
-    orca = os.environ.get("ORCA_BIN") or shutil.which("orca")
-    if not orca:
-        raise CosmoDependencyError(ORCA_MISSING)
-    work = Path(ctx["work_dir"])
-    work.mkdir(parents=True, exist_ok=True)
-    inchikey = str(ctx["inchikey"])
-    key = str(ctx["solvent_key"])
-    conformers = generate_conformers(str(ctx["smiles"]))
-    xyz = write_xyz(conformers[0][0], work / "intake.xyz", comment=inchikey)
-    verify_identity(xyz, inchikey)
-    script = RUN_ORCA_STAGE
-    if not script.is_file():
-        raise CosmoDependencyError(f"ORCA stage script is missing: {script}")
-    argv = [
-        sys.executable,
-        str(script),
-        "--xyz", str(xyz),
-        "--tag", inchikey,
-        "--outdir", str(work),
-        "--maxcore", str(DFT_MAXCORE_MB),
-        "--expect-inchikey", inchikey,
-        "--orca", str(orca),
-    ]
-    completed = subprocess.run(argv, check=False, capture_output=True, text=True)
-    if completed.returncode != 0:
-        raise CosmoError(
-            f"ORCA solvent stage failed exit={completed.returncode}: "
-            f"{(completed.stderr or completed.stdout or '')[:300]}"
-        )
-    produced = work / f"{inchikey}_cosmo.solute.orcacosmo"
-    if not produced.is_file():
-        raise CosmoError("ORCA stage produced no solvent .orcacosmo")
-    opt_xyz = work / f"{inchikey}.opt.xyz"
-    if opt_xyz.is_file():
-        verify_identity(opt_xyz, inchikey)
-    dest = _canonical_solvent_orcacosmo(key, ctx["artifacts_dir"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if produced.resolve() != dest.resolve():
-        shutil.copy2(produced, dest)
-    _stamp_orca_24a_surface(dest)
-    return {
-        "orcacosmo": dest,
-        "opt_xyz": opt_xyz if opt_xyz.is_file() else xyz,
-        "intake_xyz": xyz,
-        "argv": argv,
-        "pal": False,
-        "maxcore_mb": DFT_MAXCORE_MB,
-        "solvent_key": key,
-    }
-
-
-def _run_solvent_dft_worker(
-    handle: str,
-    *,
-    jobs_dir: str | Path | None,
-    artifacts_dir: Path,
-    runner: Callable[..., dict[str, Any]],
-) -> None:
-    record = _read_job(handle, jobs_dir=jobs_dir)
-    if record is None:
-        return
-    record["status"] = "running"
-    record["updated_at"] = _stamp_job_now()
-    _write_job(record, jobs_dir=jobs_dir)
-    produced: dict[str, Any] | None = None
-    try:
-        with acquire_dft_slot(jobs_dir=jobs_dir):
-            produced = runner({
-                "handle": handle,
-                "smiles": record["smiles"],
-                "inchikey": record["inchikey"],
-                "solvent_key": record["solvent_key"],
-                "work_dir": str(_job_dir(handle, jobs_dir) / "work"),
-                "artifacts_dir": str(artifacts_dir),
-            })
-        opt_xyz = produced.get("opt_xyz")
-        if opt_xyz:
-            verify_identity(opt_xyz, record["inchikey"])
-        dest = produced.get("orcacosmo")
-        if dest is None or not Path(dest).is_file():
-            raise CosmoError("solvent DFT runner produced no .orcacosmo")
-        canonical = _canonical_solvent_orcacosmo(record["solvent_key"], artifacts_dir)
-        if Path(dest).resolve() != canonical.resolve():
-            canonical.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dest, canonical)
-        _stamp_orca_24a_surface(canonical)
-        record["dft_ran"] = True
-        record["reused"] = False
-        record["solvent_orcacosmo"] = str(canonical)
-        record["route"] = ORCA_ROUTE
-        record["parameterisation"] = ORCA_PARAMETERISATION
-        record["status"] = "done"
-        record["error_code"] = None
-        record["success"] = True
-        record["result"] = None
-    except CosmoIdentityError as exc:
-        leftover = None if produced is None else produced.get("orcacosmo")
-        _discard_unverified_solvent_orcacosmo(
-            record["solvent_key"], artifacts_dir, dest=leftover,
-        )
-        record["status"] = "failed"
-        record["error_code"] = "identity_changed"
-        record["error"] = str(exc)
-        record["result"] = None
-        record["dft_ran"] = bool(record.get("dft_ran"))
-        record["success"] = False
-        record["solvent_orcacosmo"] = None
-    except CosmoDependencyError as exc:
-        record["status"] = "failed"
-        record["error_code"] = "orca_unavailable"
-        record["error"] = str(exc)
-        record["result"] = None
-        record["success"] = False
-    except Exception as exc:
-        record["status"] = "failed"
-        record["error_code"] = record.get("error_code") or "solvent_dft_failed"
-        record["error"] = f"{type(exc).__name__}: {exc}"
-        record["result"] = None
-        record["success"] = False
-    record["updated_at"] = _stamp_job_now()
-    _write_job(record, jobs_dir=jobs_dir)
 
 
 def submit_solvent_dft_job(
@@ -2088,23 +1915,9 @@ def submit_solvent_dft_job(
         "updated_at": _stamp_job_now(),
     }
 
-    _write_job(record, jobs_dir=jobs_root)
-    active_runner = runner if runner is not None else _active_solvent_dft_runner()
-    kwargs = dict(jobs_dir=jobs_root, artifacts_dir=artifacts, runner=active_runner)
-    if background:
-        thread = threading.Thread(
-            target=_run_solvent_dft_worker,
-            args=(handle,),
-            kwargs=kwargs,
-            daemon=True,
-            name=f"solvent-dft-{handle}",
-        )
-        thread.start()
-        record["status"] = "queued"
-        record["success"] = True
-        return record
-    _run_solvent_dft_worker(handle, **kwargs)
-    return _read_job(handle, jobs_dir=jobs_root) or record
+    return _start_dft_job(
+        record, jobs_dir=jobs_root, runner=runner, background=background, artifacts_dir=artifacts,
+    )
 
 
 def compute_delta_logd(
