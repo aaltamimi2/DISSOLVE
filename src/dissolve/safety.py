@@ -1183,54 +1183,6 @@ def _chem21_worst(payload: Mapping[str, Any]) -> Optional[int]:
     return 10 * _CHEM21_BAND_ORDINAL[ranking] + max(s, h, e)
 
 
-@lru_cache(maxsize=2_048)
-def _chem21_load_inputs(solvent: str) -> dict[str, Any]:
-    local = _local_properties(solvent)
-    admission = thermo.get_solvent_admission_record(solvent)
-    cas = str(local.get("cas_number") or admission.get("cas_number") or "") or None
-    bp = _number(local.get("boiling_point_c"))
-    if bp is None:
-        bp = _number(admission.get("boiling_point_c"))
-    cid = _number(local.get("cid"))
-    if cid is None:
-        cid = _number(admission.get("cid"))
-    pubchem: dict[str, Any] = {}
-    unavailable: Optional[str] = None
-    if cid is None:
-        unavailable = "safety_snapshot_miss"
-    else:
-        try:
-            pubchem = _snapshot_pubchem(int(cid))
-        except SafetySnapshotRefuse as error:
-            unavailable = error.error_code
-            pubchem = {}
-    ghs = pubchem.get("ghs") or {}
-    statements = list(ghs.get("hazard_statements") or [])
-    admission_n = admission.get("n_ghs_statements")
-    try:
-        admission_n_int = int(admission_n) if admission_n is not None else None
-    except (TypeError, ValueError):
-        admission_n_int = None
-    admission_signal = str(admission.get("ghs_signal_word") or "").strip() or None
-    snapshot_signal = str(ghs.get("signal_word") or "").strip() or None
-    return {
-        "boiling_point_c": bp,
-        "flash_point_c": _number(pubchem.get("flash_point_c")),
-        "autoignition_c": _number(pubchem.get("autoignition_c")),
-        "statements": statements,
-        "pictograms": list(ghs.get("pictograms") or []),
-        "cas_number": cas,
-        "admission_signal_word": admission_signal,
-        "snapshot_signal_word": snapshot_signal,
-        "n_ghs_statements": admission_n_int,
-        "resistivity_ohm_m": None,
-        "decomposition_energy_j_g": None,
-        "unavailable_reason": unavailable,
-        "ghs_basis": pubchem.get("ghs_basis"),
-        "ghs_nonbasis_severe": list(pubchem.get("ghs_nonbasis_severe") or []),
-    }
-
-
 def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
     statements = list(inputs.get("statements") or [])
     codes = set(_chem21_parse_codes(statements))
@@ -1399,19 +1351,27 @@ def score_chem21_she(
     """Published CHEM21 Safety / Health / Environment scores. Higher is worse. Without inputs, the scores the safety
     snapshot build stored for the solvent are served, so an answer never recomputes them."""
     if inputs is None:
-        local = _local_properties(solvent)
+        local, admission = _local_properties(solvent), thermo.get_solvent_admission_record(solvent)
         cid = _number(local.get("cid"))
         if cid is None:
-            cid = _number(thermo.get_solvent_admission_record(solvent).get("cid"))
+            cid = _number(admission.get("cid"))
+        stored, unavailable = None, "safety_snapshot_miss"
         try:
-            stored = _snapshot_chem21(int(cid)) if cid is not None else None
-        except SafetySnapshotRefuse:
-            stored = None
+            stored = _snapshot_chem21(None if cid is None else int(cid))
+        except SafetySnapshotRefuse as error:
+            unavailable = error.error_code
         if stored is not None:
             return _with_admission_signal(stored, solvent)
-    loaded = dict(inputs) if inputs is not None else dict(_chem21_load_inputs(solvent))
-    loaded["statements"] = list(loaded.get("statements") or [])
-    return _chem21_score_from_inputs(str(solvent), loaded)
+        # The snapshot stores scores for every compound it holds, so only the catalog's own fields are left here.
+        boiling = _number(local.get("boiling_point_c"))
+        inputs = {
+            "boiling_point_c": admission.get("boiling_point_c") if boiling is None else boiling,
+            "cas_number": local.get("cas_number") or admission.get("cas_number"),
+            "admission_signal_word": admission.get("ghs_signal_word"),
+            "n_ghs_statements": admission.get("n_ghs_statements"),
+            "unavailable_reason": unavailable,
+        }
+    return _chem21_score_from_inputs(str(solvent), inputs)
 
 
 def _chem21_ceiling_disclosure(
@@ -1482,33 +1442,8 @@ def build_safety_profile(
         or ("not listed" if include_pubchem and pubchem else "unknown")
     )
     if include_pubchem and pubchem:
-        ghs = pubchem.get("ghs") or {}
-        admission = thermo.get_solvent_admission_record(name)
-        admission_signal = str(admission.get("ghs_signal_word") or "").strip() or None
-        snapshot_signal = str(ghs.get("signal_word") or "").strip() or None
-        chem21 = _snapshot_chem21(cid) or score_chem21_she(name, inputs={
-            "boiling_point_c": physical["boiling_point_c"],
-            "flash_point_c": physical["flash_point_c"],
-            "autoignition_c": physical["autoignition_c"],
-            "statements": list(ghs.get("hazard_statements") or []),
-            "cas_number": cas or None,
-            "nonflammable": pubchem.get("nonflammable"),
-            "reach_registered": pubchem.get("reach_registered"),
-            "euh019": bool(peroxide.get("eu_euh019")),
-            "peroxide_class": peroxide.get("peroxide_class"),
-            "n_ghs_statements": admission.get("n_ghs_statements"),
-            "resistivity_ohm_m": None,
-            "decomposition_energy_j_g": None,
-        })
-        chem21 = {
-            **chem21,
-            "chem21_admission_signal_word": admission_signal,
-            "chem21_snapshot_signal_word": snapshot_signal,
-            "chem21_signal_word_agreement": (
-                None if admission_signal is None or snapshot_signal is None
-                else admission_signal.casefold() == snapshot_signal.casefold()
-            ),
-        }
+        # Every compound with a snapshot row has stored scores.
+        chem21 = _with_admission_signal(_snapshot_chem21(cid), name)
         if chem21.get("chem21_safety_score") is None:
             gaps.append("chem21_safety_score")
     else:
