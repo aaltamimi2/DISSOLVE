@@ -1570,31 +1570,24 @@ def _until_finished(call, acc):
         reply = call()
     return reply
 
+# Where each SDK's reply keeps its token counts: the object, then input, output and total.
+_USAGE_FIELDS = {
+    "anthropic": ("usage", "input_tokens", "output_tokens", None),
+    "google_genai": ("usage_metadata", "prompt_token_count", "candidates_token_count", "total_token_count"),
+    "openai": ("usage", "prompt_tokens", "completion_tokens", "total_tokens"),
+}
+
 def _usage(kind, resp):
-    raw = getattr(resp, "usage_metadata" if kind == "google_genai" else "usage", None)
+    source, *names = _USAGE_FIELDS[kind]
+    raw = getattr(resp, source, None)
     if raw is None:
         return None
-    names = {
-        "anthropic": ("input_tokens", "output_tokens", None),
-        "google_genai": ("prompt_token_count", "candidates_token_count", "total_token_count"),
-    }.get(kind, ("prompt_tokens", "completion_tokens", "total_tokens"))
-    input_name, output_name, total_name = names
-    inp = getattr(raw, input_name, None)
-    outp = getattr(raw, output_name, None)
-    tot = getattr(raw, total_name, None) if total_name else None
     usage = {}
-    if inp is not None:
-        usage["input_tokens"] = int(inp)
-    if outp is not None:
-        usage["output_tokens"] = int(outp)
-    if tot is not None:
-        usage["total_tokens"] = int(tot)
-    if (
-        kind == "anthropic"
-        and "total_tokens" not in usage
-        and "input_tokens" in usage
-        and "output_tokens" in usage
-    ):
+    for key, name in zip(("input_tokens", "output_tokens", "total_tokens"), names):
+        count = getattr(raw, name, None) if name else None
+        if count is not None:
+            usage[key] = int(count)
+    if kind == "anthropic" and len(usage) == 2:  # its replies carry no total
         usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
     return usage or None
 
@@ -1640,74 +1633,6 @@ def _rate_limit_wait_s(error: Exception) -> float:
         pass
     return 5.0 + jitter
 
-def complete(messages, tools, *, model, api_base=None, api_key_env=None, tool_choice=None):
-    """One model call. tool_choice="none" keeps the tool definitions, which a history with tool calls needs, but
-    lets the model only write: the closing answer at the tool-round limit uses it."""
-    kind, _, ident = model.partition(":")
-    ident = ident or model
-    if kind not in ("anthropic", "google_genai", "openai"):
-        raise ValueError(f"unknown model prefix: {kind!r}")
-    key = (os.environ.get(api_key_env) or "").strip() if api_key_env else None
-    if api_key_env and not key:
-        raise MissingProviderKey(f"missing environment variable {api_key_env}")
-    if kind == "anthropic":
-        import anthropic
-        sys, rest = _ant_msgs(messages)
-        ant = [{"name": t["name"], "description": t.get("description") or "", "input_schema": t["parameters"]} for t in tools]
-        choice = {"tool_choice": {"type": "none"}} if tool_choice == "none" else {}
-        resp = anthropic.Anthropic(api_key=key, max_retries=_PROVIDER_RETRIES).messages.create(
-            model=ident, system=sys, messages=rest, **({"tools": ant, **choice} if ant else {}), max_tokens=8192)
-        text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
-        calls = [{"id": b.id, "name": b.name, "args": dict(b.input or {})}
-                 for b in resp.content if getattr(b, "type", "") == "tool_use"]
-        return {"text": text, "tool_calls": calls, "usage": _usage(kind, resp),
-                "cut_short": _cut_short(getattr(resp, "stop_reason", None))}
-    if kind == "google_genai":
-        from google import genai
-        from google.genai import types
-        decls = [types.FunctionDeclaration(name=t["name"], description=t.get("description") or "", parameters=t["parameters"]) for t in tools]
-        sys = next((m.get("content") or "" for m in messages if m["role"] == "system"), "")
-        resp = genai.Client(api_key=key).models.generate_content(
-            model=ident, contents=_gen_contents(messages),
-            config=types.GenerateContentConfig(
-                system_instruction=sys, **({"tools": [types.Tool(function_declarations=decls)]} if decls else {}),
-                **({"tool_config": types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))}
-                   if tool_choice == "none" and decls else {})))
-        calls = [{"id": getattr(c, "id", "") or "", "name": c.name, "args": dict(c.args or {})}
-                 for c in (getattr(resp, "function_calls", None) or [])]
-        candidates = getattr(resp, "candidates", None) or []
-        reason = getattr(candidates[0], "finish_reason", None) if candidates else None
-        return {"text": getattr(resp, "text", None) or "", "tool_calls": calls, "usage": _usage(kind, resp),
-                "cut_short": _cut_short(reason)}
-    if kind == "openai":
-        from openai import OpenAI, RateLimitError
-        oai = [{"type": "function", "function": {"name": t["name"], "description": t.get("description") or "", "parameters": t["parameters"]}} for t in tools]
-        extra = _EXTRA_BODY_BY_HOST.get(urlsplit(api_base or "").hostname or "")
-        client = OpenAI(api_key=key or None, base_url=api_base or None, max_retries=_PROVIDER_RETRIES)
-        deadline = time.monotonic() + _RATE_LIMIT_WAIT_S
-        while True:
-            try:
-                resp = client.chat.completions.create(
-                    model=ident, messages=_oai_msgs(messages), **({"tools": oai} if oai else {}),
-                    **({"extra_body": extra} if extra else {}),
-                    **({"tool_choice": "none"} if tool_choice == "none" and oai else {}))
-                break
-            except RateLimitError as error:
-                wait = _rate_limit_wait_s(error)
-                if time.monotonic() + wait > deadline:
-                    raise
-                time.sleep(wait)
-        msg = resp.choices[0].message
-        calls = []
-        for c in msg.tool_calls or []:
-            try:
-                args = json.loads(c.function.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            calls.append({"id": c.id, "name": c.function.name, "args": args})
-        return {"text": msg.content or "", "tool_calls": calls, "usage": _usage(kind, resp),
-                "cut_short": _cut_short(getattr(resp.choices[0], "finish_reason", None))}
-
 def _gen_contents(messages):
     from google.genai import types
     contents = []
@@ -1734,6 +1659,81 @@ def _gen_contents(messages):
         else:
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=m.get("content") or "")]))
     return contents
+
+def _reply(kind, resp, text, calls, stop_reason):
+    """What complete() returns, whichever provider answered."""
+    return {"text": text, "tool_calls": calls, "usage": _usage(kind, resp), "cut_short": _cut_short(stop_reason)}
+
+def _ask_anthropic(messages, tools, *, model, key, tool_choice, api_base):
+    import anthropic
+    sys, rest = _ant_msgs(messages)
+    ant = [{"name": t["name"], "description": t.get("description") or "", "input_schema": t["parameters"]} for t in tools]
+    choice = {"tool_choice": {"type": "none"}} if tool_choice == "none" else {}
+    resp = anthropic.Anthropic(api_key=key, max_retries=_PROVIDER_RETRIES).messages.create(
+        model=model, system=sys, messages=rest, **({"tools": ant, **choice} if ant else {}), max_tokens=8192)
+    text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
+    calls = [{"id": b.id, "name": b.name, "args": dict(b.input or {})}
+             for b in resp.content if getattr(b, "type", "") == "tool_use"]
+    return _reply("anthropic", resp, text, calls, getattr(resp, "stop_reason", None))
+
+def _ask_google(messages, tools, *, model, key, tool_choice, api_base):
+    from google import genai
+    from google.genai import types
+    decls = [types.FunctionDeclaration(name=t["name"], description=t.get("description") or "", parameters=t["parameters"]) for t in tools]
+    sys = next((m.get("content") or "" for m in messages if m["role"] == "system"), "")
+    resp = genai.Client(api_key=key).models.generate_content(
+        model=model, contents=_gen_contents(messages),
+        config=types.GenerateContentConfig(
+            system_instruction=sys, **({"tools": [types.Tool(function_declarations=decls)]} if decls else {}),
+            **({"tool_config": types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))}
+               if tool_choice == "none" and decls else {})))
+    calls = [{"id": getattr(c, "id", "") or "", "name": c.name, "args": dict(c.args or {})}
+             for c in (getattr(resp, "function_calls", None) or [])]
+    candidates = getattr(resp, "candidates", None) or []
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    return _reply("google_genai", resp, getattr(resp, "text", None) or "", calls, reason)
+
+def _ask_openai(messages, tools, *, model, key, tool_choice, api_base):
+    """Any host that speaks OpenAI's chat format. A rate-limited request waits for the reset the provider names."""
+    from openai import OpenAI, RateLimitError
+    oai = [{"type": "function", "function": {"name": t["name"], "description": t.get("description") or "", "parameters": t["parameters"]}} for t in tools]
+    extra = _EXTRA_BODY_BY_HOST.get(urlsplit(api_base or "").hostname or "")
+    client = OpenAI(api_key=key or None, base_url=api_base or None, max_retries=_PROVIDER_RETRIES)
+    deadline = time.monotonic() + _RATE_LIMIT_WAIT_S
+    while True:
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=_oai_msgs(messages), **({"tools": oai} if oai else {}),
+                **({"extra_body": extra} if extra else {}),
+                **({"tool_choice": "none"} if tool_choice == "none" and oai else {}))
+            break
+        except RateLimitError as error:
+            wait = _rate_limit_wait_s(error)
+            if time.monotonic() + wait > deadline:
+                raise
+            time.sleep(wait)
+    msg = resp.choices[0].message
+    calls = []
+    for c in msg.tool_calls or []:
+        try:
+            args = json.loads(c.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        calls.append({"id": c.id, "name": c.function.name, "args": args})
+    return _reply("openai", resp, msg.content or "", calls, getattr(resp.choices[0], "finish_reason", None))
+
+_PROVIDERS = {"anthropic": _ask_anthropic, "google_genai": _ask_google, "openai": _ask_openai}
+
+def complete(messages, tools, *, model, api_base=None, api_key_env=None, tool_choice=None):
+    """One model call. tool_choice="none" keeps the tool definitions, which a history with tool calls needs, but
+    lets the model only write: the closing answer at the tool-round limit uses it."""
+    kind, _, ident = model.partition(":")
+    if kind not in _PROVIDERS:
+        raise ValueError(f"unknown model prefix: {kind!r}")
+    key = (os.environ.get(api_key_env) or "").strip() if api_key_env else None
+    if api_key_env and not key:
+        raise MissingProviderKey(f"missing environment variable {api_key_env}")
+    return _PROVIDERS[kind](messages, tools, model=ident or model, key=key, tool_choice=tool_choice, api_base=api_base)
 
 # The tool-round limit per question, and what happens at it. "Which solvents can be used to separate bisphenol A from
 # EVOH?" spent all 30 rounds on one-solvent lookups and ended with no answer, although its results already held one
