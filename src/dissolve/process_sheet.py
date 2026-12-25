@@ -261,14 +261,13 @@ class ProcessSheet:
     def open(self) -> None:
         """/process: edit the plant that the next process call will start from."""
         seed = self.plant or tea.seed_public_process_config()
-        snapshot = copy.deepcopy(seed)
         submitted = self.edit(seed, require_submit=False, origin=self.field_origin)
         if submitted is None:
             self.console.print("[dim]Process sheet discarded.[/]")
             return
         self.plant = submitted
         self.field_origin = tea.confirmation_sheet_field_origin_after_edit(
-            submitted, snapshot=snapshot, previous=self.field_origin,
+            submitted, snapshot=seed, previous=self.field_origin,
         )
         self.console.print("[dim]Process sheet kept in this session buffer.[/]")
 
@@ -295,12 +294,11 @@ class ProcessSheet:
         requested = _process_request_plant(kwargs)
         plant, named_by = (None, {}) if _call_mode(kwargs) == "route" else _named_plant(kwargs)
         seed = self._seed(plant)
-        snapshot = copy.deepcopy(seed)
-        submitted = self.edit(seed, origin=tea.confirmation_sheet_field_origin(seed, snapshot=snapshot, **named_by))
+        submitted = self.edit(seed, origin=tea.confirmation_sheet_field_origin(seed, snapshot=seed, **named_by))
         if submitted is None:
             return False
         self.plant = submitted
-        self.field_origin = tea.confirmation_sheet_field_origin(submitted, snapshot=snapshot, **named_by)
+        self.field_origin = tea.confirmation_sheet_field_origin(submitted, snapshot=seed, **named_by)
         self.confirmed, self.confirmed_request = True, requested
         return True
 
@@ -391,8 +389,9 @@ class ProcessSheet:
         prompt_fn: Callable[..., str] | None = None,
         origin: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        """Ask for each field, then for field=value changes. Returns the same dict, edited, or None on abort."""
+        """Ask for each field, then for field=value changes. Returns an edited copy, or None on abort."""
         ask = prompt_fn or Prompt.ask
+        plant = copy.deepcopy(plant)
         self.show(plant, origin=origin)
         for field in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
             default = _format_sheet_value(plant.get(field))

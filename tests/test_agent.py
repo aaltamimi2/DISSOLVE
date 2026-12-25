@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import copy
 import inspect
 import io
 import json
@@ -4051,7 +4052,7 @@ def test_only_an_interactive_question_puts_the_sheet_before_the_tools(tmp_path, 
     assert seen == [None, app._run_tool]
 
 
-def test_sheet_accept_defaults_keeps_the_buffer_object(tmp_path, monkeypatch):
+def test_a_sheet_accepted_as_shown_is_submitted_unchanged(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _ok_turn_cli_process_sheet)
     app, buf = _app_cli_process_sheet(tmp_path, monkeypatch)
     seed = tea.seed_public_process_config({
@@ -4060,11 +4061,42 @@ def test_sheet_accept_defaults_keeps_the_buffer_object(tmp_path, monkeypatch):
         "dissolution_temperature_c": 130.0,
     })
     submitted = app.process.edit(seed, prompt_fn=_accept_defaults)
-    assert submitted is seed
+    assert submitted == seed
     shown = buf.getvalue()
     assert "10%" in shown
     assert "expert_surface_only" in shown
     assert tea.missing_public_process_fields(submitted) == []
+
+
+def test_an_abort_leaves_the_kept_sheet_as_it_was(tmp_path, monkeypatch):
+    """Both ways out: abort at a field, and abort at the last prompt; on /process, and when a tool call opens the sheet."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    app, buf = _app_cli_process_sheet(tmp_path, monkeypatch)
+    plant = {"target_polymer": "LDPE", "solvent": "Dodecane", "dissolution_temperature_c": 130.0}
+    asked = {"mode": "evaluate", "process_config": plant}
+    ran = []
+    monkeypatch.setattr(cli.Prompt, "ask", _accept_defaults)
+    app.process.dispatch(lambda name, **kwargs: ran.append(kwargs), "evaluate_process", asked)
+    kept, origin = copy.deepcopy(app.process.plant), dict(app.process.field_origin)
+    assert kept["irr"] == 0.1
+
+    def typed_at_a_field(message, default=""):
+        return {"irr": "0.33", "duration": "2030, 2050", "maintenance": "abort"}.get(message, default)
+
+    last_prompt = iter(["irr=0.33", "energy_case=C2", "abort"] * 2)
+
+    def typed_at_the_last_prompt(message, default=""):
+        return next(last_prompt) if message.startswith("edit") else default
+
+    for person in (typed_at_a_field, typed_at_the_last_prompt):
+        monkeypatch.setattr(cli.Prompt, "ask", person)
+        app.handle_command("/process")
+        assert "Process sheet discarded." in buf.getvalue()
+        refused = app.process.dispatch(None, "evaluate_process", {**asked, "process_config": {**plant, "irr": 0.2}})
+        assert refused["error_code"] == "process_confirmation_aborted"
+        assert (app.process.plant, app.process.field_origin) == (kept, origin)
+    app.process.dispatch(lambda name, **kwargs: ran.append(kwargs), "evaluate_process", asked)
+    assert ran == [{"mode": "evaluate", "process_config": kept}] * 2
 
 
 def test_a_later_value_that_contradicts_the_sheet_reopens_it_and_never_runs_unconfirmed(
@@ -4893,11 +4925,7 @@ def test_process_command_edit_is_supplied_on_later_stamp(
         "precipitation_temperature_c"
     ] == "default"
 
-    def edit_precip(seed, **kwargs):
-        seed["precipitation_temperature_c"] = 25.0
-        return seed
-
-    monkeypatch.setattr(app.process, "edit", edit_precip)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: {**seed, "precipitation_temperature_c": 25.0})
     app.handle_command("/process")
     later = app.process.dispatch(
         original,
