@@ -26,6 +26,7 @@ from dissolve import (
     separation,
     tea,
     tea_ranking,
+    tea_schema,
     tea_worker,
     thermodynamics,
 )
@@ -2622,11 +2623,11 @@ def test_boundary_override_reaches_the_flowsheet_check(message, requested, field
 
 
 @pytest.mark.parametrize("aliases", [
-    tea._SENSITIVITY_AXIS_ALIASES, tea._LEVEL_SELECTOR_ALIASES, tea._RECORD_FORM_ALIASES, tea._ENERGY_CASE_ALIASES,
+    tea_schema._SENSITIVITY_AXIS_ALIASES, tea_schema._LEVEL_SELECTOR_ALIASES, tea_schema._RECORD_FORM_ALIASES, tea_schema._ENERGY_CASE_ALIASES,
 ])
 def test_no_spelling_names_two_things(aliases):
     spellings = [*aliases] + [other for others in aliases.values() for other in others]
-    assert len({tea.normalize_tea_vocabulary(spelling) for spelling in spellings}) == len(spellings)
+    assert len({tea_schema.normalize_tea_vocabulary(spelling) for spelling in spellings}) == len(spellings)
 
 
 def test_with_several_bad_coefficients_the_first_one_checked_is_the_one_reported():
@@ -2643,7 +2644,7 @@ def test_with_several_bad_coefficients_the_first_one_checked_is_the_one_reported
     bad = dict(reversed(checked_in_this_order))  # the order they are given in does not matter
     for field, value in checked_in_this_order:
         with pytest.raises(tea._ScenarioInputError) as refused:
-            tea._validated_coefficients(bad, energy_case="C1")
+            tea_schema._validated_coefficients(bad, energy_case="C1")
         assert refused.value.error_code == "invalid_scenario"
         assert refused.value.details == {"field": field, "supplied": value}
         del bad[field]
@@ -3289,7 +3290,7 @@ def test_worker_defaults_are_the_ones_the_serve_key_assumes(monkeypatch):
         "centrifuged_plastic_solvent_content_pct": process.calls["set_centrifuged_plastic_solvent_content"][0],
         "natural_gas_price_usd_per_m3": process.calls["set_natural_gas_price"][0],
     }
-    assumed = tea._coefficient_defaults_for({"energy_case": "C1"})
+    assumed = tea_schema._coefficient_defaults_for({"energy_case": "C1"})
     assert len(assumed) == 30
     assert {name: ran[name] for name in assumed} == assumed
 
@@ -5166,7 +5167,7 @@ def test_later_stage_identity_at_feed_basis_refuses():
         planned = dispatch(_PLAN, feed_polymers=_TRIPLE, breadth=1)
         handle = planned["handle"]
         exact = load_handle(session, handle)["exact"]
-        residue = tea._key(exact.get("final_residue"))
+        residue = tea_schema._key(exact.get("final_residue"))
         first = set()
         for block in exact.get("stage1_shortlists") or []:
             for item in block.get("items") or []:
@@ -5185,7 +5186,7 @@ def test_later_stage_identity_at_feed_basis_refuses():
                 )
                 if ident in first:
                     continue
-                if tea._key(ident[0]) == residue:
+                if tea_schema._key(ident[0]) == residue:
                     continue
                 later_item = ident
                 break
@@ -6480,7 +6481,7 @@ def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve():
         engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
-    assert payload.get("missing") == list(tea._D8_REMAINDER_PUBLIC_FIELDS)
+    assert payload.get("missing") == list(tea_schema._D8_REMAINDER_PUBLIC_FIELDS)
     assert payload.get("comparison_rows") is None or "comparison_rows" not in payload
     assert payload.get("cache_match_status") is None
 
@@ -6493,7 +6494,7 @@ def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve():
         engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
-    assert payload.get("missing") == list(tea._D8_REMAINDER_PUBLIC_FIELDS)
+    assert payload.get("missing") == list(tea_schema._D8_REMAINDER_PUBLIC_FIELDS)
 
 
 # --- from test_sensitivity_capacity_labor.py: Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.
