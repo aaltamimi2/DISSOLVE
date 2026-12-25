@@ -6,6 +6,7 @@ import math
 from typing import Any, Optional
 
 from . import thermodynamics as thermo
+from .analysis import hsp_fallback_evidence
 from .contracts import tool_error, tool_success
 from .tool_inputs import _feed_names
 
@@ -65,8 +66,6 @@ def resolve_polymer_data_scope(
                 })
             row["operating_condition_results"] = operating_results
         if not resolved:
-            from .analysis import hsp_fallback_evidence
-
             fallback = hsp_fallback_evidence(
                 label, [str(operating_solvent)] if has_solvent else None,
             )

@@ -14,6 +14,8 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 
 import duckdb
 
+from .session import current_tool_session
+
 GRID_EXACT = "grid_exact"
 SOLUBILITY_MODEL_BASIS = (
     "stored pair-specific values at 5 C nodes from 25 to 160 C; exact lookup only"
@@ -301,8 +303,6 @@ def resolve_solvent_scope() -> tuple[str, str]:
     query = _QUERY_SOLVENT_SCOPE.get()
     if query is not None:
         return query
-    from .session import current_tool_session
-
     record = current_tool_session()
     stored = record.get("solvent_scope") if isinstance(record, dict) else None
     if isinstance(stored, dict):

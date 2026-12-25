@@ -11,6 +11,7 @@ from typing import Any, Callable, Sequence
 
 import duckdb
 
+from .analysis import asset_payload
 from .contracts import tool_error, tool_success
 from .thermodynamics import (
     _available_solvents,
@@ -257,10 +258,6 @@ def _fetch_red_source_rows(
 @lru_cache(maxsize=1)
 def _hsp_interaction_radii() -> dict[int, float]:
     """Read R0 from its existing component-record home, never the RED asset."""
-    # Imported lazily because analysis uses the shared ambiguity helper from
-    # this module. At tool-call time both engines are fully initialized.
-    from .analysis import asset_payload
-
     records = asset_payload()["hsp"]["polymer_source_records"]
     return {
         int(record["source_record_id"]): float(record["interaction_radius"])

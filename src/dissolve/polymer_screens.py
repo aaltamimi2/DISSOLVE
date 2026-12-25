@@ -8,6 +8,7 @@ from itertools import repeat
 from typing import Any, Literal, NamedTuple, Optional, Sequence
 
 from .contracts import tool_success
+from .safety import attach_lower_hazard_disclosure, condition_operability, merge_condition_operability
 from .thermodynamics import (
     FITTED_TEMP_MAX_C,
     FITTED_TEMP_MIN_C,
@@ -305,8 +306,6 @@ def _rank_screen_candidates(
     if ceilings and default_shortlist:     # a top_k the caller chose is kept exactly
         ranked += [item for item in ranked_all[limit:]
                    if item.get("is_clipped") is not True and _meets_screen(item)][:ceilings]
-    from .safety import condition_operability, merge_condition_operability
-
     for item in ranked:
         merge_condition_operability(
             item,
@@ -576,8 +575,6 @@ def _common_temperature_shortlist(
 
 def screen_target(request: ScreenRequest, target: str) -> TargetScreen:
     """Rank the solvents that dissolve one of the request's targets."""
-    from .safety import attach_lower_hazard_disclosure
-
     absolute = request.ranking_mode == "absolute_solubility"
     retained = [] if absolute else [polymer for polymer in request.names if polymer != target]
     grid = _DirectionGrid(

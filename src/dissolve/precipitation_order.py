@@ -9,6 +9,12 @@ from typing import Any, NamedTuple, Optional, Sequence
 from . import thermodynamics as thermo
 from .contracts import tool_success
 from .polymer_screens import _screen_catalog_provenance
+from .safety import (
+    attach_lower_hazard_disclosure,
+    condition_operability,
+    merge_condition_operability,
+    recommended_condition_operability,
+)
 from .thermodynamics import (
     _atmospheric_exclusion_counts,
     _excluded_at_every_temperature,
@@ -285,13 +291,6 @@ def _recommended_order(
     """The first solvent of the shortlist, or the next one known to stay below its flash point when the first is at or
     above its own; an unknown flash point is not treated as safe. Safety evidence is attached to the shortlist, and
     every matching solvent is searched for a less hazardous choice, without changing the order."""
-    from .safety import (
-        attach_lower_hazard_disclosure,
-        condition_operability,
-        merge_condition_operability,
-        recommended_condition_operability,
-    )
-
     if not selected:
         return None
     for item in selected:
