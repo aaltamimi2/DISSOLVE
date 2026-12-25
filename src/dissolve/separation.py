@@ -19,7 +19,6 @@ from .thermodynamics import (
     _grid_solvents,
     _InputError,
     _lowest_qualifying,
-    _polymer_ambiguity_error,
     _require_point_polymer,
     _require_solvents_in_scope,
     _screen_catalog_provenance,
@@ -316,65 +315,6 @@ def _crossing_states(
             "selectivity_gap_wt_pct": round(numerator - denominator, 6),
         })
     return states
-
-
-def _crossing_model_warning(*, recommended_on_grid_boundary: bool) -> str:
-    """Describe the pair-specific basis without advertising a global boundary."""
-    if recommended_on_grid_boundary:
-        return (
-            "Recommended condition is on a pair-specific grid boundary; "
-            "crossings are interpolated from the retained source grid and "
-            "require experimental validation."
-        )
-    return (
-        "Crossings use exact retained-grid nodes or between-node interpolation "
-        "and require experimental validation."
-    )
-
-
-def _recommended_precipitation_condition(
-    candidates: list[dict[str, Any]],
-) -> Optional[dict[str, Any]]:
-    """Prefer disclosed below-flash evidence without treating unknown as safe."""
-    if not candidates:
-        return None
-    leading = candidates[0]
-    if leading.get("operating_at_or_above_flash_point") is True:
-        disclosed_below_flash = next((
-            item for item in candidates[1:]
-            if item.get("flash_point_available") is True
-            and item.get("operating_at_or_above_flash_point") is False
-        ), None)
-        if disclosed_below_flash is not None:
-            return disclosed_below_flash
-        leading["above_flash_point"] = True
-    return leading
-
-
-def _attach_precipitation_hazard_disclosure(
-    recommendation: Optional[dict[str, Any]],
-    qualifying_candidates: list[dict[str, Any]],
-    *,
-    top_k: int,
-) -> Optional[dict[str, Any]]:
-    """Surface GHS-Warning choices without changing thermodynamic order.
-
-    The comparison is deliberately made against the full qualifying set,
-    before the display ``top_k`` is applied.  An unknown GHS signal is not
-    evidence of lower hazard and is therefore never promoted to a Warning.
-    """
-    from .safety import attach_lower_hazard_disclosure
-
-    return attach_lower_hazard_disclosure(
-        recommendation,
-        qualifying_candidates,
-        top_k=top_k,
-        decision_metric="ordering_window_c",
-        decision_value_key="ordering_window_c",
-        decision_unit="C",
-        legacy_value_key="ordering_window_c",
-        legacy_cost_key="ordering_window_cost_c",
-    )
 
 
 _COOL_THEN_REHEAT_PROCESS_KIND = "cool_then_reheat_getter"
@@ -903,6 +843,249 @@ def screen_cool_then_reheat_getter(
     )
 
 
+class _OrderRequest(NamedTuple):
+    """What a precipitation-order screen was asked, checked and with its defaults filled in."""
+
+    names: list[str]
+    first: str
+    second: str
+    lower: float
+    upper: float
+    strict_maximum: bool
+    require_atmospheric: Optional[bool]
+    threshold: float
+    minimum_dissolution: float
+    minimum_window: float
+    recovery_floor: float
+    max_first: Optional[float]
+    limit: int
+    full_feed_order: bool
+
+    @property
+    def recovery_filter_active(self) -> bool:
+        return self.recovery_floor > 0 or self.max_first is not None
+
+
+def _full_feed_order(request: _OrderRequest, crossings: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The order in which the whole feed reaches the threshold on cooling, and the gaps between neighbours."""
+    ordered = sorted(
+        (
+            (polymer, float(crossing["temperature_c"]))
+            for polymer, crossing in crossings.items() if crossing["temperature_c"] is not None
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    windows = {
+        f"{earlier}->{later}": round(earlier_c - later_c, 6)
+        for (earlier, earlier_c), (later, later_c) in zip(ordered, ordered[1:])
+    }
+    narrowest = min(windows.values(), default=None)
+    unresolved = [polymer for polymer in request.names if crossings[polymer]["temperature_c"] is None]
+    return {
+        "precipitation_proxy_order": [polymer for polymer, _ in ordered],
+        "precipitation_proxy_crossings_c": {
+            polymer: crossing["temperature_c"] for polymer, crossing in crossings.items()
+        },
+        "adjacent_proxy_windows_c": windows,
+        "minimum_adjacent_proxy_window_c": narrowest,
+        "unresolved_at_temperature_min": unresolved,
+        "full_feed_proxy_order_resolved": not unresolved,
+        "meets_full_feed_minimum_window": (
+            not unresolved and narrowest is not None and narrowest >= request.minimum_window
+        ),
+    }
+
+
+def _order_candidate(
+    request: _OrderRequest, solvent: str, temperatures: list[float], exclusions: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    """One solvent: dissolve the whole feed at the lowest temperature that does it, then cool and see which of the two
+    polymers drops below the threshold first. None after noting what leaves the solvent out."""
+    boiling_point = thermo.get_boiling_point(solvent)
+    excluded = _excluded_at_every_temperature(temperatures, boiling_point, request.require_atmospheric)
+    if excluded is not None:
+        exclusions[excluded] += 1
+        return None
+    missing_polymers = [polymer for polymer in request.names if not thermo.has_solubility_pair(polymer, solvent)]
+    if missing_polymers:
+        exclusions["excluded_for_missing_model"] += 1
+        exclusions["excluded_for_missing_model_details"].append({
+            "solvent": thermo.canonical_solvent_name(solvent), "missing_polymers": missing_polymers,
+        })
+        return None
+    dissolution, evidence, excluded = _lowest_qualifying(
+        temperatures, boiling_point, request.require_atmospheric,
+        partial(_dissolves_every_polymer, request.names, solvent, request.minimum_dissolution),
+    )
+    if dissolution is None:
+        exclusions[excluded or "excluded_for_dissolution"] += 1
+        return None
+    crossings = {
+        polymer: _threshold_crossing(
+            polymer, solvent, max(request.lower, thermo.FITTED_TEMP_MIN_C), dissolution, request.threshold,
+        )
+        for polymer in request.names
+    }
+    first_crossing = crossings[request.first]["temperature_c"]
+    second_crossing = crossings[request.second]["temperature_c"]
+    if first_crossing is None or second_crossing is None:
+        exclusions["excluded_for_crossing"] += 1
+        return None
+    solubilities = {polymer: float(result["solubility_pct"]) for polymer, result in evidence.items()}
+    grid_ranges = [result.get("source_grid_temperature_range_c") for result in evidence.values()]
+    window = float(first_crossing) - float(second_crossing)
+    recovery_window = round(float(dissolution) - float(first_crossing), 6)
+    return {
+        "solvent": thermo.canonical_solvent_name(solvent),
+        "dissolution_temperature_c": dissolution,
+        "dissolution_solubilities_wt_pct": solubilities,
+        "dissolution_on_source_grid_boundary": all(
+            grid_range is not None
+            and math.isclose(float(dissolution), float(grid_range[1]), rel_tol=0.0, abs_tol=1e-9)
+            for grid_range in grid_ranges
+        ),
+        "first_polymer": request.first,
+        "first_precipitation_proxy_c": first_crossing,
+        "second_polymer": request.second,
+        "second_precipitation_proxy_c": second_crossing,
+        "ordering_window_c": round(window, 6),
+        "ordering_window_magnitude_c": round(abs(window), 6),
+        "ordering_matches_request": window > 0,
+        "meets_minimum_ordering_window": window > 0 and window >= request.minimum_window,
+        "recovery_window_c": recovery_window,
+        "meets_recovery_window": not request.recovery_filter_active or (
+            recovery_window >= request.recovery_floor
+            and (request.max_first is None or float(first_crossing) <= request.max_first)
+        ),
+        "crossing_temperatures_c": sorted((first_crossing, second_crossing)),
+        "other_polymer_crossings": {
+            polymer: crossings[polymer]
+            for polymer in request.names if polymer not in {request.first, request.second}
+        },
+        "crossing_method_by_polymer": {
+            polymer: crossing["method"] for polymer, crossing in crossings.items() if crossing["method"] is not None
+        },
+        # Each crossing lies between these two grid nodes; the proxy temperatures are the lower node of each.
+        "crossing_brackets_c": {
+            polymer: crossing["bracket_c"] for polymer, crossing in crossings.items() if crossing.get("bracket_c")
+        },
+        "boiling_point_c": boiling_point,
+        "boiling_point_margin_c": None if boiling_point is None else round(boiling_point - dissolution, 6),
+        "atmospheric_feasible": None if boiling_point is None else dissolution < boiling_point,
+        "crossing_states": _crossing_states(solvent, request.first, request.second, crossings),
+        "dissolution_value_clipped": any(value >= 100.0 for value in solubilities.values()),
+        **thermo.get_solvent_hazard_framing(solvent),
+        **(_full_feed_order(request, crossings) if request.full_feed_order else {}),
+    }
+
+
+def _recommended_order(
+    selected: list[dict[str, Any]], matching: list[dict[str, Any]], limit: int, include_pubchem: bool,
+) -> Optional[dict[str, Any]]:
+    """The first solvent of the shortlist, or the next one known to stay below its flash point when the first is at or
+    above its own; an unknown flash point is not treated as safe. Safety evidence is attached to the shortlist, and
+    every matching solvent is searched for a less hazardous choice, without changing the order."""
+    from .safety import (
+        attach_lower_hazard_disclosure,
+        condition_operability,
+        merge_condition_operability,
+        recommended_condition_operability,
+    )
+
+    if not selected:
+        return None
+    for item in selected:
+        merge_condition_operability(item, condition_operability(item["solvent"], item["dissolution_temperature_c"]))
+    recommended = selected[0]
+    if include_pubchem:
+        merge_condition_operability(recommended, recommended_condition_operability(
+            recommended["solvent"], recommended["dissolution_temperature_c"], include_pubchem=True,
+        ))
+    if recommended.get("operating_at_or_above_flash_point") is True:
+        below_flash = next((
+            item for item in selected[1:]
+            if item.get("flash_point_available") is True and item.get("operating_at_or_above_flash_point") is False
+        ), None)
+        if below_flash is None:
+            recommended["above_flash_point"] = True
+        else:
+            recommended = below_flash
+    return attach_lower_hazard_disclosure(
+        recommended,
+        matching,
+        top_k=limit,
+        decision_metric="ordering_window_c",
+        decision_value_key="ordering_window_c",
+        decision_unit="C",
+        legacy_value_key="ordering_window_c",
+        legacy_cost_key="ordering_window_cost_c",
+    )
+
+
+def _order_display(
+    request: _OrderRequest, rows: list[dict[str, Any]], candidates: list[dict[str, Any]], narrow_count: int,
+) -> str:
+    lines = [
+        f"{item['solvent']}: dissolve {item['dissolution_temperature_c']:g} C; "
+        f"{request.first} proxy {item['first_precipitation_proxy_c']:.2f} C; "
+        f"{request.second} proxy {item['second_precipitation_proxy_c']:.2f} C; "
+        f"window {item['ordering_window_c']:.2f} C"
+        + (
+            " [at or above flash point; conditional option]"
+            if item.get("operating_at_or_above_flash_point") is True
+            else ""
+        )
+        for item in rows
+    ]
+    lines.append(
+        "Ordering-window filter: "
+        f"{sum(1 for item in candidates if item['meets_minimum_ordering_window'])} "
+        "requested-direction candidate(s) met "
+        f"min_ordering_window_c={request.minimum_window:g} C; "
+        f"{narrow_count} additional requested-direction candidate(s) were "
+        "excluded solely by this threshold."
+    )
+    if request.recovery_filter_active:
+        met = sum(1 for item in candidates if item["meets_recovery_window"])
+        lines.append(
+            "Recovery-window filter: "
+            f"{met} "
+            f"candidate(s) met the requested recovery bound; "
+            f"{len(candidates) - met} candidate(s) were excluded by "
+            "min_recovery_window_c / max_first_precipitation_temperature_c."
+        )
+    return "\n".join(lines)
+
+
+def _order_warnings(recommended: Optional[dict[str, Any]]) -> list[str]:
+    chosen = recommended or {}
+    if chosen.get("above_flash_point") is True:
+        flash = (
+            "NBP margin is operability, not safety; the recommended condition "
+            "is at or above its flash point and remains a conditional option."
+        )
+    elif chosen.get("flash_point_available") is True:
+        flash = (
+            "NBP margin is operability, not safety; flash evidence is "
+            "attached for the recommended condition."
+        )
+    else:
+        flash = "NBP margin is operability, not safety; local flash point was not checked."
+    return [
+        "The capacity threshold is a grade/MW-dependent loading proxy, not a measured cloud point or validated precipitation recovery, and does not predict cloud-point ordering.",
+        "The dissolution threshold is a solution-capacity screen, not proof that the feed dissolves at a practical solvent-to-solid ratio or residence time.",
+        (
+            "Recommended condition is on a pair-specific grid boundary; "
+            "crossings are interpolated from the retained source grid and "
+            "require experimental validation."
+            if chosen.get("dissolution_on_source_grid_boundary") else
+            "Crossings use exact retained-grid nodes or between-node interpolation "
+            "and require experimental validation."
+        ),
+        flash,
+    ]
+
+
 @_with_solvent_scope
 @_answers_refusals
 def screen_precipitation_order(
@@ -957,358 +1140,128 @@ def screen_precipitation_order(
     excluding known-too-low conditions; ``True`` excludes both and ``False``
     excludes neither.
     """
-    tool = "screen_precipitation_order"
     names, unsupported = _feed_names(feed_polymers)
-    for value, field in (
-        (first_polymer, "first_polymer"),
-        (second_polymer, "second_polymer"),
-    ):
-        ambiguity = _polymer_ambiguity_error(tool, value, field)
-        if ambiguity:
-            return ambiguity
+    _require_point_polymer(first_polymer, "first_polymer")
+    _require_point_polymer(second_polymer, "second_polymer")
     first = thermo.resolve_polymer(str(first_polymer))
     second = thermo.resolve_polymer(str(second_polymer))
     if unsupported or first not in names or second not in names or first == second:
-        return tool_error(
-            tool,
-            "The feed and two distinct ordered polymers must all be supported.",
-            error_code="invalid_precipitation_order",
+        raise _InputError(
+            "invalid_precipitation_order", "The feed and two distinct ordered polymers must all be supported.",
             unsupported_polymers=unsupported,
         )
     try:
-        # A domain referent is never invented by a literal default: an
-        # absent bound resolves to the engine's stored-grid window.
-        lower = float(
-            thermo.FITTED_TEMP_MIN_C
-            if temperature_min_c is None else temperature_min_c
+        request = _OrderRequest(
+            names=names, first=first, second=second,
+            lower=float(thermo.FITTED_TEMP_MIN_C if temperature_min_c is None else temperature_min_c),
+            upper=float(thermo.FITTED_TEMP_MAX_C if temperature_max_c is None else temperature_max_c),
+            strict_maximum=bool(strict_maximum), require_atmospheric=require_atmospheric,
+            threshold=float(precipitation_threshold_wt_pct),
+            minimum_dissolution=float(min_dissolution_solubility_wt_pct),
+            minimum_window=float(min_ordering_window_c),
+            recovery_floor=float(min_recovery_window_c),
+            max_first=(
+                None if max_first_precipitation_temperature_c is None
+                else float(max_first_precipitation_temperature_c)
+            ),
+            limit=max(1, min(int(top_k), 10)), full_feed_order=bool(include_full_feed_order),
         )
-        upper = float(
-            thermo.FITTED_TEMP_MAX_C
-            if temperature_max_c is None else temperature_max_c
-        )
-        threshold = float(precipitation_threshold_wt_pct)
-        minimum_dissolution = float(min_dissolution_solubility_wt_pct)
-        minimum_window = float(min_ordering_window_c)
-        recovery_floor = float(min_recovery_window_c)
-        max_first = (
-            None if max_first_precipitation_temperature_c is None
-            else float(max_first_precipitation_temperature_c)
-        )
-        limit = max(1, min(int(top_k), 10))
     except (TypeError, ValueError):
-        return tool_error(tool, "Precipitation screen inputs must be numeric.", error_code="invalid_numeric_input")
-    numeric = [lower, upper, threshold, minimum_dissolution, minimum_window, recovery_floor]
-    if max_first is not None:
-        numeric.append(max_first)
-    if not all(math.isfinite(value) for value in numeric) or upper < lower:
-        return tool_error(tool, "Temperature bounds and thresholds must be finite and ordered.", error_code="invalid_numeric_input")
-    if threshold <= 0 or minimum_dissolution <= threshold or minimum_window < 0 or recovery_floor < 0:
-        return tool_error(
-            tool,
+        raise _InputError("invalid_numeric_input", "Precipitation screen inputs must be numeric.") from None
+    lower, upper, threshold, limit = request.lower, request.upper, request.threshold, request.limit
+    if upper < lower or not all(math.isfinite(value) for value in (
+        lower, upper, threshold, request.minimum_dissolution, request.minimum_window, request.recovery_floor,
+        *(() if request.max_first is None else (request.max_first,)),
+    )):
+        raise _InputError("invalid_numeric_input", "Temperature bounds and thresholds must be finite and ordered.")
+    if (
+        threshold <= 0 or request.minimum_dissolution <= threshold
+        or request.minimum_window < 0 or request.recovery_floor < 0
+    ):
+        raise _InputError(
+            "invalid_precipitation_threshold",
             "Use a positive precipitation proxy below the dissolution threshold and nonnegative ordering and recovery windows.",
-            error_code="invalid_precipitation_threshold",
         )
     available_solvents = thermo.get_available_solvents()
     requested_solvents, unknown_solvents = _grid_solvents([str(item) for item in solvents or sorted(available_solvents)])
     if unknown_solvents:
         raise _unknown_solvents(unknown_solvents[:1])
     _require_solvents_in_scope(requested_solvents)
-    solvent_universe = {
-        "kind": "stored_grid_thermodynamic_catalog",
-        "modelable_solvent_count": len(available_solvents),
-        "modelable_solvents": sorted(
-            thermo.canonical_solvent_name(item) for item in available_solvents
-        ),
-        "screened_entire_modelable_universe": (
-            set(requested_solvents) == available_solvents
-        ),
-        "property_record_count": thermo.get_property_solvent_record_count(),
-        "property_records_are_solubility_models": False,
-        "screened_entire_property_catalog": False,
-    }
-    temperatures = _temperature_grid(lower, upper, 5.0, bool(strict_maximum))
+    temperatures = _temperature_grid(lower, upper, 5.0, request.strict_maximum)
     if not temperatures:
-        return tool_error(tool, "No temperatures remain inside the requested bounds.", error_code="empty_temperature_grid")
-    catalog_provenance = _screen_catalog_provenance(names, max(temperatures))
-    recovery_filter_active = recovery_floor > 0 or max_first is not None
+        raise _InputError("empty_temperature_grid", "No temperatures remain inside the requested bounds.")
 
-    candidates: list[dict[str, Any]] = []
-    atmospheric_exclusions = _atmospheric_exclusion_counts()
-    excluded_for_dissolution = excluded_for_missing_model = 0
-    excluded_for_crossing = 0
-    missing_model_details: list[dict[str, Any]] = []
-    for solvent in requested_solvents:
-        boiling_point = thermo.get_boiling_point(solvent)
-        excluded = _excluded_at_every_temperature(temperatures, boiling_point, require_atmospheric)
-        if excluded is not None:
-            atmospheric_exclusions[excluded] += 1
-            continue
-        missing_polymers = [
-            polymer for polymer in names
-            if not thermo.has_solubility_pair(polymer, solvent)
-        ]
-        if missing_polymers:
-            excluded_for_missing_model += 1
-            missing_model_details.append({
-                "solvent": thermo.canonical_solvent_name(solvent),
-                "missing_polymers": missing_polymers,
-            })
-            continue
-        dissolution, evidence, excluded = _lowest_qualifying(
-            temperatures, boiling_point, require_atmospheric,
-            partial(_dissolves_every_polymer, names, solvent, minimum_dissolution),
-        )
-        if dissolution is None:
-            if excluded is not None:
-                atmospheric_exclusions[excluded] += 1
-            else:
-                excluded_for_dissolution += 1
-            continue
-        dissolution_values = {polymer: float(result["solubility_pct"]) for polymer, result in evidence.items()}
-        dissolution_source_grid_ranges = {
-            polymer: result.get("source_grid_temperature_range_c") for polymer, result in evidence.items()
-        }
-        crossings = {
-            polymer: _threshold_crossing(
-                polymer, solvent, max(lower, thermo.FITTED_TEMP_MIN_C),
-                dissolution, threshold,
-            )
-            for polymer in names
-        }
-        first_crossing = crossings[first]["temperature_c"]
-        second_crossing = crossings[second]["temperature_c"]
-        if first_crossing is None or second_crossing is None:
-            excluded_for_crossing += 1
-            continue
-        ordering_window = float(first_crossing) - float(second_crossing)
-        direction_matches = ordering_window > 0
-        ordered_crossings = sorted(
-            (
-                (polymer, float(crossing["temperature_c"]))
-                for polymer, crossing in crossings.items()
-                if crossing["temperature_c"] is not None
-            ),
-            key=lambda item: (-item[1], item[0]),
-        )
-        adjacent_windows = {
-            f"{first_item[0]}->{second_item[0]}": round(
-                first_item[1] - second_item[1], 6,
-            )
-            for first_item, second_item in zip(
-                ordered_crossings, ordered_crossings[1:]
-            )
-        }
-        unresolved = [
-            polymer for polymer in names
-            if crossings[polymer]["temperature_c"] is None
-        ]
-        minimum_adjacent_window = min(
-            adjacent_windows.values(), default=None,
-        )
-        full_feed_resolved = not unresolved and len(ordered_crossings) == len(names)
-        recovery_window = round(float(dissolution) - float(first_crossing), 6)
-        meets_recovery_window = (
-            not recovery_filter_active
-            or (
-                recovery_window >= recovery_floor
-                and (max_first is None or float(first_crossing) <= max_first)
-            )
-        )
-        row = {
-            "solvent": thermo.canonical_solvent_name(solvent),
-            "dissolution_temperature_c": dissolution,
-            "dissolution_solubilities_wt_pct": dissolution_values,
-            "dissolution_on_source_grid_boundary": bool(
-                dissolution_source_grid_ranges
-                and all(
-                    pair_range is not None
-                    and math.isclose(
-                        float(dissolution), float(pair_range[1]),
-                        rel_tol=0.0, abs_tol=1e-9,
-                    )
-                    for pair_range in dissolution_source_grid_ranges.values()
-                )
-            ),
-            "first_polymer": first,
-            "first_precipitation_proxy_c": first_crossing,
-            "second_polymer": second,
-            "second_precipitation_proxy_c": second_crossing,
-            "ordering_window_c": round(ordering_window, 6),
-            "ordering_window_magnitude_c": round(abs(ordering_window), 6),
-            "ordering_matches_request": direction_matches,
-            "meets_minimum_ordering_window": (
-                direction_matches and ordering_window >= minimum_window
-            ),
-            "recovery_window_c": recovery_window,
-            "meets_recovery_window": meets_recovery_window,
-            "crossing_temperatures_c": sorted((first_crossing, second_crossing)),
-            "other_polymer_crossings": {
-                polymer: crossings[polymer]
-                for polymer in names if polymer not in {first, second}
-            },
-            "crossing_method_by_polymer": {
-                polymer: crossing.get("method")
-                for polymer, crossing in crossings.items()
-                if crossing.get("method") is not None
-            },
-            # Each crossing lies between these two grid nodes; the proxy temperatures are the lower node of each.
-            "crossing_brackets_c": {
-                polymer: crossing["bracket_c"]
-                for polymer, crossing in crossings.items() if crossing.get("bracket_c")
-            },
-            "boiling_point_c": boiling_point,
-            "boiling_point_margin_c": (
-                None if boiling_point is None else round(boiling_point - dissolution, 6)
-            ),
-            "atmospheric_feasible": (
-                None if boiling_point is None else dissolution < boiling_point
-            ),
-            "crossing_states": _crossing_states(
-                solvent, first, second, crossings,
-            ),
-            "dissolution_value_clipped": any(
-                value >= 100.0 for value in dissolution_values.values()
-            ),
-            **thermo.get_solvent_hazard_framing(solvent),
-        }
-        if include_full_feed_order:
-            row.update({
-                "precipitation_proxy_order": [item[0] for item in ordered_crossings],
-                "precipitation_proxy_crossings_c": {
-                    polymer: crossing["temperature_c"]
-                    for polymer, crossing in crossings.items()
-                },
-                "adjacent_proxy_windows_c": adjacent_windows,
-                "minimum_adjacent_proxy_window_c": minimum_adjacent_window,
-                "unresolved_at_temperature_min": unresolved,
-                "full_feed_proxy_order_resolved": full_feed_resolved,
-                "meets_full_feed_minimum_window": bool(
-                    full_feed_resolved
-                    and minimum_adjacent_window is not None
-                    and minimum_adjacent_window >= minimum_window
-                ),
-            })
-        candidates.append(row)
-    ranked = sorted(candidates, key=lambda item: (
-        not item["meets_minimum_ordering_window"],
-        -float(item["ordering_window_c"]),
-        bool(item["dissolution_value_clipped"]),
-        float(item["dissolution_temperature_c"]),
-        -float(item["boiling_point_margin_c"] or -math.inf),
-        str(item["solvent"]),
-    ))
-    matching = [
-        item for item in ranked
-        if item["meets_minimum_ordering_window"] and item["meets_recovery_window"]
+    exclusions: dict[str, Any] = {
+        **_atmospheric_exclusion_counts(),
+        "excluded_for_dissolution": 0,
+        "excluded_for_missing_model": 0,
+        "excluded_for_missing_model_details": [],
+        "excluded_for_crossing": 0,
+    }
+    candidates = [
+        row for solvent in requested_solvents
+        if (row := _order_candidate(request, solvent, temperatures, exclusions)) is not None
     ]
-    narrow = sorted(
-        (
-            item for item in candidates
-            if item["ordering_matches_request"]
-            and not item["meets_minimum_ordering_window"]
-        ),
-        key=lambda item: (-float(item["ordering_window_c"]), str(item["solvent"])),
-    )
-    opposite = sorted(
-        (item for item in candidates if not item["ordering_matches_request"]),
-        key=lambda item: (float(item["ordering_window_c"]), str(item["solvent"])),
-    )
-    selected = matching[:limit]
-    from .safety import (
-        condition_operability,
-        merge_condition_operability,
-        recommended_condition_operability,
-    )
-
-    for item in selected:
-        merge_condition_operability(
-            item,
-            condition_operability(
-                item["solvent"], item["dissolution_temperature_c"],
-            ),
-        )
-    if selected and include_pubchem:
-        merge_condition_operability(
-            selected[0],
-            recommended_condition_operability(
-                selected[0]["solvent"],
-                selected[0]["dissolution_temperature_c"],
-                include_pubchem=True,
-            ),
-        )
-    recommended_condition = _attach_precipitation_hazard_disclosure(
-        _recommended_precipitation_condition(selected),
-        matching,
-        top_k=limit,
-    )
-    full_feed_candidates = sorted(
-        (item for item in candidates if item["meets_full_feed_minimum_window"]),
+    matching = sorted(
+        (item for item in candidates if item["meets_minimum_ordering_window"] and item["meets_recovery_window"]),
         key=lambda item: (
-            -float(item["minimum_adjacent_proxy_window_c"]),
-            bool(item["dissolution_value_clipped"]),
+            -item["ordering_window_c"],
+            item["dissolution_value_clipped"],
+            item["dissolution_temperature_c"],
             -float(item["boiling_point_margin_c"] or -math.inf),
             str(item["solvent"]),
         ),
-    ) if include_full_feed_order else []
-    partial_full_feed = sorted(
-        (item for item in candidates if not item["meets_full_feed_minimum_window"]),
-        key=lambda item: (
-            len(item["unresolved_at_temperature_min"]),
-            -float(item["minimum_adjacent_proxy_window_c"] or -math.inf),
-            str(item["solvent"]),
+    )
+    narrow = sorted(
+        (
+            item for item in candidates
+            if item["ordering_matches_request"] and not item["meets_minimum_ordering_window"]
         ),
-    ) if include_full_feed_order else []
-    display_rows = selected or narrow[:limit] or opposite[:limit]
-    display_rows_text = [
-        f"{item['solvent']}: dissolve {item['dissolution_temperature_c']:g} C; "
-        f"{first} proxy {item['first_precipitation_proxy_c']:.2f} C; "
-        f"{second} proxy {item['second_precipitation_proxy_c']:.2f} C; "
-        f"window {item['ordering_window_c']:.2f} C"
-        + (
-            " [at or above flash point; conditional option]"
-            if item.get("operating_at_or_above_flash_point") is True
-            else ""
-        )
-        for item in display_rows
-    ]
-    display_rows_text.append(
-        "Ordering-window filter: "
-        f"{sum(1 for item in candidates if item['meets_minimum_ordering_window'])} "
-        "requested-direction candidate(s) met "
-        f"min_ordering_window_c={minimum_window:g} C; "
-        f"{len(narrow)} additional requested-direction candidate(s) were "
-        "excluded solely by this threshold."
+        key=lambda item: (-item["ordering_window_c"], str(item["solvent"])),
     )
-    excluded_recovery = sum(
-        1 for item in candidates if not item["meets_recovery_window"]
+    opposite = sorted(
+        (item for item in candidates if not item["ordering_matches_request"]),
+        key=lambda item: (item["ordering_window_c"], str(item["solvent"])),
     )
-    if recovery_filter_active:
-        display_rows_text.append(
-            "Recovery-window filter: "
-            f"{sum(1 for item in candidates if item['meets_recovery_window'])} "
-            f"candidate(s) met the requested recovery bound; "
-            f"{excluded_recovery} candidate(s) were excluded by "
-            "min_recovery_window_c / max_first_precipitation_temperature_c."
+    full_feed, partial_full_feed = [], []
+    if request.full_feed_order:
+        full_feed = sorted(
+            (item for item in candidates if item["meets_full_feed_minimum_window"]),
+            key=lambda item: (
+                -item["minimum_adjacent_proxy_window_c"],
+                item["dissolution_value_clipped"],
+                -float(item["boiling_point_margin_c"] or -math.inf),
+                str(item["solvent"]),
+            ),
         )
-    display = "\n".join(display_rows_text)
+        partial_full_feed = sorted(
+            (item for item in candidates if not item["meets_full_feed_minimum_window"]),
+            key=lambda item: (
+                len(item["unresolved_at_temperature_min"]),
+                -float(item["minimum_adjacent_proxy_window_c"] or -math.inf),
+                str(item["solvent"]),
+            ),
+        )
+    selected = matching[:limit]
+    recommended = _recommended_order(selected, matching, limit, include_pubchem)
     return tool_success(
-        tool,
-        display=display,
+        "screen_precipitation_order",
+        display=_order_display(
+            request, selected or narrow[:limit] or opposite[:limit], candidates, len(narrow),
+        ),
         analysis_type="precipitation_order_screen",
         polymers=names,
         first_polymer=first,
         second_polymer=second,
         temperature_min_c=max(lower, thermo.FITTED_TEMP_MIN_C),
         temperature_max_c=min(upper, thermo.SENSITIVITY_EXTRAPOLATION_MAX_C),
-        strict_maximum=bool(strict_maximum),
+        strict_maximum=request.strict_maximum,
         precipitation_threshold_wt_pct=threshold,
-        min_dissolution_solubility_wt_pct=minimum_dissolution,
-        min_ordering_window_c=minimum_window,
-        ordering_window_threshold_c=minimum_window,
-        min_recovery_window_c=recovery_floor,
-        **({} if max_first is None else {
-            "max_first_precipitation_temperature_c": max_first,
-        }),
+        min_dissolution_solubility_wt_pct=request.minimum_dissolution,
+        min_ordering_window_c=request.minimum_window,
+        ordering_window_threshold_c=request.minimum_window,
+        min_recovery_window_c=request.recovery_floor,
+        **({} if request.max_first is None else {"max_first_precipitation_temperature_c": request.max_first}),
         require_atmospheric=require_atmospheric, pressure_basis=thermo.pressure_basis(require_atmospheric),
         ordering_definition=(
             "On cooling, the polymer with the higher modeled capacity-threshold "
@@ -1320,57 +1273,30 @@ def screen_precipitation_order(
         narrow_order_example_count=len(narrow),
         opposite_order_examples=[] if selected else opposite[:limit],
         opposite_order_example_count=len(opposite),
-        no_matching_order=not bool(selected),
+        no_matching_order=not selected,
         requested_direction_found=bool(matching or narrow),
-        include_full_feed_order=bool(include_full_feed_order),
-        full_feed_proxy_order_candidates=[
-            _full_feed_order_summary(item) for item in full_feed_candidates[:limit]
-        ],
-        full_feed_proxy_order_candidate_count=len(full_feed_candidates),
-        partial_full_feed_proxy_order_examples=[
-            _full_feed_order_summary(item) for item in partial_full_feed[:limit]
-        ],
-        best_full_feed_proxy_order_condition=(
-            _full_feed_order_summary(full_feed_candidates[0])
-            if full_feed_candidates else None
-        ),
+        include_full_feed_order=request.full_feed_order,
+        full_feed_proxy_order_candidates=[_full_feed_order_summary(item) for item in full_feed[:limit]],
+        full_feed_proxy_order_candidate_count=len(full_feed),
+        partial_full_feed_proxy_order_examples=[_full_feed_order_summary(item) for item in partial_full_feed[:limit]],
+        best_full_feed_proxy_order_condition=_full_feed_order_summary(full_feed[0]) if full_feed else None,
         evaluated_candidate_count=len(candidates),
         screened_solvent_count=len(requested_solvents),
-        solvent_universe=solvent_universe,
-        **atmospheric_exclusions,
-        excluded_for_dissolution=excluded_for_dissolution,
-        excluded_for_missing_model=excluded_for_missing_model,
-        excluded_for_missing_model_details=missing_model_details,
-        excluded_for_crossing=excluded_for_crossing,
+        solvent_universe={
+            "kind": "stored_grid_thermodynamic_catalog",
+            "modelable_solvent_count": len(available_solvents),
+            "modelable_solvents": sorted(thermo.canonical_solvent_name(item) for item in available_solvents),
+            "screened_entire_modelable_universe": set(requested_solvents) == available_solvents,
+            "property_record_count": thermo.get_property_solvent_record_count(),
+            "property_records_are_solubility_models": False,
+            "screened_entire_property_catalog": False,
+        },
+        **exclusions,
         excluded_for_ordering_window=len(narrow),
-        excluded_for_recovery_window=excluded_recovery,
-        solvent_catalog_provenance=catalog_provenance,
-        recommended_condition=recommended_condition,
-        warnings=[
-            "The capacity threshold is a grade/MW-dependent loading proxy, not a measured cloud point or validated precipitation recovery, and does not predict cloud-point ordering.",
-            "The dissolution threshold is a solution-capacity screen, not proof that the feed dissolves at a practical solvent-to-solid ratio or residence time.",
-            _crossing_model_warning(
-                recommended_on_grid_boundary=bool(
-                    recommended_condition
-                    and recommended_condition.get(
-                        "dissolution_on_source_grid_boundary"
-                    )
-                ),
-            ),
-            (
-                "NBP margin is operability, not safety; the recommended condition "
-                "is at or above its flash point and remains a conditional option."
-                if recommended_condition
-                and recommended_condition.get("above_flash_point") is True
-                else (
-                    "NBP margin is operability, not safety; flash evidence is "
-                    "attached for the recommended condition."
-                    if recommended_condition
-                    and recommended_condition.get("flash_point_available") is True
-                    else "NBP margin is operability, not safety; local flash point was not checked."
-                )
-            ),
-        ],
+        excluded_for_recovery_window=sum(1 for item in candidates if not item["meets_recovery_window"]),
+        solvent_catalog_provenance=_screen_catalog_provenance(names, max(temperatures)),
+        recommended_condition=recommended,
+        warnings=_order_warnings(recommended),
         model_basis=(
             "pair-specific stored-grid values plus between-node threshold "
             "crossing interpolation; shared wt% precipitation proxy"
