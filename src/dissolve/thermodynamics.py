@@ -975,6 +975,19 @@ class _InputError(ValueError):
         self.detail = detail
 
 
+def _answers_refusals(fn: Callable[..., str]) -> Callable[..., str]:
+    """Turn an _InputError raised anywhere in a tool into that tool's refusal."""
+
+    @wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> str:
+        try:
+            return fn(*args, **kwargs)
+        except _InputError as error:
+            return tool_error(fn.__name__, str(error), error_code=error.code, **error.detail)
+
+    return wrapped
+
+
 def _polymer_ambiguity_detail(
     value: object, field: str,
 ) -> dict[str, Any] | None:
@@ -990,19 +1003,22 @@ def _polymer_ambiguity_detail(
     }
 
 
+def _require_point_polymer(value: object, field: str) -> None:
+    """Refuse a family name where one polymer is needed."""
+    detail = _polymer_ambiguity_detail(value, field)
+    if detail is not None:
+        raise _InputError("ambiguous_polymer", f"{field} names a polymer family; choose one member.", **detail)
+
+
 def _polymer_ambiguity_error(
     tool: str, value: object, field: str,
 ) -> str | None:
     """Return the shared scalar-family refusal, or None for a point identity."""
-    detail = _polymer_ambiguity_detail(value, field)
-    if detail is None:
-        return None
-    return tool_error(
-        tool,
-        f"{field} names a polymer family; choose one member.",
-        error_code="ambiguous_polymer",
-        **detail,
-    )
+    try:
+        _require_point_polymer(value, field)
+    except _InputError as error:
+        return tool_error(tool, str(error), error_code=error.code, **error.detail)
+    return None
 
 
 def _table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
@@ -1043,31 +1059,6 @@ def _solvent_resolution_errors(tool: str, solvent_names: Sequence[str]) -> str:
         **single,
         available_count=len(_available_solvents()),
     )
-
-
-def _pair_result(
-    polymer: str,
-    solvent: str,
-    temperature_c: float,
-) -> Optional[dict]:
-    evidence = get_solubility_result(polymer, solvent, temperature_c)
-    value = evidence.get("solubility_pct")
-    if not evidence.get("available") or value is None:
-        return None
-    return {
-        "polymer": polymer,
-        "solvent": canonical_solvent_name(solvent),
-        "solvent_data_key": solvent,
-        "temperature_c": float(temperature_c),
-        "solubility_pct": float(value),
-        "source_temperatures_c": evidence.get("source_temperatures_c"),
-        "source_grid_temperature_range_c": evidence.get(
-            "source_grid_temperature_range_c",
-        ),
-        "is_clipped": bool(float(value) >= 100.0),
-        "clip_limit_wt_percent": 100.0,
-        **get_solvent_hazard_framing(solvent),
-    }
 
 
 def _single_polymer_catalog_provenance(
@@ -1933,15 +1924,7 @@ def normalize_feed_composition(
     resolved: dict[str, float] = {}
     for name, raw in supplied.items():
         supplied_polymer = str(name).strip()
-        ambiguity = _polymer_ambiguity_detail(
-            supplied_polymer, "feed_mass_fractions",
-        )
-        if ambiguity is not None:
-            raise _InputError(
-                "ambiguous_polymer",
-                "feed_mass_fractions names a polymer family; choose one member.",
-                **ambiguity,
-            )
+        _require_point_polymer(supplied_polymer, "feed_mass_fractions")
         members = expand_polymer_identity(supplied_polymer)
         polymer = members[0] if members else resolve_polymer(supplied_polymer)
         value = float(raw)

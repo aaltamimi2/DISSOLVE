@@ -30,7 +30,14 @@ from .session import (
     current_tool_session,
     resolve_candidate_argument,
 )
-from .thermodynamics import _grid_polymers, _InputError, _polymer_ambiguity_error, _retained_limit
+from .thermodynamics import (
+    _answers_refusals,
+    _grid_polymers,
+    _InputError,
+    _polymer_ambiguity_error,
+    _require_point_polymer,
+    _retained_limit,
+)
 
 _ASSET = Path(str(files("dissolve").joinpath("data/safety.duckdb")))
 _ASSET_SHA256 = "88ce0d09ac28de17045702a8a283de6610b5fe1ab33aa5f90bf6e98edfd75a74"
@@ -1050,10 +1057,7 @@ def _assessment(
 _CHEM21_RECIPE = "Prat2016_CHEM21_GreenChem_18_288"
 _CHEM21_H_TOKEN = re.compile(r"\bH[2-4]\d{2}")
 _CHEM21_RESISTIVITY_THRESHOLD_OHM_M = 1.0e8
-# "chem21" is the default CHEM21 metric: the WORST of Safety/Health/Environment
-# (Table 6 band, then max). An agent that asks for CHEM21 without naming a
-# sub-score gets worst-of-three; "chem21_safety" is the explicit opt-in.
-_CHEM21_METRIC_ALIASES = {"chem21": "chem21_worst"}
+_CHEM21_LABELS = {"chem21_safety": "CHEM21 Safety", "chem21_worst": "CHEM21 worst of S/H/E"}
 
 _CHEM21_PAYLOAD_KEYS = (
     "chem21_safety_score",
@@ -1178,6 +1182,11 @@ def _chem21_worst(payload: Mapping[str, Any]) -> Optional[int]:
     if ranking is None:
         return None
     return 10 * _CHEM21_BAND_ORDINAL[ranking] + max(s, h, e)
+
+
+def _chem21_metric_value(payload: Mapping[str, Any], metric: str) -> Optional[int]:
+    """The score that metric (chem21_safety or chem21_worst) ranks by."""
+    return payload.get("chem21_safety_score") if metric == "chem21_safety" else _chem21_worst(payload)
 
 
 def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -1371,16 +1380,27 @@ def score_chem21_she(
     return _chem21_score_from_inputs(str(solvent), inputs)
 
 
-def _chem21_ceiling_disclosure(
-    ceiling: Optional[float], *, supplied: bool,
-) -> dict[str, Any]:
+def _chem21_ceiling_disclosure(ceiling: Optional[float]) -> dict[str, Any]:
     return {
         "maximum_chem21_score": ceiling,
-        "maximum_chem21_score_source": "user" if supplied else "default",
-        "maximum_chem21_score_citation_status": (
-            "user_requested" if supplied else "not_applied"
-        ),
+        "maximum_chem21_score_source": "default" if ceiling is None else "user",
+        "maximum_chem21_score_citation_status": "not_applied" if ceiling is None else "user_requested",
     }
+
+
+def _screening_metric(metric: object, maximum_chem21_score: object) -> str:
+    """The score a screen ranks by: g_score (the default), chem21_worst or chem21_safety. Plain "chem21" means the
+    worst of Safety, Health and Environment; the Safety sub-score alone has to be asked for."""
+    token = "" if metric is None else str(metric).strip()
+    token = {"": "g_score", "chem21": "chem21_worst"}.get(token, token)
+    if token != "g_score" and token not in _CHEM21_LABELS:
+        raise _InputError(
+            "invalid_metric",
+            "metric must be g_score, chem21 (= chem21_worst, the default CHEM21 metric), chem21_safety, or chem21_worst.",
+        )
+    if token == "g_score" and maximum_chem21_score is not None:
+        raise _InputError("invalid_metric_filter", "maximum_chem21_score applies only when metric is a CHEM21 score.")
+    return token
 
 
 def build_safety_profile(
@@ -2016,6 +2036,7 @@ def _safety_priority(row: dict[str, Any]) -> tuple[float, ...]:
 
 
 def _decision_safety(row: dict[str, Any]) -> dict[str, Any]:
+    row = {**row, "source_families": _model_source_families(row)}
     keys = (
         "solvent", "operating_temp_c", "heating_risk_level", "heating_flags",
         "boiling_point_c", "flash_point_c", "operating_at_or_above_flash_point",
@@ -2457,27 +2478,11 @@ def screen_green_solvent_candidates(
     if ambiguity:
         return ambiguity
     target = thermo.resolve_polymer(str(target_polymer))
-    metric_token = None if metric is None else str(metric).strip()
-    if metric_token == "":
-        metric_token = None
-    metric_token = _CHEM21_METRIC_ALIASES.get(metric_token, metric_token)
-    if metric_token is None or metric_token == "g_score":
-        use_g_metric = True
-        metric_token = "g_score"
-    elif metric_token in {"chem21_safety", "chem21_worst"}:
-        use_g_metric = False
-    else:
-        return tool_error(
-            tool,
-            "metric must be g_score, chem21 (= chem21_worst, the default CHEM21 metric), chem21_safety, or chem21_worst.",
-            error_code="invalid_metric",
-        )
-    if use_g_metric and maximum_chem21_score is not None:
-        return tool_error(
-            tool,
-            "maximum_chem21_score applies only when metric is a CHEM21 score.",
-            error_code="invalid_metric_filter",
-        )
+    try:
+        metric_token = _screening_metric(metric, maximum_chem21_score)
+    except _InputError as error:
+        return tool_error(tool, str(error), error_code=error.code)
+    use_g_metric = metric_token == "g_score"
     try:
         # A domain referent is never invented by a literal default: an
         # absent bound resolves to the engine's typed fitted window.
@@ -2496,7 +2501,6 @@ def screen_green_solvent_candidates(
         solubility_floor = float(minimum_target_solubility_wt_pct)
         selectivity_floor = float(minimum_selectivity_points)
         bounded_limit = max(1, min(int(limit), 10))
-        supplied_chem21_ceiling = maximum_chem21_score is not None
         chem21_ceiling = (
             None if maximum_chem21_score is None else float(maximum_chem21_score)
         )
@@ -2554,11 +2558,7 @@ def screen_green_solvent_candidates(
                 continue
         else:
             chem21_payload = score_chem21_she(canonical)
-            chem21_metric_value = (
-                chem21_payload.get("chem21_safety_score")
-                if metric_token == "chem21_safety"
-                else _chem21_worst(chem21_payload)
-            )
+            chem21_metric_value = _chem21_metric_value(chem21_payload, metric_token)
             if chem21_metric_value is None:
                 missing_chem21.append(canonical)
                 continue
@@ -2632,16 +2632,13 @@ def screen_green_solvent_candidates(
             ]
         sources.append(str(score.get("source") or ""))
         eligible.append(condition)
+    metric_field = "chem21_safety_score" if metric_token == "chem21_safety" else "chem21_worst"
     if use_g_metric:
         eligible.sort(key=lambda row: (
             -float(row["g_score"]), float(row["temperature_c"]),
             -_tie_break(row), str(row["solvent"]),
         ))
     else:
-        metric_field = (
-            "chem21_safety_score" if metric_token == "chem21_safety"
-            else "chem21_worst"
-        )
         eligible.sort(key=lambda row: (
             float(row[metric_field]), float(row["temperature_c"]),
             -_tie_break(row), str(row["solvent"]),
@@ -2678,14 +2675,7 @@ def screen_green_solvent_candidates(
             ),
         }
     else:
-        metric_field = (
-            "chem21_safety_score" if metric_token == "chem21_safety"
-            else "chem21_worst"
-        )
-        label = (
-            "CHEM21 Safety" if metric_token == "chem21_safety"
-            else "CHEM21 worst of S/H/E"
-        )
+        label = _CHEM21_LABELS[metric_token]
         display_lines = [
             f"Green-first filter: non-chlorinated; {label} (lower is better).",
             f"{'Rank':<5} {'Solvent':<22} {'C21':>6} {'T C':>7} {'Target wt%':>10} {'Gap pts':>9}",
@@ -2702,9 +2692,7 @@ def screen_green_solvent_candidates(
         )
         metric_extra = {
             "metric": metric_token,
-            **_chem21_ceiling_disclosure(
-                chem21_ceiling, supplied=supplied_chem21_ceiling,
-            ),
+            **_chem21_ceiling_disclosure(chem21_ceiling),
             "excluded_missing_chem21_count": len(set(missing_chem21)),
             "excluded_above_chem21_score_count": len(set(above_chem21)),
         }
@@ -2756,205 +2744,218 @@ def screen_green_solvent_candidates(
     )
 
 
-def _route_substitutions_chem21(
-    *,
-    tool: str,
-    metric_token: str,
-    chem21_ceiling: Optional[float],
-    supplied_chem21_ceiling: bool,
-    polymers: list[str],
-    lower: float,
-    upper: float,
-    temperatures: list[float],
-    strict_maximum: bool,
-    require_atmospheric: Optional[bool],
-    retention: float,
-    include_pubchem: bool,
-    stages: list[dict[str, Any]],
-    remaining: list[str],
-    source_families: list[str],
-    max_retained_pct: Optional[float] = 3.0,
-) -> str:
-    """CHEM21 metric path for route substitutions. v5 §4.2. Not used on the default IDENT path."""
-    from .thermodynamics import _screen_direction
+_COMPARED_FIELDS = (
+    "solvent", "temperature_c", "target_solubility_pct",
+    "max_off_target_solubility_pct", "off_target_solubilities_pct",
+    "limiting_off_target_polymer", "selectivity_pct",
+    "boiling_point_c", "boiling_point_margin_c", "atmospheric_feasible",
+)
 
-    def _metric_value(payload: Mapping[str, Any]) -> Optional[int]:
-        if metric_token == "chem21_safety":
-            raw = payload.get("chem21_safety_score")
-            return None if raw is None else int(raw)
-        return _chem21_worst(payload)
 
-    scored_stages: list[dict[str, Any]] = []
-    for stage in stages:
-        payload = score_chem21_she(str(stage["solvent"]))
-        value = _metric_value(payload)
-        scored_stages.append({**stage, "chem21_payload": payload, "chem21_metric_value": value})
-    finite = [item for item in scored_stages if item["chem21_metric_value"] is not None]
-    if not finite:
-        return tool_error(
-            tool,
-            "No route stage has a finite CHEM21 Safety score.",
-            error_code="missing_chem21_score",
-        )
-    worst = max(finite, key=lambda item: float(item["chem21_metric_value"]))
-    candidates, screened, atmospheric_exclusions, _ = _screen_direction(
-        worst["dissolved_polymer"], worst["retained_polymers"], temperatures,
-        require_atmospheric, 12, max_retained_pct=max_retained_pct,
+class _GScoreRule:
+    """Replace the stage with the worst safety screen by the comparable solvent with the highest G-score above its own."""
+
+    aim = "higher sourced G-score"
+    worst_stage_basis = {
+        "method": "lexicographic sourced safety-screen priority",
+        "priority": [
+            "heating risk", "critical thermal flags", "above flash point",
+            "GHS Danger", "lower G-score", "pictogram count",
+        ],
+    }
+    warnings = (
+        "G-score is a screening proxy, not a complete life-cycle or safety assessment.",
+        "A higher G-score does not imply safer heated operation; compare flash point and heating risk separately.",
     )
-    current_key = str(worst["solvent_data_key"])
-    minimum_selectivity = float(worst["selectivity_pct"]) * retention
-    substitutions: list[dict[str, Any]] = []
-    missing_chem21: list[str] = []
-    above_chem21: list[str] = []
-    for candidate in candidates:
-        candidate_key = thermo.resolve_solvent(str(candidate.get("solvent") or ""))
-        if candidate_key == current_key or float(candidate.get("selectivity_pct") or -math.inf) < minimum_selectivity:
-            continue
-        try:
-            safety_row = _row(build_safety_profile(
-                str(candidate["solvent"]), float(candidate["temperature_c"]), bool(include_pubchem)
-            ))
-        except SafetySnapshotRefuse as error:
-            return _refuse_snapshot(tool, error)
-        payload = score_chem21_she(str(candidate["solvent"]))
-        value = _metric_value(payload)
+
+    def scored(self, stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return stages  # a stage's safety facts already hold its G-score
+
+    def worst(self, stages: list[dict[str, Any]]) -> dict[str, Any]:
+        return max(stages, key=lambda stage: _safety_priority(stage["safety"]))
+
+    def candidate_fields(self, solvent: str) -> Optional[dict[str, Any]]:
+        return {}
+
+    def order(self, row: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            not row["higher_g_score"], -float(row["g_score_change"] or -math.inf),
+            float(row["selectivity_loss_points"]), str(row.get("solvent") or ""),
+        )
+
+    def improves(self, row: dict[str, Any], worst: dict[str, Any]) -> bool:
+        return row["higher_g_score"]
+
+    def summary(self, eligible_count: int) -> dict[str, Any]:
+        return {}
+
+
+class _Chem21Rule:
+    """Replace the stage with the highest CHEM21 score by the comparable solvent with the lowest score below its own."""
+
+    def __init__(self, metric: str, ceiling: Optional[float]) -> None:
+        self.metric, self.ceiling, label = metric, ceiling, _CHEM21_LABELS[metric]
+        self.missing: set[str] = set()
+        self.above_ceiling: set[str] = set()
+        self.aim = f"strictly lower {label}"
+        self.worst_stage_basis = {
+            "method": f"max {label} among stages with a finite Safety score",
+            "priority": [label],
+        }
+        self.warnings = (
+            f"{label} is a published hazard score (1–10, higher = more hazardous), not a G-score.",
+            "A lower CHEM21 score does not imply safer heated operation; compare flash point and heating risk separately.",
+        )
+
+    def scored(self, stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        scored = []
+        for stage in stages:
+            payload = score_chem21_she(str(stage["solvent"]))
+            scored.append({
+                **stage, "chem21_payload": payload, "chem21_metric_value": _chem21_metric_value(payload, self.metric),
+            })
+        return scored
+
+    def worst(self, stages: list[dict[str, Any]]) -> dict[str, Any]:
+        finite = [stage for stage in stages if stage["chem21_metric_value"] is not None]
+        if not finite:
+            raise _InputError("missing_chem21_score", "No route stage has a finite CHEM21 Safety score.")
+        return max(finite, key=lambda stage: float(stage["chem21_metric_value"]))
+
+    def candidate_fields(self, solvent: str) -> Optional[dict[str, Any]]:
+        """The solvent's scores, or None when it has none or one above the ceiling."""
+        payload = score_chem21_she(solvent)
+        value = _chem21_metric_value(payload, self.metric)
         if value is None:
-            missing_chem21.append(str(candidate.get("solvent") or ""))
-            continue
-        if chem21_ceiling is not None and float(value) > chem21_ceiling:
-            above_chem21.append(str(candidate.get("solvent") or ""))
-            continue
-        sources = _model_source_families(safety_row)
-        safety_row["source_families"] = sources
-        source_families.extend(sources)
-        current_g = _number(worst["safety"].get("g_score"))
-        candidate_g = _number(safety_row.get("g_score"))
-        g_change = None if current_g is None or candidate_g is None else candidate_g - current_g
-        candidate_selectivity = float(candidate["selectivity_pct"])
-        substitutions.append({
-            **{key: candidate.get(key) for key in (
-                "solvent", "temperature_c", "target_solubility_pct",
-                "max_off_target_solubility_pct", "off_target_solubilities_pct",
-                "limiting_off_target_polymer", "selectivity_pct",
-                "boiling_point_c", "boiling_point_margin_c", "atmospheric_feasible",
-            )},
-            "selectivity_loss_points": float(worst["selectivity_pct"]) - candidate_selectivity,
-            "selectivity_retained_fraction": (
-                None if not worst["selectivity_pct"]
-                else candidate_selectivity / float(worst["selectivity_pct"])
-            ),
-            "g_score_change": g_change,
-            "higher_g_score": bool(g_change is not None and g_change > 0.0),
+            self.missing.add(solvent)
+            return None
+        if self.ceiling is not None and float(value) > self.ceiling:
+            self.above_ceiling.add(solvent)
+            return None
+        return {
             "chem21_safety_score": payload.get("chem21_safety_score"),
             "chem21_health_score": payload.get("chem21_health_score"),
             "chem21_environment_score": payload.get("chem21_environment_score"),
             "chem21_worst": _chem21_worst(payload),
             "chem21_metric_value": value,
-            "heating_risk_improved": (
-                _RISK_PRIORITY.get(str(safety_row.get("heating_risk_level")), 0)
-                < _RISK_PRIORITY.get(str(worst["safety"].get("heating_risk_level")), 0)
-            ),
-            "flash_point_change_c": (
-                None if safety_row.get("flash_point_c") is None or worst["safety"].get("flash_point_c") is None
-                else float(safety_row["flash_point_c"]) - float(worst["safety"]["flash_point_c"])
-            ),
-            "flash_point_decrease_c": (
-                None if safety_row.get("flash_point_c") is None or worst["safety"].get("flash_point_c") is None
-                else float(worst["safety"]["flash_point_c"]) - float(safety_row["flash_point_c"])
-            ),
-            "safety": _decision_safety(safety_row),
-        })
-    substitutions.sort(key=lambda item: (
-        float(item["chem21_metric_value"]),
-        float(item["selectivity_loss_points"]),
-        str(item.get("solvent") or ""),
-    ))
-    current_value = float(worst["chem21_metric_value"])
-    recommended = next(
-        (item for item in substitutions if float(item["chem21_metric_value"]) < current_value),
-        None,
-    )
-    updated_route = None
-    if recommended:
-        updated_steps = []
-        for stage in stages:
-            selected = recommended if stage["stage"] == worst["stage"] else stage
-            updated_steps.append({
-                "dissolved_polymer": stage["dissolved_polymer"],
-                "solvent": selected["solvent"],
-                "temperature_c": selected["temperature_c"],
-            })
-        final_residue = remaining[0] if len(remaining) == 1 else None
-        updated_route = {
-            "complete": final_residue is not None,
-            "best_sequence": [item["dissolved_polymer"] for item in updated_steps]
-            + ([final_residue] if final_residue else []),
-            "steps": updated_steps, "final_residue": final_residue,
-            "unresolved_polymers": [] if final_residue else list(remaining),
         }
-    display = _format_substitution_comparison(worst, recommended, retention)
-    comparison_rows = [worst["safety"]] + ([recommended["safety"]] if recommended else [])
-    atmospheric_candidate_scope = (
-        "strictly atmospheric" if require_atmospheric is True
-        else "thermodynamic" if require_atmospheric is False
-        else "known-atmospheric-or-unknown-BP"
+
+    def order(self, row: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            float(row["chem21_metric_value"]), float(row["selectivity_loss_points"]), str(row.get("solvent") or ""),
+        )
+
+    def improves(self, row: dict[str, Any], worst: dict[str, Any]) -> bool:
+        return float(row["chem21_metric_value"]) < float(worst["chem21_metric_value"])
+
+    def summary(self, eligible_count: int) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            **_chem21_ceiling_disclosure(self.ceiling),
+            "eligible_candidate_count": eligible_count,
+            "excluded_missing_chem21_count": len(self.missing),
+            "excluded_above_chem21_score_count": len(self.above_ceiling),
+            **({"chem21_ranking_rule": "table6_band_then_max"} if self.metric == "chem21_worst" else {}),
+        }
+
+
+def _route_stage(
+    index: int, supplied: object, remaining: list[str], include_pubchem: bool,
+) -> dict[str, Any]:
+    """One step of the caller's route at its own temperature: solubilities, gap and safety facts."""
+    if not isinstance(supplied, dict):
+        raise _InputError("invalid_route_step", "Every route step must be an object.")
+    # The planner's route_steps name the polymer under "dissolves", so a plan's steps can be passed here unchanged.
+    target_label = str(
+        supplied.get("dissolved_polymer") or supplied.get("polymer") or supplied.get("dissolves") or ""
     )
-    label = (
-        "CHEM21 Safety" if metric_token == "chem21_safety"
-        else "CHEM21 worst of S/H/E"
-    )
-    metric_extra: dict[str, Any] = {
-        "metric": metric_token,
-        **_chem21_ceiling_disclosure(chem21_ceiling, supplied=supplied_chem21_ceiling),
-        "eligible_candidate_count": len(substitutions),
-        "excluded_missing_chem21_count": len(set(missing_chem21)),
-        "excluded_above_chem21_score_count": len(set(above_chem21)),
+    _require_point_polymer(target_label, f"route_steps[{index - 1}].dissolved_polymer")
+    target = thermo.resolve_polymer(target_label)
+    solvent_key = thermo.resolve_solvent(str(supplied.get("solvent") or ""))
+    operating = _number(supplied.get("temperature_c"))
+    if target not in remaining or solvent_key is None or operating is None:
+        problems = [
+            *(["dissolved_polymer (the polymer this stage dissolves) is missing"] if not target_label else
+              [f"{target_label} is not left in the stream at this stage"] if target not in remaining else []),
+            *(["solvent is missing or not recognised"] if solvent_key is None else []),
+            *(["temperature_c is missing"] if operating is None else []),
+        ]
+        raise _InputError(
+            "invalid_route_step", f"Invalid route step {index}: {'; '.join(problems)}. Each step needs "
+            "dissolved_polymer, solvent and temperature_c, as in a plan's route_steps.",
+        )
+    retained = [polymer for polymer in remaining if polymer != target]
+    solubilities = {
+        polymer: thermo.get_solubility_result(polymer, solvent_key, operating).get("solubility_pct")
+        for polymer in (target, *retained)
     }
-    if metric_token == "chem21_worst":
-        metric_extra["chem21_ranking_rule"] = "table6_band_then_max"
-    return tool_success(
-        tool, display=display, analysis_type="route_solvent_substitution_screen",
-        polymers=polymers, temperature_min_c=lower, temperature_max_c=upper,
-        evaluated_temperature_max_c=max(temperatures), strict_maximum=strict_maximum,
-        require_atmospheric=require_atmospheric, pressure_basis=thermo.pressure_basis(require_atmospheric),
-        min_selectivity_retention_fraction=retention, max_retained_pct=max_retained_pct,
-        minimum_comparable_selectivity_points=minimum_selectivity,
-        route_stage_assessments=scored_stages, worst_stage=worst,
-        worst_stage_basis={
-            "method": f"max {label} among stages with a finite Safety score",
-            "priority": [label],
-        },
-        candidate_substitutions=substitutions,
-        recommended_substitution=recommended,
-        no_higher_g_score_comparable_substitution=recommended is None,
-        recommended_route=updated_route,
-        route_update_status=("model_screened_substitution" if updated_route else "unchanged"),
-        comparison_rows=comparison_rows,
-        candidate_conditions=[
-            {"solvent_name": row["solvent"], "operating_temp_c": row["temperature_c"]}
-            for row in [worst, *substitutions]
-        ],
-        screened_conditions=screened, **atmospheric_exclusions,
-        selection_basis=(
-            f"strictly lower {label} among {atmospheric_candidate_scope} "
-            f"candidates retaining at least {retention:.0%} of the current "
-            "modeled selectivity" + (
-                f" and leaving every other polymer at the stage at or below {max_retained_pct:g} wt%"
-                if max_retained_pct is not None else ""
-            )
-        ),
-        provenance={"source_families": list(dict.fromkeys(source_families))},
-        artifact={"kind": "route_solvent_substitution", "format": "text", "title": "Route solvent substitution"},
-        warnings=[
-            f"{label} is a published hazard score (1–10, higher = more hazardous), not a G-score.",
-            "A lower CHEM21 score does not imply safer heated operation; compare flash point and heating risk separately.",
-            "Selectivity is a modeled percentage-point difference, not recovery or purity.",
-            "The substituted route remains model-screened and requires experimental validation.",
-        ],
-        **metric_extra,
-    )
+    if None in solubilities.values():
+        raise _InputError("missing_stage_evidence", f"Route step {index} lacks thermodynamic evidence.")
+    target_value = float(solubilities[target])
+    highest = max((float(solubilities[polymer]) for polymer in retained), default=0.0)
+    solvent = thermo.canonical_solvent_name(solvent_key)
+    return {
+        "stage": index, "dissolved_polymer": target,
+        "retained_polymers": retained,
+        "solvent": solvent,
+        "solvent_data_key": solvent_key, "temperature_c": operating,
+        "target_solubility_pct": target_value,
+        "max_off_target_solubility_pct": highest,
+        "selectivity_pct": target_value - highest,
+        "safety": _decision_safety(_row(build_safety_profile(solvent, operating, include_pubchem))),
+    }
 
 
+def _substitution_row(
+    worst: dict[str, Any], candidate: dict[str, Any], safety: dict[str, Any], metric_fields: dict[str, Any],
+) -> dict[str, Any]:
+    """One replacement solvent beside the stage it would replace: what the route gives up and what it gains."""
+    current = worst["safety"]
+    current_g, candidate_g = _number(current.get("g_score")), _number(safety.get("g_score"))
+    g_change = None if current_g is None or candidate_g is None else candidate_g - current_g
+    current_flash, candidate_flash = current.get("flash_point_c"), safety.get("flash_point_c")
+    flash_known = current_flash is not None and candidate_flash is not None
+    current_selectivity, selectivity = float(worst["selectivity_pct"]), float(candidate["selectivity_pct"])
+
+    def risk(row: dict[str, Any]) -> int:
+        return _RISK_PRIORITY.get(str(row.get("heating_risk_level")), 0)
+
+    return {
+        **{key: candidate.get(key) for key in _COMPARED_FIELDS},
+        "selectivity_loss_points": current_selectivity - selectivity,
+        "selectivity_retained_fraction": selectivity / current_selectivity if current_selectivity else None,
+        "g_score_change": g_change,
+        "higher_g_score": g_change is not None and g_change > 0.0,
+        **metric_fields,
+        "heating_risk_improved": risk(safety) < risk(current),
+        "flash_point_change_c": float(candidate_flash) - float(current_flash) if flash_known else None,
+        "flash_point_decrease_c": float(current_flash) - float(candidate_flash) if flash_known else None,
+        "safety": safety,
+    }
+
+
+def _route_with_substitution(
+    stages: list[dict[str, Any]], worst: dict[str, Any], replacement: dict[str, Any], residue: list[str],
+) -> dict[str, Any]:
+    """The route's steps with one stage's solvent and temperature replaced."""
+    steps = []
+    for stage in stages:
+        selected = replacement if stage["stage"] == worst["stage"] else stage
+        steps.append({
+            "dissolved_polymer": stage["dissolved_polymer"],
+            "solvent": selected["solvent"],
+            "temperature_c": selected["temperature_c"],
+        })
+    final_residue = residue[0] if len(residue) == 1 else None
+    return {
+        "complete": final_residue is not None,
+        "best_sequence": [step["dissolved_polymer"] for step in steps] + ([final_residue] if final_residue else []),
+        "steps": steps, "final_residue": final_residue,
+        "unresolved_polymers": [] if final_residue else residue,
+    }
+
+
+@_answers_refusals
 def screen_route_solvent_substitutions(
     feed_polymers: list[str],
     route_steps: list[dict[str, Any]],
@@ -2976,277 +2977,125 @@ def screen_route_solvent_substitutions(
     """
     tool = "screen_route_solvent_substitutions"
     if not isinstance(feed_polymers, list) or len(feed_polymers) < 2:
-        return tool_error(tool, "At least two feed polymers are required.", error_code="invalid_feed")
+        raise _InputError("invalid_feed", "At least two feed polymers are required.")
     if not isinstance(route_steps, list) or not route_steps:
-        return tool_error(tool, "At least one route step is required.", error_code="missing_route_steps")
+        raise _InputError("missing_route_steps", "At least one route step is required.")
     polymers, unsupported = _grid_polymers([str(supplied) for supplied in feed_polymers])
     if unsupported:
-        return tool_error(tool, f"Unknown polymer: {unsupported[0]}", error_code="unknown_polymer")
+        raise _InputError("unknown_polymer", f"Unknown polymer: {unsupported[0]}")
     try:
         lower = thermo.FITTED_TEMP_MIN_C if temperature_min_c is None else float(temperature_min_c)
         upper = thermo.FITTED_TEMP_MAX_C if temperature_max_c is None else float(temperature_max_c)
         retention = float(min_selectivity_retention_fraction)
     except (TypeError, ValueError):
-        return tool_error(tool, "Bounds and retention fraction must be numeric.", error_code="invalid_numeric_input")
+        raise _InputError("invalid_numeric_input", "Bounds and retention fraction must be numeric.") from None
     if not all(math.isfinite(value) for value in (lower, upper, retention)) or upper < lower:
-        return tool_error(tool, "Bounds and retention fraction must be finite and ordered.", error_code="invalid_numeric_input")
+        raise _InputError("invalid_numeric_input", "Bounds and retention fraction must be finite and ordered.")
     if not 0.0 < retention <= 1.0:
-        return tool_error(tool, "Retention fraction must be in (0, 1].", error_code="invalid_retention_fraction")
+        raise _InputError("invalid_retention_fraction", "Retention fraction must be in (0, 1].")
     # The same limit as the planner's: a replacement solvent may leave every other polymer at this stage at most this
     # dissolved, so a substitution never breaks the rule the route it changes was planned under.
+    max_retained_pct = _retained_limit(max_retained_pct)
+    metric_token = _screening_metric(metric, maximum_chem21_score)
     try:
-        max_retained_pct = _retained_limit(max_retained_pct)
-    except _InputError as error:
-        return tool_error(tool, str(error), error_code=error.code)
-    metric_token = None if metric is None else str(metric).strip()
-    if metric_token == "":
-        metric_token = None
-    metric_token = _CHEM21_METRIC_ALIASES.get(metric_token, metric_token)
-    if metric_token is None or metric_token == "g_score":
-        use_g_metric = True
-        metric_token = "g_score"
-    elif metric_token in {"chem21_safety", "chem21_worst"}:
-        use_g_metric = False
-    else:
-        return tool_error(
-            tool,
-            "metric must be g_score, chem21 (= chem21_worst, the default CHEM21 metric), chem21_safety, or chem21_worst.",
-            error_code="invalid_metric",
-        )
-    if use_g_metric and maximum_chem21_score is not None:
-        return tool_error(
-            tool,
-            "maximum_chem21_score applies only when metric is a CHEM21 score.",
-            error_code="invalid_metric_filter",
-        )
-    supplied_chem21_ceiling = maximum_chem21_score is not None
-    try:
-        chem21_ceiling = (
-            None if maximum_chem21_score is None else float(maximum_chem21_score)
-        )
+        ceiling = None if maximum_chem21_score is None else float(maximum_chem21_score)
     except (TypeError, ValueError):
-        return tool_error(tool, "Bounds and retention fraction must be numeric.", error_code="invalid_numeric_input")
-    if chem21_ceiling is not None and not math.isfinite(chem21_ceiling):
-        return tool_error(tool, "Bounds and retention fraction must be finite and ordered.", error_code="invalid_numeric_input")
+        raise _InputError("invalid_numeric_input", "Bounds and retention fraction must be numeric.") from None
+    if ceiling is not None and not math.isfinite(ceiling):
+        raise _InputError("invalid_numeric_input", "Bounds and retention fraction must be finite and ordered.")
+    rule = _GScoreRule() if metric_token == "g_score" else _Chem21Rule(metric_token, ceiling)
 
-    from .thermodynamics import _pair_result, _screen_direction, _temperature_grid
+    from .thermodynamics import _screen_direction, _temperature_grid
 
     temperatures = _temperature_grid(lower, upper, 5.0, bool(strict_maximum))
     if not temperatures:
-        return tool_error(tool, "No temperatures remain inside the requested bound.", error_code="empty_temperature_grid")
+        raise _InputError("empty_temperature_grid", "No temperatures remain inside the requested bound.")
     remaining = list(polymers)
     stages: list[dict[str, Any]] = []
-    source_families: list[str] = []
-    for index, supplied in enumerate(route_steps, 1):
-        if not isinstance(supplied, dict):
-            return tool_error(tool, "Every route step must be an object.", error_code="invalid_route_step")
-        # The planner's route_steps name the polymer under "dissolves", so a plan's steps can be passed here unchanged.
-        target_label = str(
-            supplied.get("dissolved_polymer") or supplied.get("polymer") or supplied.get("dissolves") or ""
-        )
-        ambiguity = _polymer_ambiguity_error(
-            tool, target_label, f"route_steps[{index - 1}].dissolved_polymer",
-        )
-        if ambiguity:
-            return ambiguity
-        target = thermo.resolve_polymer(target_label)
-        solvent_key = thermo.resolve_solvent(str(supplied.get("solvent") or ""))
-        operating = _number(supplied.get("temperature_c"))
-        if target not in remaining or solvent_key is None or operating is None:
-            problems = [
-                *(["dissolved_polymer (the polymer this stage dissolves) is missing"] if not target_label else
-                  [f"{target_label} is not left in the stream at this stage"] if target not in remaining else []),
-                *(["solvent is missing or not recognised"] if solvent_key is None else []),
-                *(["temperature_c is missing"] if operating is None else []),
-            ]
-            return tool_error(
-                tool, f"Invalid route step {index}: {'; '.join(problems)}. Each step needs dissolved_polymer, solvent "
-                "and temperature_c, as in a plan's route_steps.", error_code="invalid_route_step",
-            )
-        retained = [polymer for polymer in remaining if polymer != target]
-        target_row = _pair_result(target, solvent_key, operating)
-        off_target_rows = [_pair_result(polymer, solvent_key, operating) for polymer in retained]
-        if target_row is None or any(row is None for row in off_target_rows):
-            return tool_error(tool, f"Route step {index} lacks thermodynamic evidence.", error_code="missing_stage_evidence")
-        off_targets = {
-            polymer: float(row["solubility_pct"])
-            for polymer, row in zip(retained, off_target_rows) if row is not None
-        }
-        maximum = max(off_targets.values(), default=0.0)
-        try:
-            safety_row = _row(build_safety_profile(
-                thermo.canonical_solvent_name(solvent_key), operating, bool(include_pubchem)
-            ))
-        except SafetySnapshotRefuse as error:
-            return _refuse_snapshot(tool, error)
-        sources = _model_source_families(safety_row)
-        safety_row["source_families"] = sources
-        source_families.extend(sources)
-        stages.append({
-            "stage": index, "dissolved_polymer": target,
-            "retained_polymers": retained,
-            "solvent": thermo.canonical_solvent_name(solvent_key),
-            "solvent_data_key": solvent_key, "temperature_c": operating,
-            "target_solubility_pct": float(target_row["solubility_pct"]),
-            "max_off_target_solubility_pct": maximum,
-            "selectivity_pct": float(target_row["solubility_pct"]) - maximum,
-            "safety": _decision_safety(safety_row),
-        })
-        remaining.remove(target)
-    if not use_g_metric:
-        return _route_substitutions_chem21(
-            tool=tool,
-            metric_token=metric_token,
-            chem21_ceiling=chem21_ceiling,
-            supplied_chem21_ceiling=supplied_chem21_ceiling,
-            polymers=polymers,
-            lower=lower,
-            upper=upper,
-            temperatures=temperatures,
-            strict_maximum=bool(strict_maximum),
-            require_atmospheric=require_atmospheric,
-            retention=retention,
-            include_pubchem=bool(include_pubchem),
-            stages=stages,
-            remaining=remaining,
-            source_families=source_families,
-            max_retained_pct=max_retained_pct,
-        )
-    worst = max(stages, key=lambda item: _safety_priority(item["safety"]))
-    candidates, screened, atmospheric_exclusions, _ = _screen_direction(
-        worst["dissolved_polymer"], worst["retained_polymers"], temperatures,
-        require_atmospheric, 12, max_retained_pct=max_retained_pct,
-    )
-    current_key = str(worst["solvent_data_key"])
-    minimum_selectivity = float(worst["selectivity_pct"]) * retention
     substitutions: list[dict[str, Any]] = []
-    for candidate in candidates:
-        candidate_key = thermo.resolve_solvent(str(candidate.get("solvent") or ""))
-        if candidate_key == current_key or float(candidate.get("selectivity_pct") or -math.inf) < minimum_selectivity:
-            continue
-        try:
-            safety_row = _row(build_safety_profile(
-                str(candidate["solvent"]), float(candidate["temperature_c"]), bool(include_pubchem)
-            ))
-        except SafetySnapshotRefuse as error:
-            return _refuse_snapshot(tool, error)
-        sources = _model_source_families(safety_row)
-        safety_row["source_families"] = sources
-        source_families.extend(sources)
-        current_g = _number(worst["safety"].get("g_score"))
-        candidate_g = _number(safety_row.get("g_score"))
-        g_change = None if current_g is None or candidate_g is None else candidate_g - current_g
-        candidate_selectivity = float(candidate["selectivity_pct"])
-        substitutions.append({
-            **{key: candidate.get(key) for key in (
-                "solvent", "temperature_c", "target_solubility_pct",
-                "max_off_target_solubility_pct", "off_target_solubilities_pct",
-                "limiting_off_target_polymer", "selectivity_pct",
-                "boiling_point_c", "boiling_point_margin_c", "atmospheric_feasible",
-            )},
-            "selectivity_loss_points": float(worst["selectivity_pct"]) - candidate_selectivity,
-            "selectivity_retained_fraction": (
-                None if not worst["selectivity_pct"]
-                else candidate_selectivity / float(worst["selectivity_pct"])
-            ),
-            "g_score_change": g_change,
-            "higher_g_score": bool(g_change is not None and g_change > 0.0),
-            "heating_risk_improved": (
-                _RISK_PRIORITY.get(str(safety_row.get("heating_risk_level")), 0)
-                < _RISK_PRIORITY.get(str(worst["safety"].get("heating_risk_level")), 0)
-            ),
-            "flash_point_change_c": (
-                None if safety_row.get("flash_point_c") is None or worst["safety"].get("flash_point_c") is None
-                else float(safety_row["flash_point_c"]) - float(worst["safety"]["flash_point_c"])
-            ),
-            "flash_point_decrease_c": (
-                None if safety_row.get("flash_point_c") is None or worst["safety"].get("flash_point_c") is None
-                else float(worst["safety"]["flash_point_c"]) - float(safety_row["flash_point_c"])
-            ),
-            "safety": _decision_safety(safety_row),
-        })
-    substitutions.sort(key=lambda item: (
-        not item["higher_g_score"],
-        -float(item["g_score_change"] or -math.inf),
-        float(item["selectivity_loss_points"]),
-        str(item.get("solvent") or ""),
+    try:
+        for index, supplied in enumerate(route_steps, 1):
+            stages.append(_route_stage(index, supplied, remaining, bool(include_pubchem)))
+            remaining.remove(stages[-1]["dissolved_polymer"])
+        stages = rule.scored(stages)
+        worst = rule.worst(stages)
+        candidates, screened, atmospheric_exclusions, _ = _screen_direction(
+            worst["dissolved_polymer"], worst["retained_polymers"], temperatures,
+            require_atmospheric, 12, max_retained_pct=max_retained_pct,
+        )
+        minimum_selectivity = float(worst["selectivity_pct"]) * retention
+        for candidate in candidates:
+            solvent = str(candidate["solvent"])
+            if (
+                thermo.resolve_solvent(solvent) == worst["solvent_data_key"]
+                or float(candidate.get("selectivity_pct") or -math.inf) < minimum_selectivity
+            ):
+                continue
+            safety = _decision_safety(_row(build_safety_profile(
+                solvent, float(candidate["temperature_c"]), bool(include_pubchem),
+            )))
+            metric_fields = rule.candidate_fields(solvent)
+            if metric_fields is not None:
+                substitutions.append(_substitution_row(worst, candidate, safety, metric_fields))
+    except SafetySnapshotRefuse as error:
+        return _refuse_snapshot(tool, error)
+    source_families = list(dict.fromkeys(
+        source for item in (*stages, *substitutions) for source in item["safety"]["source_families"]
     ))
-    recommended = next((item for item in substitutions if item["higher_g_score"]), None)
-    updated_route = None
-    if recommended:
-        updated_steps = []
-        for stage in stages:
-            selected = recommended if stage["stage"] == worst["stage"] else stage
-            updated_steps.append({
-                "dissolved_polymer": stage["dissolved_polymer"],
-                "solvent": selected["solvent"],
-                "temperature_c": selected["temperature_c"],
-            })
-        final_residue = remaining[0] if len(remaining) == 1 else None
-        updated_route = {
-            "complete": final_residue is not None,
-            "best_sequence": [item["dissolved_polymer"] for item in updated_steps]
-            + ([final_residue] if final_residue else []),
-            "steps": updated_steps, "final_residue": final_residue,
-            "unresolved_polymers": [] if final_residue else list(remaining),
-        }
-    display = _format_substitution_comparison(worst, recommended, retention)
-    comparison_rows = [worst["safety"]] + ([recommended["safety"]] if recommended else [])
+    substitutions.sort(key=rule.order)
+    recommended = next((row for row in substitutions if rule.improves(row, worst)), None)
+    updated_route = _route_with_substitution(stages, worst, recommended, remaining) if recommended else None
     atmospheric_candidate_scope = (
         "strictly atmospheric" if require_atmospheric is True
         else "thermodynamic" if require_atmospheric is False
         else "known-atmospheric-or-unknown-BP"
     )
     return tool_success(
-        tool, display=display, analysis_type="route_solvent_substitution_screen",
+        tool, display=_format_substitution_comparison(worst, recommended, retention),
+        analysis_type="route_solvent_substitution_screen",
         polymers=polymers, temperature_min_c=lower, temperature_max_c=upper,
         evaluated_temperature_max_c=max(temperatures), strict_maximum=bool(strict_maximum),
         require_atmospheric=require_atmospheric, pressure_basis=thermo.pressure_basis(require_atmospheric),
         min_selectivity_retention_fraction=retention, max_retained_pct=max_retained_pct,
         minimum_comparable_selectivity_points=minimum_selectivity,
         route_stage_assessments=stages, worst_stage=worst,
-        worst_stage_basis={
-            "method": "lexicographic sourced safety-screen priority",
-            "priority": [
-                "heating risk", "critical thermal flags", "above flash point",
-                "GHS Danger", "lower G-score", "pictogram count",
-            ],
-        },
+        worst_stage_basis=rule.worst_stage_basis,
         candidate_substitutions=substitutions,
         recommended_substitution=recommended,
         no_higher_g_score_comparable_substitution=recommended is None,
         recommended_route=updated_route,
         route_update_status=("model_screened_substitution" if updated_route else "unchanged"),
-        comparison_rows=comparison_rows,
+        comparison_rows=[worst["safety"]] + ([recommended["safety"]] if recommended else []),
         candidate_conditions=[
             {"solvent_name": row["solvent"], "operating_temp_c": row["temperature_c"]}
             for row in [worst, *substitutions]
         ],
         screened_conditions=screened, **atmospheric_exclusions,
         selection_basis=(
-            f"higher sourced G-score among {atmospheric_candidate_scope} "
+            f"{rule.aim} among {atmospheric_candidate_scope} "
             f"candidates retaining at least {retention:.0%} of the current "
             "modeled selectivity" + (
                 f" and leaving every other polymer at the stage at or below {max_retained_pct:g} wt%"
                 if max_retained_pct is not None else ""
             )
         ),
-        provenance={"source_families": list(dict.fromkeys(source_families))},
+        provenance={"source_families": source_families},
         artifact={"kind": "route_solvent_substitution", "format": "text", "title": "Route solvent substitution"},
         warnings=[
-            "G-score is a screening proxy, not a complete life-cycle or safety assessment.",
-            "A higher G-score does not imply safer heated operation; compare flash point and heating risk separately.",
+            *rule.warnings,
             "Selectivity is a modeled percentage-point difference, not recovery or purity.",
             "The substituted route remains model-screened and requires experimental validation.",
+            # Only the G-score screen says this; the CHEM21 one lacks it although it keeps such solvents too.
             *(
                 [
                     "Candidates without a recorded normal boiling point remain in the "
                     "screen; their atmospheric feasibility is unknown."
                 ]
-                if not require_atmospheric and any(
+                if metric_token == "g_score" and not require_atmospheric and any(
                     candidate.get("atmospheric_feasible") is None
                     for candidate in candidates
                 ) else []
             ),
         ],
+        **rule.summary(len(substitutions)),
     )
