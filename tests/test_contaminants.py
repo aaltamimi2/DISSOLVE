@@ -16,6 +16,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from guards import block_conformers, block_processes
 from rich.console import Console
 
 from dissolve import contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking
@@ -44,6 +45,14 @@ def _cosmo_jobs_in_tmp(monkeypatch, tmp_path):
     """COSMO jobs, DFT slot locks and ORCA surfaces never land in ~/cosmo-artifacts."""
     monkeypatch.setenv(cl.JOBS_DIR_ENV, str(tmp_path / "cosmo-jobs"))
     monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(tmp_path / "cosmo-artifacts"))
+
+
+@pytest.fixture
+def held_files_only(monkeypatch):
+    """No process starts (ORCA and openCOSMO-RS each run in one) and no conformer is embedded for a new run."""
+    commands, embedded = block_processes(monkeypatch), block_conformers(monkeypatch)
+    yield
+    assert commands == [] and embedded == []
 
 
 # Not published: COSMObase (licensed COSMOtherm solvent files), the ORCA surfaces computed on the owner's machine, and
@@ -581,15 +590,11 @@ def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
     assert "banana" not in buf.getvalue()
 
 
-def test_logp_job_xor_and_status_query(tmp_path, monkeypatch):
+def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
     from dissolve import cosmo_logp as cl
 
     monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
-    monkeypatch.setattr(
-        cl, "_SOLUTE_DFT_RUNNER",
-        lambda ctx: {"orcacosmo": __import__("pathlib").Path(ctx["artifacts_dir"]) / "skip"},
-    )
     try:
         _parse_contaminant_slash(["logp", "--smiles", "CC", "--job", "abc"])
         raise AssertionError("expected ValueError")
@@ -607,6 +612,7 @@ def test_logp_job_xor_and_status_query(tmp_path, monkeypatch):
     assert app.handle_command("/contaminant logp --job missing-handle") is False
     assert "job_not_found" in buf.getvalue()
     assert "banana" not in buf.getvalue()
+    assert not (tmp_path / "jobs").exists()
 
 
 def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
@@ -690,7 +696,7 @@ def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch)
     assert parsed["smiles"] is None
 
 
-def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch):
+def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, held_files_only):
     from dissolve import cosmo_logp as cl
 
     parsed = _parse_contaminant_slash(
@@ -724,6 +730,7 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch):
     assert "handle=" not in text
     assert "contaminant_mode" not in app.session
     assert "dft=not_run" in text
+    assert not (tmp_path / "jobs").exists()
 
     artifacts = tmp_path / "orca"
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -743,6 +750,7 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch):
         f"/contaminant logp --smiles {cl.DEP_SMILES} --literature-logp 0.0"
     ) is False
     ok = buf2.getvalue()
+    assert "computed=0.0 residual=0.0" in " ".join(ok.split())
     assert "role=sanity_check" in ok
     assert "gate=no" in ok
     assert "validated_ok=no" in ok
@@ -2079,8 +2087,7 @@ def test_xylene_refuses_without_becoming_o_xylene(tmp_path):
     assert row["dft_ran"] is False
 
 
-def test_unknown_smiles_is_no_validation_basis_and_does_not_start_dft(tmp_path):
-    pytest.importorskip("rdkit")
+def test_unknown_smiles_is_no_validation_basis_and_does_not_start_dft(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     payload = cl.compute_delta_logd(
         "CCO", ["toluene"],
@@ -2124,14 +2131,8 @@ def test_dep_matching_anchors_is_validated_and_visually_distinct(tmp_path):
     assert payload["validation_status"] != cl.VALIDATION_NO_BASIS
 
 
-def test_one_octanol_is_labelled_2002_and_does_not_start_dft(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
+def test_one_octanol_is_labelled_2002_and_does_not_start_dft(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
-
-    def boom(*_a, **_k):
-        raise AssertionError("DFT must not start in P-3")
-
-    monkeypatch.setattr(cl.subprocess, "run", boom)
     payload = cl.compute_delta_logd(
         cl.DEP_SMILES, ["1-octanol"],
         solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
@@ -2161,18 +2162,13 @@ def test_compute_delta_logd_does_not_write_the_logd_table(tmp_path):
     assert before.startswith("866d769b")
 
 
-def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
+def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     smiles_file = tmp_path / "batch.smi"
     smiles_file.write_text(
         "\n".join([cl.DEP_SMILES, "", "not_a_smiles", "CCO", cl.DEHP_SMILES]) + "\n"
     )
 
-    def boom(*_a, **_k):
-        raise AssertionError("DFT must not start in P-4")
-
-    monkeypatch.setattr(cl.subprocess, "run", boom)
     payload = cl.compute_delta_logd_batch(
         smiles_file,
         ["toluene", "xylene"],
@@ -2249,8 +2245,7 @@ def test_batch_exception_on_one_line_does_not_abort_later_lines(tmp_path, monkey
     assert seen == [cl.DEP_SMILES, "CCO"]
 
 
-def test_batch_missing_file_is_named_and_does_not_run_dft(tmp_path, monkeypatch):
-    monkeypatch.setattr(cl.subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("DFT")))
+def test_batch_missing_file_is_named_and_does_not_run_dft(tmp_path, held_files_only):
     payload = cl.compute_delta_logd_batch(tmp_path / "missing.smi", ["toluene"])
     assert payload["success"] is False
     assert payload["error_code"] == "batch_file_unavailable"
@@ -2563,6 +2558,7 @@ def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(tmp_path, monkeypa
     )
     row = payload["results"][0]
     assert row["error_code"] == "cosmo_rs_unavailable"
+    assert "not-json" in row["error"]
     assert row.get("delta_logd") is None
     assert row.get("parameterisation") != "2002"
 
@@ -3171,8 +3167,7 @@ def test_identity_changed_discards_solute_stem_alias_leftover(tmp_path):
     assert row["parameterisation"] != "24a"
 
 
-def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path):
-    pytest.importorskip("rdkit")
+def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"
     toluene = cl.submit_solvent_dft_job(
@@ -3219,16 +3214,10 @@ def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path):
     assert water["dft_ran"] is False
 
 
-def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
+def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
     before = hashlib.sha256(db.read_bytes()).hexdigest()
-
-    def boom(*_a, **_k):
-        raise AssertionError("P-4e must not start DFT")
-
-    monkeypatch.setattr(cl.subprocess, "run", boom)
     missing = cl.octanol_water_sanity(
         cl.DEP_SMILES, 0.0,
         solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,

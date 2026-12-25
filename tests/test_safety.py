@@ -13,6 +13,8 @@ import urllib.parse
 from pathlib import Path
 
 import pytest
+from guards import block_network, block_processes
+from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 
 from dissolve import agent, safety, separation, tea
@@ -36,6 +38,17 @@ def _live_tea_works(monkeypatch, tmp_path):
     monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
     monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
     monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_live(monkeypatch):
+    """No test here starts a process (live TEA runs in one) or reaches the network, not even unnoticed."""
+    monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)  # the doctor would probe a live engine named by these
+    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
+    commands, hosts = block_processes(monkeypatch), block_network(monkeypatch)
+    yield
+    assert commands == [] and hosts == []
+
 
 # --- from test_chem21_she.py: CHEM21 SH&E scorer and G-score-alternative rerank (spec v2).
 _GREEN_IDENT_QUERY = dict(
@@ -684,11 +697,8 @@ def _data(raw: str) -> dict:
     return parse_tool_result(raw)["data"]
 
 
-def _forbid_network(monkeypatch):
-    def _raise(_url: str):
-        raise RuntimeError("network forbidden")
-
-    monkeypatch.setattr(safety, "_request_json", _raise)
+def _forget_fetched_headings():
+    """So that a heading fetched by an earlier test cannot stand in for a fetch that _nothing_live would catch."""
     safety._heading.cache_clear()
     safety._pubchem.cache_clear()
 
@@ -713,8 +723,8 @@ def test_registry_keeps_cid_tool_after_thermal_estimator_retirement():
     assert "Biodegradation" not in safety._HEADINGS
 
 
-def test_cached_card_via_registry_is_snapshot_with_network_forbidden(monkeypatch):
-    _forbid_network(monkeypatch)
+def test_cached_card_via_registry_is_snapshot_with_network_forbidden():
+    _forget_fetched_headings()
     raw = agent.call(
         "get_solvent_safety_card",
         solvent_name=_TOLUENE,
@@ -741,8 +751,8 @@ def test_cached_card_via_registry_is_snapshot_with_network_forbidden(monkeypatch
     ) == "safety_local"
 
 
-def test_screens_and_compare_complete_offline(monkeypatch):
-    _forbid_network(monkeypatch)
+def test_screens_and_compare_complete_offline():
+    _forget_fetched_headings()
     green = _data(agent.call(
         "screen_green_solvent_candidates",
         feed_polymers=["LDPE", "PP"],
@@ -772,7 +782,7 @@ def test_screens_and_compare_complete_offline(monkeypatch):
 
 
 def test_cid_outside_snapshot_is_named_miss(monkeypatch):
-    _forbid_network(monkeypatch)
+    _forget_fetched_headings()
     monkeypatch.setattr(
         safety, "_local_properties",
         lambda query: {"name": query, "cid": _MISS_CID},
@@ -898,8 +908,8 @@ def _same(got, want) -> bool:
     return got == want
 
 
-def test_biodegradation_after_rename_vs_broken_heading(monkeypatch):
-    _forbid_network(monkeypatch)
+def test_biodegradation_after_rename_vs_broken_heading():
+    _forget_fetched_headings()
     payload = _data(agent.call(
         "get_solvent_safety_card",
         solvent_name=_TOLUENE,
@@ -924,8 +934,7 @@ def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch)
         return _empty_payload(url)
 
     monkeypatch.setattr(safety, "_request_json", fake_request)
-    safety._heading.cache_clear()
-    safety._pubchem.cache_clear()
+    _forget_fetched_headings()
     before = hashlib.sha256(_SNAPSHOT.read_bytes()).hexdigest()
     payload = _data(agent.call("fetch_solvent_safety_by_cid", cid=_TOLUENE_CID))
     after = hashlib.sha256(_SNAPSHOT.read_bytes()).hexdigest()
@@ -986,15 +995,6 @@ def _data_evaluate_safety_standing(raw: str) -> dict:
     envelope = json.loads(raw)
     assert set(envelope) == {"display", "data"}
     return envelope["data"]
-
-
-def _forbid_live(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("safety standing stamp must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
 
 
 def _record_by_label(label: str) -> dict:

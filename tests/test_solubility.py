@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 
 import pytest
+from guards import block_network, block_processes
+from guards import forbid_live_tea as _forbid_live
 
 from dissolve import agent, analysis, tea, tea_ranking
 from dissolve import thermodynamics as thermo
@@ -26,6 +28,15 @@ def _live_tea_works(monkeypatch, tmp_path):
     monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
     monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
     monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_live(monkeypatch):
+    """No test here starts a process (live TEA runs in one) or reaches the network, not even unnoticed."""
+    commands, hosts = block_processes(monkeypatch), block_network(monkeypatch)
+    yield
+    assert commands == [] and hosts == []
+
 
 # --- from test_lookup_parity.py: §10.1 lookup capability-parity on evaluate_process(mode=lookup).
 _SEALED = tea_ranking.SHIPPED_CAMPAIGN
@@ -54,15 +65,6 @@ def _data(raw: str) -> dict:
     assert set(envelope) == {"display", "data"}
     assert isinstance(envelope["data"], dict)
     return envelope["data"]
-
-
-def _forbid_live(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("lookup parity must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
 
 
 def _schema(name: str) -> dict:
@@ -584,10 +586,8 @@ def test_bare_solvents_dumb_term_prints_status(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
 
-    def boom(*_a, **_k):
-        raise AssertionError("TUI must not open on a dumb terminal")
-
-    monkeypatch.setattr("dissolve.cli._run_arrow_picker", boom)
+    opened = []
+    monkeypatch.setattr("dissolve.cli._run_arrow_picker", lambda *_a, **_k: opened.append("picker"))
     buf = io.StringIO()
     app = CliApp(
         session_id="solvents-dumb",
@@ -595,8 +595,12 @@ def test_bare_solvents_dumb_term_prints_status(tmp_path, monkeypatch):
         console=Console(file=buf),
     )
     assert app.handle_command("/solvents") is False
+    assert opened == []
     assert app.session["solvent_scope"] == {"scope": "common"}
     assert "solvent_scope=common" in buf.getvalue()
+    monkeypatch.setenv("TERM", "xterm")
+    assert app.handle_command("/solvents") is False
+    assert opened == ["picker"]  # the same command does open it on a terminal that can draw it
 
 
 def test_bare_solvents_stdout_pipe_prints_status(tmp_path, monkeypatch):
