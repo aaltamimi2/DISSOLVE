@@ -1029,11 +1029,6 @@ def _solvent_resolution_detail(solvent_name: str) -> dict[str, Any]:
     }
 
 
-def _solvent_resolution_error(tool: str, solvent_name: str) -> str:
-    """Route one unresolved name through the shared plural refusal."""
-    return _solvent_resolution_errors(tool, (solvent_name,))
-
-
 def _solvent_resolution_errors(tool: str, solvent_names: Sequence[str]) -> str:
     """Return per-name identity evidence for a plural unresolved request."""
     unsupported = list(dict.fromkeys(str(item) for item in solvent_names))
@@ -1883,6 +1878,51 @@ def _unique_names(values: Sequence[str]) -> list[str]:
     return result
 
 
+def _grid_polymers(labels: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The stored-grid polymers these feed labels stand for, each once, and the labels that stand for none."""
+    names: dict[str, None] = {}
+    unsupported: list[str] = []
+    for label in labels:
+        members = expand_polymer_identity(label)
+        if not members:
+            unsupported.append(label)
+        names.update(dict.fromkeys(members))
+    return list(names), unsupported
+
+
+def _grid_solvents(labels: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The catalog solvents these labels name, each once, and the labels that name none."""
+    keys: dict[str, None] = {}
+    unsupported: list[str] = []
+    for label in labels:
+        resolved = resolve_solvent(label)
+        if resolved is None:
+            unsupported.append(label)
+        else:
+            keys[resolved] = None
+    return list(keys), unsupported
+
+
+def _retained_limit(value: object) -> float | None:
+    """max_retained_pct as a number; None leaves the limit off."""
+    if value is None:
+        return None
+    try:
+        limit = float(value)
+    except (TypeError, ValueError):
+        limit = math.nan
+    if not math.isfinite(limit) or limit < 0:
+        raise _InputError("invalid_max_retained_pct", "max_retained_pct must be a finite wt% of at least 0.")
+    return limit
+
+
+def _temperature_scope(minimum_supplied: bool, maximum_supplied: bool) -> str:
+    """Which temperature bounds the caller gave."""
+    if minimum_supplied:
+        return "user_bounded" if maximum_supplied else "user_min_to_grid_max"
+    return "grid_min_to_user_max" if maximum_supplied else "full_stored_grid_domain"
+
+
 def normalize_feed_composition(
     supplied: Optional[dict[str, float]], polymers: list[str],
 ) -> Optional[dict[str, float]]:
@@ -2246,13 +2286,7 @@ def screen_polymer_separation(
     tool = "screen_polymer_separation"
     if not isinstance(feed_polymers, (list, tuple)) or not (requested := _unique_names(feed_polymers)):
         return tool_error(tool, "feed_polymers must contain at least one name.", error_code="invalid_feed_polymers")
-    names, unsupported = [], []
-    for name in requested:
-        members = expand_polymer_identity(name)
-        if not members:
-            unsupported.append(name)
-            continue
-        names.extend(members)
+    names, unsupported = _grid_polymers(requested)
     if unsupported:
         return tool_error(
             tool,
@@ -2261,7 +2295,6 @@ def screen_polymer_separation(
             unsupported_polymers=unsupported,
             available_polymers=sorted(get_available_polymers()),
         )
-    names = _unique_names(names)
     if ranking_mode not in {
         "target_dissolution", "separation_gap", "absolute_solubility",
     }:
@@ -2284,7 +2317,6 @@ def screen_polymer_separation(
         )
     except (TypeError, ValueError) as error:
         return tool_error(tool, str(error), error_code="invalid_feed_composition")
-    supplied_min, supplied_max = temperature_min_c is not None, temperature_max_c is not None
     start = FITTED_TEMP_MIN_C if temperature_min_c is None else float(temperature_min_c)
     end = FITTED_TEMP_MAX_C if temperature_max_c is None else float(temperature_max_c)
     try:
@@ -2320,27 +2352,16 @@ def screen_polymer_separation(
                 tool, "solvents must contain at least one name when supplied.",
                 error_code="invalid_solvents",
             )
-        constrained_solvents = []
-        unsupported_solvents = []
-        for supplied in _unique_names(solvents):
-            resolved = resolve_solvent(supplied)
-            if resolved is None:
-                unsupported_solvents.append(supplied)
-            elif resolved not in constrained_solvents:
-                constrained_solvents.append(resolved)
+        constrained_solvents, unsupported_solvents = _grid_solvents(_unique_names(solvents))
         if unsupported_solvents:
             return _solvent_resolution_errors(tool, unsupported_solvents)
         scoped = _refuse_solvents_out_of_scope(tool, constrained_solvents)
         if scoped is not None:
             return scoped
-    if max_retained_pct is not None:
-        try:
-            max_retained_pct = float(max_retained_pct)
-        except (TypeError, ValueError):
-            max_retained_pct = math.nan
-        if not math.isfinite(max_retained_pct) or max_retained_pct < 0:
-            return tool_error(tool, "max_retained_pct must be a finite wt% of at least 0.",
-                              error_code="invalid_max_retained_pct")
+    try:
+        max_retained_pct = _retained_limit(max_retained_pct)
+    except _InputError as error:
+        return tool_error(tool, str(error), error_code=error.code)
     temperatures = _temperature_grid(start, end, step, bool(strict_maximum))
     if not temperatures:
         return tool_error(tool, "No temperatures remain after applying bounds.", error_code="empty_temperature_grid")
@@ -2589,12 +2610,7 @@ def screen_polymer_separation(
     marginal = bool(
         not weak and threshold_margin is not None and 0.0 <= threshold_margin < 0.01
     )
-    scope = (
-        "user_bounded" if supplied_min and supplied_max
-        else "grid_min_to_user_max" if supplied_max
-        else "user_min_to_grid_max" if supplied_min
-        else "full_stored_grid_domain"
-    )
+    scope = _temperature_scope(temperature_min_c is not None, temperature_max_c is not None)
     warnings = (
         [
             "Predicted solubility is modeled wt% solution concentration, not feed recovery.",
@@ -2845,14 +2861,7 @@ def screen_pairwise_solubility_overlap(
     tool = "screen_pairwise_solubility_overlap"
     if not isinstance(feed_polymers, (list, tuple)):
         return tool_error(tool, "feed_polymers must be a list.", error_code="invalid_feed_polymers")
-    names, unsupported = [], []
-    for supplied in _unique_names(feed_polymers):
-        members = expand_polymer_identity(supplied)
-        if not members:
-            unsupported.append(supplied)
-            continue
-        names.extend(members)
-    names = _unique_names(names)
+    names, unsupported = _grid_polymers(_unique_names(feed_polymers))
     if unsupported:
         return tool_error(tool, "Unsupported feed polymer(s): " + ", ".join(unsupported),
                           error_code="unknown_polymer", unsupported_polymers=unsupported)

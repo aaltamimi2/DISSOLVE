@@ -14,12 +14,15 @@ from .thermodynamics import (
     _atmospheric_exclusion_applies,
     _atmospheric_exclusion_counts,
     _atmospheric_exclusion_reason,
+    _grid_polymers,
+    _grid_solvents,
     _InputError,
     _polymer_ambiguity_error,
     _refuse_solvents_out_of_scope,
     _screen_catalog_provenance,
-    _solvent_resolution_error,
+    _solvent_resolution_errors,
     _temperature_grid,
+    _temperature_scope,
     _with_solvent_scope,
     normalize_feed_composition,
     screen_polymer_separation,
@@ -29,16 +32,7 @@ from .thermodynamics import (
 def _feed_names(values: object) -> tuple[list[str], list[str]]:
     if not isinstance(values, (list, tuple)):
         return [], ["feed_polymers must be a list"]
-    names: list[str] = []
-    unsupported: list[str] = []
-    for value in values:
-        supplied = str(value).strip()
-        expanded = thermo.expand_polymer_identity(supplied)
-        if not expanded:
-            unsupported.append(supplied)
-        for resolved in expanded:
-            if resolved not in names:
-                names.append(resolved)
+    names, unsupported = _grid_polymers([str(value).strip() for value in values])
     return names, list(dict.fromkeys(unsupported))
 
 
@@ -1250,13 +1244,9 @@ def screen_precipitation_order(
             error_code="invalid_precipitation_threshold",
         )
     available_solvents = thermo.get_available_solvents()
-    requested_solvents = []
-    for supplied in solvents or sorted(available_solvents):
-        resolved = thermo.resolve_solvent(str(supplied))
-        if resolved is None:
-            return _solvent_resolution_error(tool, str(supplied))
-        if resolved not in requested_solvents:
-            requested_solvents.append(resolved)
+    requested_solvents, unknown_solvents = _grid_solvents([str(item) for item in solvents or sorted(available_solvents)])
+    if unknown_solvents:
+        return _solvent_resolution_errors(tool, unknown_solvents[:1])
     scoped = _refuse_solvents_out_of_scope(tool, requested_solvents)
     if scoped is not None:
         return scoped
@@ -2151,8 +2141,6 @@ def plan_multistage_separation(
     Omit both to use ``/breadth`` session default then built-in m=1, B=5.
     """
     tool = "plan_multistage_separation"
-    supplied_min = temperature_min_c is not None
-    supplied_max = temperature_max_c is not None
     if not isinstance(feed_polymers, (list, tuple)):
         return tool_error(
             tool, "feed_polymers must be a list.", error_code="invalid_feed_polymers"
@@ -2403,12 +2391,7 @@ def plan_multistage_separation(
     for result in screens.values():
         for reason in atmospheric_exclusions:
             atmospheric_exclusions[reason] += int(result.get(reason, 0))
-    temperature_scope = (
-        "user_bounded" if supplied_min and supplied_max
-        else "grid_min_to_user_max" if supplied_max
-        else "user_min_to_grid_max" if supplied_min
-        else "full_stored_grid_domain"
-    )
+    temperature_scope = _temperature_scope(temperature_min_c is not None, temperature_max_c is not None)
     complete_route_count = sum(bool(route.get("complete")) for route in routes)
     if require_complete_routes is True and complete_route_count == 0:
         return tool_error(

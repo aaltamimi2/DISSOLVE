@@ -30,7 +30,7 @@ from .session import (
     current_tool_session,
     resolve_candidate_argument,
 )
-from .thermodynamics import _polymer_ambiguity_error
+from .thermodynamics import _grid_polymers, _InputError, _polymer_ambiguity_error, _retained_limit
 
 _ASSET = Path(str(files("dissolve").joinpath("data/safety.duckdb")))
 _ASSET_SHA256 = "88ce0d09ac28de17045702a8a283de6610b5fe1ab33aa5f90bf6e98edfd75a74"
@@ -2430,15 +2430,7 @@ def screen_green_solvent_candidates(
                               error_code="invalid_input")
         target_polymer = str(feed_polymers[0])
     requested = list(dict.fromkeys(str(item).strip() for item in feed_polymers if str(item).strip()))
-    polymers: list[str] = []
-    unsupported: list[str] = []
-    for supplied in feed_polymers:
-        expanded = thermo.expand_polymer_identity(str(supplied))
-        if not expanded:
-            unsupported.append(str(supplied))
-        for resolved in expanded:
-            if resolved not in polymers:
-                polymers.append(resolved)
+    polymers, unsupported = _grid_polymers([str(supplied) for supplied in feed_polymers])
     ambiguity = _polymer_ambiguity_error(
         tool, target_polymer, "target_polymer",
     )
@@ -3003,14 +2995,9 @@ def screen_route_solvent_substitutions(
         return tool_error(tool, "At least two feed polymers are required.", error_code="invalid_feed")
     if not isinstance(route_steps, list) or not route_steps:
         return tool_error(tool, "At least one route step is required.", error_code="missing_route_steps")
-    polymers: list[str] = []
-    for supplied in feed_polymers:
-        members = thermo.expand_polymer_identity(str(supplied))
-        if not members:
-            return tool_error(tool, f"Unknown polymer: {supplied}", error_code="unknown_polymer")
-        for member in members:
-            if member not in polymers:
-                polymers.append(member)
+    polymers, unsupported = _grid_polymers([str(supplied) for supplied in feed_polymers])
+    if unsupported:
+        return tool_error(tool, f"Unknown polymer: {unsupported[0]}", error_code="unknown_polymer")
     try:
         lower = thermo.FITTED_TEMP_MIN_C if temperature_min_c is None else float(temperature_min_c)
         upper = thermo.FITTED_TEMP_MAX_C if temperature_max_c is None else float(temperature_max_c)
@@ -3023,14 +3010,10 @@ def screen_route_solvent_substitutions(
         return tool_error(tool, "Retention fraction must be in (0, 1].", error_code="invalid_retention_fraction")
     # The same limit as the planner's: a replacement solvent may leave every other polymer at this stage at most this
     # dissolved, so a substitution never breaks the rule the route it changes was planned under.
-    if max_retained_pct is not None:
-        try:
-            max_retained_pct = float(max_retained_pct)
-        except (TypeError, ValueError):
-            max_retained_pct = math.nan
-        if not math.isfinite(max_retained_pct) or max_retained_pct < 0:
-            return tool_error(tool, "max_retained_pct must be a finite wt% of at least 0.",
-                              error_code="invalid_max_retained_pct")
+    try:
+        max_retained_pct = _retained_limit(max_retained_pct)
+    except _InputError as error:
+        return tool_error(tool, str(error), error_code=error.code)
     metric_token = None if metric is None else str(metric).strip()
     if metric_token == "":
         metric_token = None
