@@ -403,8 +403,6 @@ def test_epsilon_sweep_in_either_direction_agrees_with_enumeration_and_stays_on_
     _, problem = _problem()
     points, agrees = wp.epsilon_front(problem, primary=primary, bounded=bounded, steps=40)
     assert points and agrees is True
-    front = wp.pareto_front(problem.candidates, bounded, primary)
-    keys = {(round(f.metric(bounded), 6), round(f.metric(primary), 6)) for f in front}
     for p in points:  # a point the sweep reports is non-dominated for this pair
         assert not any(_dominates(o, p["candidate"], bounded, primary) for o in problem.candidates), p["candidate"].label
 

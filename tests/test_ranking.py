@@ -126,7 +126,6 @@ def test_evaluate_handle_still_ignores_campaign_held_constraints(session):
     payload = data_of(tea.rank_landscape(handle=handle, process_config={"burn_leftover_plastic": True}))
     assert payload.get("success") is True
     assert payload["n_usable"] == 2
-    assert payload.get("error_code") != "campaign_basis_mismatch"
     assert payload["analysis_type"] == "process_rows_landscape"
 
 
@@ -168,7 +167,6 @@ def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, session):
     assert lookup.get("available") is True
     assert lookup.get("refusal") != "no_honest_basis"
     assert lookup["source_basis"] == "campaign_process_rows"
-    assert lookup["source_basis"] != "tea_cache_exact"
     handle = lookup.get("handle")
     assert handle
     assert lookup["total"] == 462
@@ -646,7 +644,6 @@ def test_invalid_order_is_named():
         assert payload.get("field") == "screen_to_economics_order"
         assert payload.get("legal_orders") == list(_LEGAL)
         assert payload.get("supplied") == supplied
-        assert payload.get("error_code") != "missing_mode"
         assert "landscape_points" not in payload
         assert "comparison_rows" not in payload
 
@@ -727,7 +724,6 @@ def test_temperature_c_on_shortlist_item_maps_and_hits_cache():
     assert origin["dissolution_temperature_c"] == "from_screen"
     for name in tea._NINE_HELD_PUBLIC_FIELDS:
         assert origin[name] == "supplied"
-        assert origin[name] != "from_screen"
 
 
 def test_screening_shortlist_inside_process_config_is_unknown():

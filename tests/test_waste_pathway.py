@@ -384,8 +384,7 @@ def test_caller_supplied_circularity_bounds_fix_the_scale(monkeypatch):
     assert again["selected"]["circularity_index"] == pytest.approx(first["selected"]["circularity_index"])
     looser = {k: 10 * v for k, v in reported.items()}
     wide = _call(monkeypatch, table, circularity_upper_bounds=looser)["data"]
-    assert wide["selected"]["circularity_scores"]["ghg"] > first["selected"]["circularity_scores"]["ghg"] or \
-        first["selected"]["circularity_scores"]["ghg"] == 1.0
+    assert wide["selected"]["circularity_scores"]["ghg"] > first["selected"]["circularity_scores"]["ghg"]
     assert {"sales_low_usd", "sales_high_usd"} <= set(reported)
     bad = _call(monkeypatch, table, circularity_upper_bounds={"energy_mj": 1.0})
     assert bad["data"]["success"] is False and bad["data"]["error_code"] == "invalid_input"
@@ -696,8 +695,9 @@ def test_the_warning_names_a_solvent_whose_melting_point_was_not_checked(monkeyp
 
 def test_zero_washes_means_choose_only_the_downstream_destination(monkeypatch):
     seen = {}
-    monkeypatch.setattr(dl, "build_stage_table", lambda feed, **k: seen.setdefault("max", k["max_washes"]) and dl.StageTable() or dl.StageTable())
-    out = _call(monkeypatch, dl.StageTable(), max_washes=0)["data"]
+    monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: seen.update(k) or dl.StageTable())
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=0))["data"]
+    assert seen["max_washes"] == 0
     assert out["success"] is True and out["selected"]["washes"] == [] and out["candidates_considered"] > 0
 
 
@@ -888,8 +888,7 @@ def test_a_pareto_request_saves_the_same_data_without_a_chosen_pathway(monkeypat
     assert [p["pathway"] for p in out["frontier_points"]] == saved["fronts"]["circularity_vs_profit"]
 
 
-def test_the_saved_fronts_are_the_toolss_own_exact_fronts(monkeypatch, tmp_path):
-    monkeypatch.setattr(dl, "build_stage_table", lambda *a, **k: _stub_table())
+def test_the_saved_fronts_are_the_tools_own_exact_fronts(monkeypatch, tmp_path):
     data = _call(monkeypatch, _stub_table())["data"]
     saved = _saved(tmp_path)
     by_label = {c["label"]: c for c in saved["candidates"]}

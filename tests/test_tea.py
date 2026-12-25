@@ -221,7 +221,6 @@ def test_unknown_mode_lists_closed_set():
         payload = ask(token)
         assert payload.get("success") is False
         assert payload.get("error_code") == "invalid_admitted_record_query"
-        assert payload.get("error_code") != "missing_mode"
         assert payload.get("legal_modes") == list(_LEGAL_MODES)
         assert payload.get("mode") == token
 
@@ -231,7 +230,6 @@ def test_top_level_polymer_is_unknown_extra():
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_process_field"
     assert payload.get("extra_keys") == ["target_polymer"]
-    assert payload.get("error_code") != "missing_target_polymer"
 
 
 def test_process_config_on_lookup_is_not_applicable():
@@ -359,12 +357,9 @@ def test_route_missing_handle_is_named_refuse(monkeypatch):
     payload = ask("route")
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_handle"
-    assert payload.get("error_code") != "tool_not_wired"
-    assert payload.get("error_code") != "missing_stored_route"
     assert payload.get("tool_name") == "evaluate_process"
     blank = ask("route", handle="  ")
     assert blank.get("error_code") == "unknown_handle"
-    assert blank.get("error_code") != "tool_not_wired"
     filtered = ask("route", lookup_filter={"target_polymer": "LDPE"})
     assert filtered.get("error_code") == "not_applicable_in_mode"
     assert filtered.get("inapplicable_fields") == ["lookup_filter"]
@@ -395,7 +390,6 @@ def test_evaluate_mode_without_config_is_missing_scenarios():
     payload = ask("evaluate")
     assert payload.get("success") is False
     assert payload.get("error_code") == "missing_scenarios"
-    assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
     dispatched = dispatch("evaluate_process", mode="evaluate")
     assert dispatched.get("available") is False
@@ -531,18 +525,7 @@ def test_evaluate_mode_allowed_extras_are_not_unknown():
             "turbogenerator": (),
         },
     )
-    assert payload.get("error_code") != "unknown_process_field"
     assert payload.get("error_code") == "incomplete_process_config"
-
-
-def test_evaluate_mode_screening_temperature_c_still_maps():
-    record = stored_plant()
-    shortlist = shortlist_of(item_of(record))
-    item = dict(shortlist["items"][0])
-    item["temperature_c"] = item.pop("dissolution_temperature_c")
-    shortlist = shortlist_of(item)
-    payload = ask("evaluate", screening_shortlist=shortlist, held_process_basis=held_of(record))
-    assert payload.get("error_code") != "unknown_process_field"
 
 
 def test_handoff_from_screen_is_not_overwritten_by_default():
@@ -583,7 +566,6 @@ def test_evaluate_mode_parameter_is_not_applicable():
     payload = ask("evaluate", process_config=plant_of(record), parameter="solvent_price")
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["parameter"]
-    assert payload.get("error_code") != "tool_not_wired"
 
 
 def test_evaluate_mode_too_many_process_configs():
@@ -660,7 +642,6 @@ def test_sensitivity_mode_without_parameter_is_unsupported():
     payload = ask("sensitivity")
     assert payload.get("success") is False
     assert payload.get("error_code") == "unsupported_parameter"
-    assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
 
 
@@ -727,7 +708,6 @@ def test_route_unknown_handle_is_named(monkeypatch, session):
     _forbid_pair_record(monkeypatch)
     payload = ask("route", handle="no-such-handle")
     assert payload.get("error_code") == "unknown_handle"
-    assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
 
 
@@ -738,7 +718,6 @@ def test_route_evaluate_handle_is_not_a_route(monkeypatch, session):
     handle = store_rows(session, first)
     payload = ask("route", handle=handle)
     assert payload.get("error_code") == "not_route_handle"
-    assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
 
 
@@ -1633,21 +1612,8 @@ def test_mutating_committed_precip_makes_validation_fail(monkeypatch):
     ]
     # The table does not configure the plant. Mutating the claim cannot
     # change the request config that would be sent to the worker.
-    cfg = tea._scenario_config({
-        "target_polymer": "LDPE",
-        "solvent": "toluene",
-        "target_mass_percent": 60.0,
-        "processing_capacity_mt_per_yr": 20_000.0,
-        "energy_case": "C1",
-        "dissolution_temperature_c": 95.0,
-        "precipitation_temperature_c": 35.0,
-        "solvent_price": 2.17,
-        "solvent_loss_pct": 0.01,
-        "feedstock_distance_km": 0.0,
-        "dissolution_capacity": 3.0,
-        "labor_cost": 120_000.0,
-    })
-    assert cfg["precipitation_temperature_c"] != 40.0
+    asked = {**_STORED_PLANT, "solvent": "toluene", "dissolution_temperature_c": 95.0, "precipitation_temperature_c": 35.0}
+    assert tea._scenario_config(asked)["precipitation_temperature_c"] == 35.0
 
 
 def test_package_chemical_mutation_makes_validation_fail(tmp_path):
@@ -1754,7 +1720,6 @@ def test_runpy_child_returns_named_json_for_refused_target(tea_engine):
         environment=tea_live._tea_worker_environment(),
         provenance=provenance,
     )
-    assert result.get("error_type") != "invalid_worker_output"
     assert result["success"] is False
     assert result["error_type"] == "unsupported_live_target"
     assert "PET-clone" in (result.get("error") or "")
@@ -1881,7 +1846,6 @@ def test_worker_python_guard_does_not_fire_on_3_12_predicate(monkeypatch):
     result = tea_worker.run({"target_plastic": "LDPE"})
     assert result["success"] is False
     assert result["error_type"] == "post_guard_sentinel"
-    assert result["error_type"] != "python_version"
     assert result["error"] == "python version guard did not fire"
 
 
@@ -2030,7 +1994,6 @@ def test_shortlist_of_three_without_held_names_the_nine():
     payload = ask("evaluate", screening_shortlist=shortlist_of(item_of(low), item_of(mid), item_of(high)))
     assert payload.get("error_code") == "screening_basis_incomplete"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
-    assert payload.get("error_code") != "tool_not_wired"
     assert "comparison_rows" not in payload
     assert payload.get("tool_name") == "evaluate_process"
 
@@ -2061,7 +2024,6 @@ def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(tea_engine):
     assert origins["dissolution_temperature_c"] == "from_screen"
     for name in tea._NINE_HELD_PUBLIC_FIELDS:
         assert origins[name] == "supplied"
-        assert origins[name] != "from_screen"
     by_t = {row["dissolution_temperature_c"]: row for row in served}
     assert by_t[low["config"]["dissolution_temperature_c"]]["original_thermo_rank"] == 3
     assert by_t[mid["config"]["dissolution_temperature_c"]]["original_thermo_rank"] == 2
@@ -2199,7 +2161,7 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch, ses
     shortlists = exact.get("stage1_shortlists")
     assert isinstance(shortlists, list)
     assert shortlists
-    max_keep = 0
+    shortlisted = set()
     for block in shortlists:
         items = block.get("items") or []
         assert items
@@ -2209,15 +2171,10 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch, ses
             assert item.get("target_polymer") == block.get("target_polymer")
             assert item.get("solvent")
             assert item.get("dissolution_temperature_c") is not None
-        max_keep = max(max_keep, len(items))
-    published = set()
-    for route in exact.get("top_k_sequences") or []:
-        steps = route.get("steps") or []
-        if not steps:
-            continue
-        step = steps[0]
-        published.add((step.get("dissolved_polymer"), step.get("solvent"), step.get("temperature_c")))
-    assert max_keep > 1
+            shortlisted.add((item["target_polymer"], item["solvent"], item["dissolution_temperature_c"]))
+    first_steps = [route["steps"][0] for route in exact["top_k_sequences"]]
+    published = {(step["dissolved_polymer"], step["solvent"], step["temperature_c"]) for step in first_steps}
+    assert published < shortlisted  # the routes printed start from some of them, not from all
     visible = out.get("data") or {}
     assert "stage1_shortlists" in visible
     assert "top_k_sequences" not in visible
@@ -2303,11 +2260,6 @@ def test_later_stage_identity_at_feed_basis_refuses(session):
 
 
 # --- from test_lca_cf_gap.py: C-1: describe the two CF gaps; do not admit rows or move the C1/C2/C3 refuse.
-_OLD_LCA_FACTORS_SHA256 = (
-    "adba150af8192c57ccbd1eb3fe550206598ad7eda1f1e4abb49d07d636ea2adf"
-)
-
-
 _LCA_FACTORS_SHA256 = (
     "825e9e02a9366250ef0357407cc26bea1ef4ee04aa12720c3892e9eb44d8a083"
 )
@@ -2401,7 +2353,6 @@ def test_lca_factor_asset_digest_matches_the_c1_pin():
     digest = hashlib.sha256(tea_records._LCA_FACTORS_ASSET.read_bytes()).hexdigest()
     assert digest == _LCA_FACTORS_SHA256
     assert tea_records._LCA_FACTORS_ASSET_SHA256 == _LCA_FACTORS_SHA256
-    assert digest != _OLD_LCA_FACTORS_SHA256
     tea.lca_factor_payload.cache_clear()
     payload = tea.lca_factor_payload()
     assert payload["unmapped_source_rows"] == _MEASURED_UNMAPPED
@@ -2470,10 +2421,6 @@ def test_a4_cf_solvent_key_set_is_identity_unchanged():
     payload = tea.lca_factor_payload()
     served = set(payload["solvents"])
     assert served == _ADMITTED_SOLVENT_KEYS
-    assert "Acetaldehyde" not in served
-    assert "Triethylamine" not in served
-    assert "acetaldehyde" not in served
-    assert "triethylamine" not in served
     assert len(served) == 59
     tiers = Counter(row[1] for row in payload["solvents"].values())
     assert tiers == {
@@ -2481,7 +2428,6 @@ def test_a4_cf_solvent_key_set_is_identity_unchanged():
         "generator_class_average": 23,
         "generator_curated_with_class_fallbacks": 9,
     }
-    assert sum(tiers.values()) == 59
 
 
 # --- from test_nonfinite_served_tea.py: Refuse a non-finite served TEA metric instead of success-with-null.
@@ -2651,25 +2597,6 @@ def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(monkeypatch
     payload = _cost_route(*_planned_route(), allow_screening_estimate=True)
     assert estimated == []
     assert payload["error_code"] == "route_stage_failed"
-
-
-def test_json_roundtrip_of_worker_refusal_allows_null_metrics():
-    payload = {
-        "success": False,
-        "error_type": "tea_cashflow_undefined",
-        "error": "RuntimeError: nan encountered in cashflow array",
-        "tea": {
-            "msp_usd_per_kg": None,
-            "tci_usd": None,
-            "aoc_usd_per_yr": None,
-        },
-        "lca": {"gwp_kg_co2e_per_kg": 1.0},
-    }
-    encoded = json.dumps(payload, allow_nan=False)
-    decoded = json.loads(encoded)
-    assert decoded["success"] is False
-    assert decoded["tea"]["msp_usd_per_kg"] is None
-    assert decoded["lca"]["gwp_kg_co2e_per_kg"] == 1.0
 
 
 # --- from test_economics_handle_inherit.py: Fill omitted process fields from an economics handle, not a screen or pair.
@@ -3047,13 +2974,6 @@ def test_missing_polymer_or_solvent_is_incomplete(monkeypatch):
     assert preview["passed_plastics_root"] is False
 
 
-def test_preview_does_not_call_live(tmp_path, monkeypatch):
-    write_pe_package(tmp_path)
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
-
-    tea.sheet_standing_preview(_pe_toluene_sheet())
-
-
 def test_sheet_print_shows_standing_badge(tmp_path, monkeypatch):
     write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
@@ -3150,7 +3070,6 @@ def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis(session):
     handle, _first = _evaluated(session, c1, c2)
     payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("success") is True
-    assert payload.get("error_code") != "mixed_campaign_basis"
     cases = {point["energy_case"] for point in payload["landscape_points"]}
     assert cases == {"C1", "C2"}
 
@@ -3211,7 +3130,6 @@ def test_evaluate_process_sensitivity_handle_ranks(session):
         assert payload.get("success") is True
         assert payload.get("error_code") is None
         assert payload["analysis_type"] == "process_rows_landscape"
-        assert payload["analysis_type"] != "tea_tornado"
         assert payload["source"] == "process_rows"
         assert payload["n_usable"] == len(rows)
         assert payload["n_landscape_points"] == len(payload["landscape_points"])
@@ -3258,7 +3176,6 @@ def test_unknown_handle_is_not_a_fingerprint_lookup(session):
     empty = data_of(tea.rank_landscape(handle=""))
     assert payload.get("error_code") == "unknown_handle"
     assert empty.get("error_code") == "unknown_handle"
-    assert payload.get("error_code") != "missing_campaign_fingerprint"
 
 
 def test_extra_fingerprint_does_not_locate_a_campaign(session):
@@ -3967,7 +3884,7 @@ def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monke
     reasons = json.dumps(pure)
     assert "below 100" in reasons and "cash flow undefined" in reasons
     assert len(ran) == 1 and ran[0]["target_plastic_percent"] == 99
-    assert almost is not None
+    assert almost["error_code"] == "no_simulation_result"
 
 
 def test_a_route_stage_on_a_feed_of_only_its_polymer_is_refused_with_the_reason(monkeypatch):
