@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Any, Callable, Mapping
 
 from rich.console import Console
@@ -63,6 +64,13 @@ def _typed_list(text: str) -> list[Any]:
     return [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
 
 
+def _finite_number(field: str, value: Any) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be a finite number")
+    return number
+
+
 def _coerce_process_sheet_value(field: str, raw: str) -> Any:
     text = str(raw).strip()
     if field in _BOOL_PROCESS_FIELDS:
@@ -86,12 +94,12 @@ def _coerce_process_sheet_value(field: str, raw: str) -> Any:
         fractions = _typed_list(text)
         if not fractions:
             raise ValueError("construction_schedule must be investment fractions, for example 0.08, 0.60, 0.32")
-        return tuple(float(item) for item in fractions)
+        return tuple(_finite_number(field, item) for item in fractions)
     if field in _TEXT_PROCESS_FIELDS:
         return text
     if field == "lang_factor" and not text:
         return None
-    number = float(text)
+    number = _finite_number(field, text)
     if field in _FRACTION_EXAMPLES and (number > 1 or (number == 1 and field in _BELOW_ONE_FIELDS)):
         raise ValueError(f"{field} is a fraction ({_FRACTION_EXAMPLES[field]})")
     return number
@@ -204,9 +212,14 @@ def _named_plant(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict
     return plant, {"screening_item": item, "held_keys": list(held) if isinstance(held, dict) else []}
 
 
+def _fields_of(plant: Mapping[str, Any]) -> tuple[str, ...]:
+    """The fields the plant's energy case has: C2, without a boiler, has two fewer."""
+    return tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1"))
+
+
 def _sheet_rows(plant: dict[str, Any], origin: dict[str, str] | None) -> list[tuple[str, str, str, str]]:
     rows: list[tuple[str, str, str, str]] = []
-    for field in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+    for field in _fields_of(plant):
         shown = _format_sheet_value(plant.get(field))
         if field == "irr" and plant.get("irr") is not None:
             shown = f"{plant['irr']} ({float(plant['irr']) * 100:g}%)"
@@ -381,6 +394,16 @@ class ProcessSheet:
             self.console.print(f"[yellow]missing:[/] {', '.join(missing)}")
         self.console.print(_standing_line(plant))
 
+    def _set_field(self, plant: dict[str, Any], field: str, raw: str) -> None:
+        """One typed edit, with what follows from it; a value that cannot be read is refused and changes nothing."""
+        try:
+            plant[field] = _coerce_process_sheet_value(field, raw)
+        except ValueError as error:
+            self.console.print(f"[red]{error}[/]")
+            return
+        if field == "energy_case":
+            _fit_fields_to_energy_case(plant)
+
     def edit(
         self,
         plant: dict[str, Any],
@@ -393,7 +416,9 @@ class ProcessSheet:
         ask = prompt_fn or Prompt.ask
         plant = copy.deepcopy(plant)
         self.show(plant, origin=origin)
-        for field in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+        for field in tea.public_process_field_names():
+            if field not in _fields_of(plant):  # looked up at each field: an edit of energy_case changes them
+                continue
             default = _format_sheet_value(plant.get(field))
             try:
                 raw = str(ask(field, default=default) or "").strip()
@@ -405,12 +430,7 @@ class ProcessSheet:
                 return None
             if raw.casefold() == "run":
                 break
-            try:
-                plant[field] = _coerce_process_sheet_value(field, raw)
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
-            if field == "energy_case":
-                _fit_fields_to_energy_case(plant)
+            self._set_field(plant, field, raw)
         while True:
             try:
                 line = str(ask("edit field=value, run, or abort", default="") or "").strip()
@@ -430,10 +450,7 @@ class ProcessSheet:
                 continue
             field, _, raw = line.partition("=")
             field = field.strip()
-            if field not in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+            if field not in _fields_of(plant):
                 self.console.print(f"[yellow]unknown_process_field:[/] {field}")
                 continue
-            try:
-                plant[field] = _coerce_process_sheet_value(field, raw)
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
+            self._set_field(plant, field, raw)

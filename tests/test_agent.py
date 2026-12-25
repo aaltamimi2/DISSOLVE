@@ -59,6 +59,7 @@ from dissolve.cli import CliApp, main
 from dissolve.contracts import parse_tool_result
 from dissolve.doctor import doctor_report
 from dissolve.models import resolve_model
+from dissolve.process_sheet import _coerce_process_sheet_value
 from dissolve.session import (
     CompactionBudgetError,
     append_reported,
@@ -4066,6 +4067,45 @@ def test_a_sheet_accepted_as_shown_is_submitted_unchanged(tmp_path, monkeypatch)
     assert "10%" in shown
     assert "expert_surface_only" in shown
     assert tea.missing_public_process_fields(submitted) == []
+
+
+@pytest.mark.parametrize("at_the_last_prompt", [False, True])
+def test_the_sheet_has_the_fields_of_the_energy_case_it_ends_with(tmp_path, monkeypatch, at_the_last_prompt):
+    """C2 has no boiler, and a C2 plant that still carries a gas price is refused. An edit of energy_case drops the two
+    boiler fields or brings them back, wherever it is typed; the pass over the fields asks only for those that are left."""
+    app, buf = _app_cli_process_sheet(tmp_path, monkeypatch)
+    boiler = {"natural_gas_price_usd_per_m3", "steam_power_depreciation"}
+    plant = tea.seed_public_process_config({
+        "target_polymer": "LDPE", "solvent": "Dodecane", "dissolution_temperature_c": 145.0})
+
+    def edit(plant, case):
+        asked, last = [], iter([f"energy_case={case}"] * at_the_last_prompt + ["run"])
+
+        def person(message, default=""):
+            asked.append(message)
+            if message.startswith("edit"):
+                return next(last)
+            return case if message == "energy_case" and not at_the_last_prompt else default
+        return app.process.edit(plant, prompt_fn=person), boiler & set(asked)
+
+    c2, asked = edit(plant, "C2")
+    assert c2 == {**{key: value for key, value in plant.items() if key not in boiler}, "energy_case": "C2"}
+    assert asked == (boiler if at_the_last_prompt else set())
+    assert tea._scenario_config(c2)["energy_case"] == "C2"
+    c1, asked = edit(c2, "C1")
+    assert c1 == plant
+    assert asked == (set() if at_the_last_prompt else boiler)
+    refused, _asked = edit(plant, "C9")
+    assert refused == plant and "energy_case must be C1, C2, or C3" in buf.getvalue()
+
+
+@pytest.mark.parametrize("field, typed", [
+    ("irr", "nan"), ("operating_days", "nan"), ("operating_days", "inf"), ("solvent_price_usd_per_kg", "-inf"),
+    ("construction_schedule", "0.5, nan"), ("construction_schedule", "[0.5, Infinity]"),
+])
+def test_the_sheet_refuses_a_value_that_is_no_number(field, typed):
+    with pytest.raises(ValueError, match=f"{field} must be a finite number"):
+        _coerce_process_sheet_value(field, typed)
 
 
 def test_an_abort_leaves_the_kept_sheet_as_it_was(tmp_path, monkeypatch):
