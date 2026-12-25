@@ -2621,6 +2621,26 @@ def test_boundary_override_reaches_the_flowsheet_check(message, requested, field
     assert delta["requested_value"] == pytest.approx(requested)
 
 
+def test_with_several_bad_coefficients_the_first_one_checked_is_the_one_reported():
+    checked_in_this_order = [
+        ("irr", 10), ("income_tax", 21), ("operating_days", 0), ("labor_burden", -1), ("finance_interest", 8),
+        ("finance_years", 0), ("finance_fraction", 40), ("startup_months", 13), ("startup_FOCfrac", 100),
+        ("startup_VOCfrac", 75), ("startup_salesfrac", 50), ("WC_over_FCI", 5), ("warehouse", 4),
+        ("site_development", 9), ("additional_piping", 4.5), ("proratable_costs", 10), ("field_expenses", 10),
+        ("construction", 20), ("contingency", 40), ("other_indirect_costs", 10), ("property_insurance", 7),
+        ("maintenance", 3), ("depreciation", "MACRS8"), ("duration", 30), ("construction_schedule", [0.5]),
+        ("feedstock_price_usd_per_kg", -1), ("centrifuged_plastic_solvent_content_pct", 101),
+        ("natural_gas_price_usd_per_m3", -1), ("steam_power_depreciation", "MACRS8"), ("lang_factor", 3),
+    ]
+    bad = dict(reversed(checked_in_this_order))  # the order they are given in does not matter
+    for field, value in checked_in_this_order:
+        with pytest.raises(tea._ScenarioInputError) as refused:
+            tea._validated_coefficients(bad, energy_case="C1")
+        assert refused.value.error_code == "invalid_scenario"
+        assert refused.value.details == {"field": field, "supplied": value}
+        del bad[field]
+
+
 @pytest.mark.parametrize(
     ('key', 'value'),
     [
@@ -8325,6 +8345,15 @@ def test_a_live_run_that_cannot_be_trusted_is_a_failure_not_a_result(tea_engine,
     payload = _data(_start_a_live_run("evaluate"))
     assert (payload["success"], payload["error_code"]) == (False, "no_simulation_result")
     assert [row["error_type"] for row in payload["failures"]] == [error_type]
+
+
+def test_a_live_run_that_reports_success_without_a_selling_price_is_refused(tea_engine):
+    tea_engine.run = lambda config, timeout: {
+        "success": True, "tea": {"msp_usd_per_kg": None, "tci_usd": 2.0e7, "aoc_usd_per_yr": 3.0e6},
+        "lca": {"gwp_kg_co2e_per_kg": 0.5}}
+    payload = _data(_start_a_live_run("evaluate"))
+    assert (payload["success"], payload["error_code"]) == (False, "no_finite_msp")
+    assert [row["error_type"] for row in payload["failures"]] == ["no_finite_msp"]
 
 
 def test_a_screening_estimate_needs_a_stored_plant_of_that_polymer(tea_engine):

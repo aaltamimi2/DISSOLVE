@@ -388,6 +388,33 @@ _COEFFICIENTS = {
     "feedstock_price_usd_per_kg": (tea_worker._FEEDSTOCK_PRICE_USD_PER_KG, "USD/kg"),
     "centrifuged_plastic_solvent_content_pct": (tea_worker._CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT, "%"),
 }
+# The ones checked as plain numbers, in the order they are checked: every one before the venture's years.
+_PLANT_NUMBER_COEFFICIENTS = tuple(_COEFFICIENTS)[:tuple(_COEFFICIENTS).index("duration")]
+# The coefficients given as a fraction, with the example shown to a caller who sent a percentage.
+_FRACTION_EXAMPLES = {
+    "irr": "0.10 is 10 percent",
+    "income_tax": "0.21 is 21 percent",
+    "finance_interest": "0.08 is 8 percent",
+    "finance_fraction": "0.4 is 40 percent",
+    "startup_FOCfrac": "1 is 100 percent",
+    "startup_VOCfrac": "0.75 is 75 percent",
+    "startup_salesfrac": "0.5 is 50 percent",
+    "WC_over_FCI": "0.05 is 5 percent",
+    "warehouse": "0.04 is 4 percent",
+    "site_development": "0.09 is 9 percent",
+    "additional_piping": "0.045 is 4.5 percent",
+    "proratable_costs": "0.10 is 10 percent",
+    "field_expenses": "0.10 is 10 percent",
+    "construction": "0.20 is 20 percent",
+    "contingency": "0.4 is 40 percent",
+    "other_indirect_costs": "0.10 is 10 percent",
+    "property_insurance": "0.007 is 0.7 percent",
+    "maintenance": "0.03 is 3 percent",
+}
+# Most fractions may be the whole (1); these three may not.
+_FRACTIONS_BELOW_ONE = {
+    "irr": "between 0 and 1 exclusive", "income_tax": "in [0, 1)", "finance_interest": "in [0, 1)",
+}
 # The two more that a plant with an on-site boiler (C1 and C3) has.
 _NATURAL_GAS_PRICE_USD_PER_M3 = tea_worker._NATURAL_GAS_PRICE_USD_PER_M3
 _STEAM_POWER_DEPRECIATION_DEFAULT = tea_worker._STEAM_POWER_DEPRECIATION_DEFAULT
@@ -1236,6 +1263,11 @@ class _ScenarioInputError(ValueError):
         self.details = details
 
 
+def _invalid_field(field: str, message: str, supplied: Any) -> _ScenarioInputError:
+    """The error for one field whose supplied value the plant cannot run."""
+    return _ScenarioInputError(message, error_code="invalid_scenario", field=field, supplied=supplied)
+
+
 def _known_assumption(identity: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Join an exact known identity to the admitted TEA row by stable CAS."""
     cas_number = str(identity.get("cas_number") or "").strip()
@@ -1361,37 +1393,18 @@ def _project_coefficients(config: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _depreciation_schedule_token(
-    value: Any, *, error_code: str, field: str = "depreciation",
-) -> str:
+def _depreciation_schedule_token(value: Any, field: str = "depreciation") -> str:
     """BioSTEAM '{schedule}{years}' name. Not an invented enum."""
-    if not isinstance(value, str):
-        raise _ScenarioInputError(
-            f"{field} must be a BioSTEAM schedule name such as MACRS7.",
-            error_code=error_code,
-            field=field,
-            supplied=value,
-        )
-    token = value.strip()
+    token = value.strip() if isinstance(value, str) else ""
     if not token:
-        raise _ScenarioInputError(
-            f"{field} must be a BioSTEAM schedule name such as MACRS7.",
-            error_code=error_code,
-            field=field,
-            supplied=value,
-        )
+        raise _invalid_field(field, f"{field} must be a BioSTEAM schedule name such as MACRS7.", value)
     for prefix in _DEPRECIATION_SCHEDULE_PREFIXES:
         if not token.startswith(prefix):
             continue
         years = token[len(prefix):]
         if years == "":
             if prefix == "MACRS":  # BioSTEAM has MACRS tables for 3-20 years only; a bare MACRS fails at run time
-                raise _ScenarioInputError(
-                    f"{field} MACRS needs a recovery period, such as MACRS7.",
-                    error_code=error_code,
-                    field=field,
-                    supplied=value,
-                )
+                raise _invalid_field(field, f"{field} MACRS needs a recovery period, such as MACRS7.", value)
             return token  # SL, DDB and SYD without years run over the venture's years
         try:
             count = int(years)
@@ -1400,132 +1413,67 @@ def _depreciation_schedule_token(
         if count <= 0:
             break
         if prefix == "MACRS" and count not in _MACRS_IMPLEMENTED_YEARS:
-            raise _ScenarioInputError(
-                f"{field} name has a valid format, but that MACRS "
-                "schedule is not implemented in BioSTEAM.",
-                error_code=error_code,
-                field=field,
-                supplied=value,
+            raise _invalid_field(
+                field,
+                f"{field} name has a valid format, but that MACRS schedule is not implemented in BioSTEAM.",
+                value,
             )
         return f"{prefix}{count}"  # "MACRS07" runs as MACRS7 in BioSTEAM; one name keeps one serve key
-    raise _ScenarioInputError(
-        f"{field} must have format '{{schedule}}{{years}}', where "
-        "schedule is MACRS, SL, DDB, or SYD.",
-        error_code=error_code,
-        field=field,
-        supplied=value,
+    raise _invalid_field(
+        field,
+        f"{field} must have format '{{schedule}}{{years}}', where schedule is MACRS, SL, DDB, or SYD.",
+        value,
     )
 
 
-def _duration_year(value: Any, *, error_code: str, supplied: Any) -> int:
-    if isinstance(value, bool) or isinstance(value, str):
-        raise _ScenarioInputError(
-            "duration years must be integers.",
-            error_code=error_code,
-            field="duration",
-            supplied=supplied,
-        )
-    if isinstance(value, int):
+def _duration_year(value: Any, supplied: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    raise _ScenarioInputError(
-        "duration years must be integers.",
-        error_code=error_code,
-        field="duration",
-        supplied=supplied,
-    )
+    raise _invalid_field("duration", "duration years must be integers.", supplied)
 
 
-def _duration_pair(value: Any, *, error_code: str) -> tuple[int, int]:
+def _duration_pair(value: Any) -> tuple[int, int]:
     """BioSTEAM (start, end) venture years. Not a years=30 scalar."""
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
-        raise _ScenarioInputError(
-            "duration must be a two-year (start, end) pair such as "
-            "(2025, 2055).",
-            error_code=error_code,
-            field="duration",
-            supplied=value,
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise _invalid_field(
+            "duration", "duration must be a two-year (start, end) pair such as (2025, 2055).", value,
         )
-    if len(value) != 2:
-        raise _ScenarioInputError(
-            "duration must be a two-year (start, end) pair such as "
-            "(2025, 2055).",
-            error_code=error_code,
-            field="duration",
-            supplied=value,
-        )
-    start = _duration_year(value[0], error_code=error_code, supplied=value)
-    end = _duration_year(value[1], error_code=error_code, supplied=value)
+    start, end = (_duration_year(year, value) for year in value)
     if end <= start:
-        raise _ScenarioInputError(
-            "duration end year must be after the start year.",
-            error_code=error_code,
-            field="duration",
-            supplied=value,
-        )
+        raise _invalid_field("duration", "duration end year must be after the start year.", value)
     return (start, end)
 
 
-def _construction_schedule(
-    value: Any, *, error_code: str, require_partition: bool = False,
-) -> tuple[float, ...]:
+def _construction_schedule(value: Any) -> tuple[float, ...]:
     """BioSTEAM construction investment fractions per year. Not a year count.
 
-    BioSTEAM spends fixed capital as FCI x each fraction, without normalizing, so a schedule a caller supplies
-    (require_partition) must split the whole capital: each fraction in [0, 1] and the fractions summing to 1.
-    [0.08, 0.60] would leave 32 % of the capital unspent and the selling price too low."""
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
-        raise _ScenarioInputError(
-            "construction_schedule must be a sequence of investment "
-            "fractions such as (0.08, 0.60, 0.32).",
-            error_code=error_code,
-            field="construction_schedule",
-            supplied=value,
-        )
-    if len(value) < 1:
-        raise _ScenarioInputError(
-            "construction_schedule must be a sequence of investment "
-            "fractions such as (0.08, 0.60, 0.32).",
-            error_code=error_code,
-            field="construction_schedule",
-            supplied=value,
+    BioSTEAM spends fixed capital as FCI x each fraction, without normalizing, so the schedule must split the whole
+    capital: each fraction in [0, 1] and the fractions summing to 1. [0.08, 0.60] would leave 32 % of the capital
+    unspent and the selling price too low."""
+    field = "construction_schedule"
+    if not isinstance(value, (list, tuple)) or not value:
+        raise _invalid_field(
+            field, f"{field} must be a sequence of investment fractions such as (0.08, 0.60, 0.32).", value,
         )
     fractions: list[float] = []
     for item in value:
         if isinstance(item, bool):
-            raise _ScenarioInputError(
-                "construction_schedule fractions must be numbers.",
-                error_code=error_code,
-                field="construction_schedule",
-                supplied=value,
-            )
+            raise _invalid_field(field, f"{field} fractions must be numbers.", value)
         try:
-            fraction = round(_finite(item, "construction_schedule"), 10)
+            fraction = round(_finite(item, field), 10)
         except ValueError:
-            raise _ScenarioInputError(
-                "construction_schedule fractions must be finite numbers.",
-                error_code=error_code,
-                field="construction_schedule",
-                supplied=value,
-            ) from None
+            raise _invalid_field(field, f"{field} fractions must be finite numbers.", value) from None
         if fraction < 0:
-            raise _ScenarioInputError(
-                "construction_schedule fractions must be nonnegative.",
-                error_code=error_code,
-                field="construction_schedule",
-                supplied=value,
-            )
+            raise _invalid_field(field, f"{field} fractions must be nonnegative.", value)
         fractions.append(fraction)
-    if require_partition and (
-        any(fraction > 1 for fraction in fractions) or abs(sum(fractions) - 1.0) > 1e-6
-    ):
-        raise _ScenarioInputError(
-            "construction_schedule fractions must each be at most 1 and sum to 1 "
+    if any(fraction > 1 for fraction in fractions) or abs(sum(fractions) - 1.0) > 1e-6:
+        raise _invalid_field(
+            field,
+            f"{field} fractions must each be at most 1 and sum to 1 "
             f"(these sum to {sum(fractions):g}), such as (0.08, 0.60, 0.32).",
-            error_code=error_code,
-            field="construction_schedule",
-            supplied=value,
+            value,
         )
     return tuple(fractions)
 
@@ -1572,488 +1520,95 @@ def _refuse_reserved_process_fields(supplied: dict[str, Any]) -> None:
             )
 
 
+def _coefficient_refusal(field: str, value: float) -> str | None:
+    """Why the plant cannot run this coefficient at this number; None when it can."""
+    if field in _FRACTION_EXAMPLES:
+        allowed = _FRACTIONS_BELOW_ONE.get(field, "in [0, 1]")
+        if value > 1 or (value == 1 and field in _FRACTIONS_BELOW_ONE):
+            return f"{field} is a fraction ({_FRACTION_EXAMPLES[field]}), not a percent integer."
+        if value < 0 or (value == 0 and field == "irr"):
+            return f"{field} must be a fraction {allowed}."
+    elif field == "operating_days":
+        if not 0 < value <= _MAX_OPERATING_DAYS:
+            return f"operating_days must be above 0 and at most {_MAX_OPERATING_DAYS:g} (days in a year)."
+    elif field == "finance_years":
+        if value <= 0:
+            return "finance_years must be positive."
+        if not value.is_integer():
+            return "finance_years must be a whole number of years."
+    elif field == "centrifuged_plastic_solvent_content_pct":
+        if not 0 <= value <= 100:
+            return "centrifuged_plastic_solvent_content_pct must be between 0 and 100."
+    elif field in ("feedstock_price_usd_per_kg", "natural_gas_price_usd_per_m3"):
+        if value < 0:
+            return f"{field} must be nonnegative"
+    elif value < 0:
+        return f"{field} must be nonnegative."
+    elif field == "startup_months" and value > 12:
+        return "startup_months must be at most 12."
+    return None
+
+
+def _number_coefficient(supplied: dict[str, Any], field: str) -> float:
+    value = _finite(supplied[field], field)
+    refusal = _coefficient_refusal(field, value)
+    if refusal:
+        raise _invalid_field(field, refusal, supplied[field])
+    return value
+
+
+def _validated_boiler_coefficients(supplied: dict[str, Any], energy_case: str) -> dict[str, Any]:
+    """The two coefficients of a plant with its own boiler (C1 and C3)."""
+    given = [
+        field for field in _BOILER_COEFFICIENT_DEFAULTS
+        if field in supplied and (field == "natural_gas_price_usd_per_m3" or supplied[field] not in (None, ""))
+    ]
+    if energy_case == "C2":
+        if given:
+            raise _ScenarioInputError(
+                f"{given[0]} is not on this instance; energy_case C2 has no boiler.",
+                error_code="energy_case_contract",
+                field=given[0],
+                energy_case=energy_case,
+            )
+        return {}
+    coefficients = dict(_BOILER_COEFFICIENT_DEFAULTS)
+    if "natural_gas_price_usd_per_m3" in given:
+        coefficients["natural_gas_price_usd_per_m3"] = _number_coefficient(supplied, "natural_gas_price_usd_per_m3")
+    if "steam_power_depreciation" in given:
+        coefficients["steam_power_depreciation"] = _depreciation_schedule_token(
+            supplied["steam_power_depreciation"], "steam_power_depreciation",
+        )
+    return coefficients
+
+
 def _validated_coefficients(
     supplied: dict[str, Any], *, energy_case: str,
 ) -> dict[str, Any]:
+    """Every coefficient of the plant: the supplied value where there is one, else the default.
+
+    With several bad values the first one checked is reported, so the order of the checks is part of the answer."""
     coefficients = dict(_COEFFICIENT_DEFAULTS)
-    if "irr" in supplied:
-        irr = _finite(supplied["irr"], "irr")
-        if irr >= 1:
-            raise _ScenarioInputError(
-                "irr is a fraction (0.10 is 10 percent), not a percent "
-                "integer.",
-                error_code="invalid_scenario",
-                field="irr",
-                supplied=supplied["irr"],
-            )
-        if not 0 < irr < 1:
-            raise _ScenarioInputError(
-                "irr must be a fraction between 0 and 1 exclusive.",
-                error_code="invalid_scenario",
-                field="irr",
-                supplied=supplied["irr"],
-            )
-        coefficients["irr"] = irr
-    if "income_tax" in supplied:
-        tax = _finite(supplied["income_tax"], "income_tax")
-        if tax >= 1:
-            raise _ScenarioInputError(
-                "income_tax is a fraction (0.21 is 21 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="income_tax",
-                supplied=supplied["income_tax"],
-            )
-        if not 0 <= tax < 1:
-            raise _ScenarioInputError(
-                "income_tax must be a fraction in [0, 1).",
-                error_code="invalid_scenario",
-                field="income_tax",
-                supplied=supplied["income_tax"],
-            )
-        coefficients["income_tax"] = tax
-    if "operating_days" in supplied:
-        days = _finite(supplied["operating_days"], "operating_days")
-        if not 0 < days <= _MAX_OPERATING_DAYS:
-            raise _ScenarioInputError(
-                f"operating_days must be above 0 and at most {_MAX_OPERATING_DAYS:g} (days in a year).",
-                error_code="invalid_scenario",
-                field="operating_days",
-                supplied=supplied["operating_days"],
-            )
-        coefficients["operating_days"] = days
-    if "labor_burden" in supplied:
-        burden = _finite(supplied["labor_burden"], "labor_burden")
-        if burden < 0:
-            raise _ScenarioInputError(
-                "labor_burden must be nonnegative.",
-                error_code="invalid_scenario",
-                field="labor_burden",
-                supplied=supplied["labor_burden"],
-            )
-        coefficients["labor_burden"] = burden
-    if "finance_interest" in supplied:
-        rate = _finite(supplied["finance_interest"], "finance_interest")
-        if rate >= 1:
-            raise _ScenarioInputError(
-                "finance_interest is a fraction (0.08 is 8 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="finance_interest",
-                supplied=supplied["finance_interest"],
-            )
-        if not 0 <= rate < 1:
-            raise _ScenarioInputError(
-                "finance_interest must be a fraction in [0, 1).",
-                error_code="invalid_scenario",
-                field="finance_interest",
-                supplied=supplied["finance_interest"],
-            )
-        coefficients["finance_interest"] = rate
-    if "finance_years" in supplied:
-        years = _finite(supplied["finance_years"], "finance_years")
-        if years <= 0:
-            raise _ScenarioInputError(
-                "finance_years must be positive.",
-                error_code="invalid_scenario",
-                field="finance_years",
-                supplied=supplied["finance_years"],
-            )
-        if not float(years).is_integer():
-            raise _ScenarioInputError(
-                "finance_years must be a whole number of years.",
-                error_code="invalid_scenario",
-                field="finance_years",
-                supplied=supplied["finance_years"],
-            )
-        coefficients["finance_years"] = years
-    if "finance_fraction" in supplied:
-        fraction = _finite(supplied["finance_fraction"], "finance_fraction")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "finance_fraction is a fraction (0.4 is 40 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="finance_fraction",
-                supplied=supplied["finance_fraction"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "finance_fraction must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="finance_fraction",
-                supplied=supplied["finance_fraction"],
-            )
-        coefficients["finance_fraction"] = fraction
-    if "startup_months" in supplied:
-        months = _finite(supplied["startup_months"], "startup_months")
-        if months < 0:
-            raise _ScenarioInputError(
-                "startup_months must be nonnegative.",
-                error_code="invalid_scenario",
-                field="startup_months",
-                supplied=supplied["startup_months"],
-            )
-        if months > 12:
-            raise _ScenarioInputError(
-                "startup_months must be at most 12.",
-                error_code="invalid_scenario",
-                field="startup_months",
-                supplied=supplied["startup_months"],
-            )
-        coefficients["startup_months"] = months
-    if "startup_FOCfrac" in supplied:
-        fraction = _finite(supplied["startup_FOCfrac"], "startup_FOCfrac")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "startup_FOCfrac is a fraction (1 is 100 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="startup_FOCfrac",
-                supplied=supplied["startup_FOCfrac"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "startup_FOCfrac must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="startup_FOCfrac",
-                supplied=supplied["startup_FOCfrac"],
-            )
-        coefficients["startup_FOCfrac"] = fraction
-    if "startup_VOCfrac" in supplied:
-        fraction = _finite(supplied["startup_VOCfrac"], "startup_VOCfrac")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "startup_VOCfrac is a fraction (0.75 is 75 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="startup_VOCfrac",
-                supplied=supplied["startup_VOCfrac"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "startup_VOCfrac must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="startup_VOCfrac",
-                supplied=supplied["startup_VOCfrac"],
-            )
-        coefficients["startup_VOCfrac"] = fraction
-    if "startup_salesfrac" in supplied:
-        fraction = _finite(supplied["startup_salesfrac"], "startup_salesfrac")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "startup_salesfrac is a fraction (0.5 is 50 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="startup_salesfrac",
-                supplied=supplied["startup_salesfrac"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "startup_salesfrac must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="startup_salesfrac",
-                supplied=supplied["startup_salesfrac"],
-            )
-        coefficients["startup_salesfrac"] = fraction
-    if "WC_over_FCI" in supplied:
-        fraction = _finite(supplied["WC_over_FCI"], "WC_over_FCI")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "WC_over_FCI is a fraction (0.05 is 5 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="WC_over_FCI",
-                supplied=supplied["WC_over_FCI"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "WC_over_FCI must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="WC_over_FCI",
-                supplied=supplied["WC_over_FCI"],
-            )
-        coefficients["WC_over_FCI"] = fraction
-    if "warehouse" in supplied:
-        fraction = _finite(supplied["warehouse"], "warehouse")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "warehouse is a fraction (0.04 is 4 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="warehouse",
-                supplied=supplied["warehouse"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "warehouse must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="warehouse",
-                supplied=supplied["warehouse"],
-            )
-        coefficients["warehouse"] = fraction
-    if "site_development" in supplied:
-        fraction = _finite(supplied["site_development"], "site_development")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "site_development is a fraction (0.09 is 9 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="site_development",
-                supplied=supplied["site_development"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "site_development must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="site_development",
-                supplied=supplied["site_development"],
-            )
-        coefficients["site_development"] = fraction
-    if "additional_piping" in supplied:
-        fraction = _finite(supplied["additional_piping"], "additional_piping")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "additional_piping is a fraction (0.045 is 4.5 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="additional_piping",
-                supplied=supplied["additional_piping"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "additional_piping must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="additional_piping",
-                supplied=supplied["additional_piping"],
-            )
-        coefficients["additional_piping"] = fraction
-    if "proratable_costs" in supplied:
-        fraction = _finite(supplied["proratable_costs"], "proratable_costs")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "proratable_costs is a fraction (0.10 is 10 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="proratable_costs",
-                supplied=supplied["proratable_costs"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "proratable_costs must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="proratable_costs",
-                supplied=supplied["proratable_costs"],
-            )
-        coefficients["proratable_costs"] = fraction
-    if "field_expenses" in supplied:
-        fraction = _finite(supplied["field_expenses"], "field_expenses")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "field_expenses is a fraction (0.10 is 10 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="field_expenses",
-                supplied=supplied["field_expenses"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "field_expenses must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="field_expenses",
-                supplied=supplied["field_expenses"],
-            )
-        coefficients["field_expenses"] = fraction
-    if "construction" in supplied:
-        fraction = _finite(supplied["construction"], "construction")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "construction is a fraction (0.20 is 20 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="construction",
-                supplied=supplied["construction"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "construction must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="construction",
-                supplied=supplied["construction"],
-            )
-        coefficients["construction"] = fraction
-    if "contingency" in supplied:
-        fraction = _finite(supplied["contingency"], "contingency")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "contingency is a fraction (0.4 is 40 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="contingency",
-                supplied=supplied["contingency"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "contingency must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="contingency",
-                supplied=supplied["contingency"],
-            )
-        coefficients["contingency"] = fraction
-    if "other_indirect_costs" in supplied:
-        fraction = _finite(supplied["other_indirect_costs"], "other_indirect_costs")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "other_indirect_costs is a fraction (0.10 is 10 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="other_indirect_costs",
-                supplied=supplied["other_indirect_costs"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "other_indirect_costs must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="other_indirect_costs",
-                supplied=supplied["other_indirect_costs"],
-            )
-        coefficients["other_indirect_costs"] = fraction
-    if "property_insurance" in supplied:
-        fraction = _finite(supplied["property_insurance"], "property_insurance")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "property_insurance is a fraction (0.007 is 0.7 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="property_insurance",
-                supplied=supplied["property_insurance"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "property_insurance must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="property_insurance",
-                supplied=supplied["property_insurance"],
-            )
-        coefficients["property_insurance"] = fraction
-    if "maintenance" in supplied:
-        fraction = _finite(supplied["maintenance"], "maintenance")
-        if fraction > 1:
-            raise _ScenarioInputError(
-                "maintenance is a fraction (0.03 is 3 percent), not a "
-                "percent integer.",
-                error_code="invalid_scenario",
-                field="maintenance",
-                supplied=supplied["maintenance"],
-            )
-        if not 0 <= fraction <= 1:
-            raise _ScenarioInputError(
-                "maintenance must be a fraction in [0, 1].",
-                error_code="invalid_scenario",
-                field="maintenance",
-                supplied=supplied["maintenance"],
-            )
-        coefficients["maintenance"] = fraction
-    if "depreciation" in supplied and supplied["depreciation"] not in (None, ""):
-        coefficients["depreciation"] = _depreciation_schedule_token(
-            supplied["depreciation"],
-            error_code="invalid_scenario",
-        )
-    if "duration" in supplied and supplied["duration"] not in (None, ""):
-        coefficients["duration"] = _duration_pair(
-            supplied["duration"],
-            error_code="invalid_scenario",
-        )
-    if (
-        "construction_schedule" in supplied
-        and supplied["construction_schedule"] not in (None, "")
+    for field in _PLANT_NUMBER_COEFFICIENTS:
+        if field in supplied:
+            coefficients[field] = _number_coefficient(supplied, field)
+    for field, read in (
+        ("depreciation", _depreciation_schedule_token),
+        ("duration", _duration_pair),
+        ("construction_schedule", _construction_schedule),
     ):
-        coefficients["construction_schedule"] = _construction_schedule(
-            supplied["construction_schedule"],
-            error_code="invalid_scenario",
-            require_partition=True,
-        )
-    if "feedstock_price_usd_per_kg" in supplied:
-        price = _finite(
-            supplied["feedstock_price_usd_per_kg"],
-            "feedstock_price_usd_per_kg",
-        )
-        if price < 0:
-            raise _ScenarioInputError(
-                "feedstock_price_usd_per_kg must be nonnegative",
-                error_code="invalid_scenario",
-                field="feedstock_price_usd_per_kg",
-                supplied=supplied["feedstock_price_usd_per_kg"],
-            )
-        coefficients["feedstock_price_usd_per_kg"] = price
-    if "centrifuged_plastic_solvent_content_pct" in supplied:
-        content = _finite(
-            supplied["centrifuged_plastic_solvent_content_pct"],
-            "centrifuged_plastic_solvent_content_pct",
-        )
-        if not 0 <= content <= 100:
-            raise _ScenarioInputError(
-                "centrifuged_plastic_solvent_content_pct must be between "
-                "0 and 100.",
-                error_code="invalid_scenario",
-                field="centrifuged_plastic_solvent_content_pct",
-                supplied=supplied["centrifuged_plastic_solvent_content_pct"],
-            )
-        coefficients["centrifuged_plastic_solvent_content_pct"] = content
-    if "natural_gas_price_usd_per_m3" in supplied:
-        if energy_case == "C2":
-            raise _ScenarioInputError(
-                "natural_gas_price_usd_per_m3 is not on this instance; "
-                "energy_case C2 has no boiler.",
-                error_code="energy_case_contract",
-                field="natural_gas_price_usd_per_m3",
-                energy_case=energy_case,
-            )
-        price = _finite(
-            supplied["natural_gas_price_usd_per_m3"],
-            "natural_gas_price_usd_per_m3",
-        )
-        if price < 0:
-            raise _ScenarioInputError(
-                "natural_gas_price_usd_per_m3 must be nonnegative",
-                error_code="invalid_scenario",
-                field="natural_gas_price_usd_per_m3",
-                supplied=supplied["natural_gas_price_usd_per_m3"],
-            )
-        coefficients["natural_gas_price_usd_per_m3"] = price
-    elif energy_case in {"C1", "C3"}:
-        coefficients["natural_gas_price_usd_per_m3"] = (
-            _NATURAL_GAS_PRICE_USD_PER_M3
-        )
-    if (
-        "steam_power_depreciation" in supplied
-        and supplied["steam_power_depreciation"] not in (None, "")
-    ):
-        if energy_case == "C2":
-            raise _ScenarioInputError(
-                "steam_power_depreciation is not on this instance; "
-                "energy_case C2 has no boiler.",
-                error_code="energy_case_contract",
-                field="steam_power_depreciation",
-                energy_case=energy_case,
-            )
-        coefficients["steam_power_depreciation"] = _depreciation_schedule_token(
-            supplied["steam_power_depreciation"],
-            error_code="invalid_scenario",
-            field="steam_power_depreciation",
-        )
-    elif energy_case in {"C1", "C3"}:
-        coefficients["steam_power_depreciation"] = (
-            _STEAM_POWER_DEPRECIATION_DEFAULT
-        )
-    if "lang_factor" in supplied and supplied["lang_factor"] not in (None, ""):
-        raise _ScenarioInputError(
-            "lang_factor is None on create_baseline_tea; "
-            "CellulosicEthanolTEA raises NotImplementedError when a "
+        if supplied.get(field) not in (None, ""):
+            coefficients[field] = read(supplied[field])
+    for field in ("feedstock_price_usd_per_kg", "centrifuged_plastic_solvent_content_pct"):
+        if field in supplied:
+            coefficients[field] = _number_coefficient(supplied, field)
+    coefficients.update(_validated_boiler_coefficients(supplied, energy_case))
+    if supplied.get("lang_factor") not in (None, ""):
+        raise _invalid_field(
+            "lang_factor",
+            "lang_factor is None on create_baseline_tea; CellulosicEthanolTEA raises NotImplementedError when a "
             "Lang factor is present.",
-            error_code="invalid_scenario",
-            field="lang_factor",
-            supplied=supplied["lang_factor"],
+            supplied["lang_factor"],
         )
     return coefficients
 
@@ -2081,12 +1636,7 @@ def _coerce_flowsheet_bool(value: Any, field: str) -> bool:
             return True
         if token in {"false", "no"}:
             return False
-    raise _ScenarioInputError(
-        f"{field} must be a boolean",
-        error_code="invalid_scenario",
-        field=field,
-        supplied=value,
-    )
+    raise _invalid_field(field, f"{field} must be a boolean", value)
 
 
 def _validated_flowsheet_switches(
@@ -2101,22 +1651,16 @@ def _validated_flowsheet_switches(
             energy_case_map=dict(_ENERGY_CASES),
         )
     switches = dict(_FLOWSHEET_SWITCH_DEFAULTS)
-    if "sell_leftover_plastic" in supplied:
-        switches["sell_leftover_plastic"] = _coerce_flowsheet_bool(
-            supplied["sell_leftover_plastic"], "sell_leftover_plastic",
-        )
-    if "burn_leftover_plastic" in supplied:
-        switches["burn_leftover_plastic"] = _coerce_flowsheet_bool(
-            supplied["burn_leftover_plastic"], "burn_leftover_plastic",
-        )
+    for field in ("sell_leftover_plastic", "burn_leftover_plastic"):
+        if field in supplied:
+            switches[field] = _coerce_flowsheet_bool(supplied[field], field)
     if "precipitation_temperature_format" in supplied:
         fmt = str(supplied["precipitation_temperature_format"] or "").strip()
         if fmt not in _PRECIPITATION_FORMATS:
-            raise _ScenarioInputError(
+            raise _invalid_field(
+                "precipitation_temperature_format",
                 "precipitation_temperature_format must be 'constant' or 'drop'",
-                error_code="invalid_scenario",
-                field="precipitation_temperature_format",
-                supplied=supplied["precipitation_temperature_format"],
+                supplied["precipitation_temperature_format"],
             )
         if fmt == "drop":
             raise _ScenarioInputError(
@@ -2130,16 +1674,12 @@ def _validated_flowsheet_switches(
             )
         switches["precipitation_temperature_format"] = fmt
     if "precipitation_configuration" in supplied:
-        configuration = str(
-            supplied["precipitation_configuration"] or ""
-        ).strip()
+        configuration = str(supplied["precipitation_configuration"] or "").strip()
         if configuration not in _PRECIPITATION_CONFIGURATIONS:
-            raise _ScenarioInputError(
-                "precipitation_configuration must be 'integrated heat "
-                "transfer' or 'solvent mixing'",
-                error_code="invalid_scenario",
-                field="precipitation_configuration",
-                supplied=supplied["precipitation_configuration"],
+            raise _invalid_field(
+                "precipitation_configuration",
+                "precipitation_configuration must be 'integrated heat transfer' or 'solvent mixing'",
+                supplied["precipitation_configuration"],
             )
         switches["precipitation_configuration"] = configuration
     if (
