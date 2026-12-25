@@ -14,12 +14,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, NamedTuple, Optional, Sequence
 
 import duckdb
 
@@ -32,11 +33,14 @@ from .session import (
 )
 from .thermodynamics import (
     _answers_refusals,
+    _atmospheric_exclusion_counts,
+    _excluded_at_every_temperature,
     _grid_polymers,
     _InputError,
-    _polymer_ambiguity_error,
+    _lowest_qualifying,
     _require_point_polymer,
     _retained_limit,
+    _temperature_grid,
 )
 
 _ASSET = Path(str(files("dissolve").joinpath("data/safety.duckdb")))
@@ -2421,26 +2425,160 @@ def _gap_text(row: dict[str, Any]) -> str:
     return "n/a" if value is None else f"{value:.3f}"
 
 
+class _GreenRequest(NamedTuple):
+    """What a green-solvent screen was asked, checked and with its defaults filled in."""
+
+    target: str
+    retained: list[str]
+    temperature_min_c: float
+    temperature_max_c: float
+    strict_maximum: bool
+    require_atmospheric: Optional[bool]
+    exclude_chlorinated: bool
+    metric: str
+    g_floor: float
+    g_floor_supplied: bool
+    solubility_floor: float
+    selectivity_floor: float
+    limit: int
+    chem21_ceiling: Optional[float]
+
+
+def _green_scope_gap(
+    request: _GreenRequest, feed_polymers: list[str], polymers: list[str], unsupported: list[str],
+) -> str:
+    """The answer when the solubility grid does not cover the whole feed, so nothing was screened."""
+    return tool_success(
+        "screen_green_solvent_candidates", analysis_type="green_first_solvent_scope_gap", complete=False,
+        requested_polymers=list(dict.fromkeys(str(item).strip() for item in feed_polymers if str(item).strip())),
+        polymers=polymers, target_polymer=request.target,
+        unsupported_thermodynamic_polymers=unsupported,
+        temperature_min_c=request.temperature_min_c, temperature_max_c=request.temperature_max_c,
+        strict_maximum=request.strict_maximum, exclude_chlorinated=request.exclude_chlorinated,
+        **_g_floor_disclosure(request.g_floor, supplied=request.g_floor_supplied),
+        minimum_target_solubility_wt_pct=request.solubility_floor,
+        minimum_selectivity_points=request.selectivity_floor,
+        selectivity_computable=False, screen_executed=False,
+        available_thermodynamic_polymers=sorted(thermo.get_available_polymers()),
+        provenance={"thermodynamics": "thermodynamics.duckdb", "g_score_screen": "not executed"},
+        warnings=[
+            "No solvent shortlist was ranked because every feed polymer needs thermodynamic coverage for target/off-target selectivity.",
+            "HSP fallback evidence is qualitative and cannot satisfy a numerical selectivity constraint.",
+            *_g_floor_warnings(supplied=request.g_floor_supplied),
+        ],
+    )
+
+
+def _score_exclusion(
+    request: _GreenRequest, g_score: Optional[float], chem21: Mapping[str, Any], contains_chlorine: bool,
+) -> Optional[str]:
+    """Why a solvent's score or its chlorine keeps it out of the screen; None when neither does."""
+    by_g_score = request.metric == "g_score"
+    score = g_score if by_g_score else _chem21_metric_value(chem21, request.metric)
+    if score is None:
+        return "missing_g_score" if by_g_score else "missing_chem21"
+    if request.exclude_chlorinated and contains_chlorine:
+        return "chlorinated"
+    if by_g_score:
+        return "below_g_score" if score < request.g_floor else None
+    return "above_chem21" if request.chem21_ceiling is not None and float(score) > request.chem21_ceiling else None
+
+
 def _dissolves_selectively(
-    target: str, retained: list[str], solvent_key: str, solubility_floor: float, selectivity_floor: float,
-    temperature: float,
+    request: _GreenRequest, solvent_key: str, temperature: float,
 ) -> Optional[tuple[float, dict[str, float], Optional[str], Optional[float]]]:
     """The target's solubility, the other polymers' values, the most soluble of those and the gap to it, when the
     target and the gap reach their floors at this temperature; else None. One polymer alone has no gap to reach."""
-    target_value = thermo.get_solubility_result(target, solvent_key, temperature).get("solubility_pct")
+    target_value = thermo.get_solubility_result(request.target, solvent_key, temperature).get("solubility_pct")
     off_targets = {
         polymer: thermo.get_solubility_result(polymer, solvent_key, temperature).get("solubility_pct")
-        for polymer in retained
+        for polymer in request.retained
     }
-    if target_value is None or None in off_targets.values() or target_value < solubility_floor:
+    if target_value is None or None in off_targets.values() or target_value < request.solubility_floor:
         return None
     limiting = max(off_targets, key=off_targets.get) if off_targets else None
     selectivity = None if limiting is None else float(target_value) - float(off_targets[limiting])
-    if selectivity is not None and selectivity < selectivity_floor:
+    if selectivity is not None and selectivity < request.selectivity_floor:
         return None
     return float(target_value), off_targets, limiting, selectivity
 
 
+def _green_candidate(
+    request: _GreenRequest, solvent_key: str, temperatures: list[float],
+    left_out: dict[str, set[str]], atmospheric_exclusions: dict[str, int],
+) -> Optional[dict[str, Any]]:
+    """One solvent at the lowest temperature that qualifies, or None after noting what left it out."""
+    solvent = thermo.canonical_solvent_name(solvent_key)
+    gscore = _grid_gscore(solvent_key)
+    g_score = _number(gscore.get("g_score"))
+    chem21 = {} if request.metric == "g_score" else score_chem21_she(solvent)
+    contains_chlorine = "Cl" in str(gscore.get("smiles") or "")
+    exclusion = _score_exclusion(request, g_score, chem21, contains_chlorine)
+    if g_score is None and exclusion != "missing_chem21":
+        left_out["missing_g_score"].add(solvent)  # a CHEM21 screen counts this solvent but does not drop it
+    if exclusion is not None:
+        left_out[exclusion].add(solvent)
+        return None
+    boiling = thermo.get_boiling_point(solvent_key)
+    temperature = None
+    excluded = _excluded_at_every_temperature(temperatures, boiling, request.require_atmospheric)
+    if excluded is None:
+        temperature, found, excluded = _lowest_qualifying(
+            temperatures, boiling, request.require_atmospheric, partial(_dissolves_selectively, request, solvent_key),
+        )
+    if temperature is None:
+        if excluded is None:
+            left_out["no_condition"].add(solvent)
+        else:
+            atmospheric_exclusions[excluded] += 1
+        return None
+    target_value, off_targets, limiting, selectivity = found
+    return {
+        "solvent": solvent,
+        "temperature_c": temperature,
+        "target_polymer": request.target,
+        "target_solubility_pct": target_value,
+        "limiting_off_target_polymer": limiting,
+        "max_off_target_solubility_pct": None if limiting is None else float(off_targets[limiting]),
+        "off_target_solubilities_pct": off_targets,
+        "selectivity_pct": selectivity,
+        "boiling_point_c": boiling,
+        "boiling_point_margin_c": None if boiling is None else boiling - temperature,
+        "atmospheric_feasible": None if boiling is None else temperature < boiling,
+        "g_score": g_score,
+        "g_score_rating": None if g_score is None else "Excellent" if g_score >= 8.0 else "Good",
+        "g_score_source": gscore.get("source"),
+        "g_score_is_ml_predicted": bool(gscore.get("ml_predicted")),
+        "g_score_uncertainty": gscore.get("uncertainty"),
+        "g_score_data_quality": gscore.get("data_quality"),
+        "solvent_classification": gscore.get("classification"),
+        "contains_chlorine": contains_chlorine,
+        **thermo.get_solvent_hazard_framing(solvent_key),
+        **({
+            "chem21_safety_score": chem21["chem21_safety_score"],
+            "chem21_health_score": chem21["chem21_health_score"],
+            "chem21_environment_score": chem21["chem21_environment_score"],
+            "chem21_worst": _chem21_worst(chem21),
+            "chem21_default_ranking": chem21["chem21_default_ranking"],
+        } if chem21 else {}),
+    }
+
+
+def _green_display(headline: str, score_column: str, score_texts: list[str], ranked: list[dict[str, Any]]) -> str:
+    return _box("DISSOLVE GREEN-FIRST SOLVENT SCREEN", [
+        f"Green-first filter: non-chlorinated; {headline}.",
+        f"{'Rank':<5} {'Solvent':<22} {score_column:>6} {'T C':>7} {'Target wt%':>10} {'Gap pts':>9}",
+        "─" * 64,
+        *(
+            f"{row['rank']:<5} {str(row['solvent'])[:22]:<22} {score:>6} "
+            f"{row['temperature_c']:>7.1f} {row['target_solubility_pct']:>9.3f} "
+            f"{_gap_text(row):>9}"
+            for row, score in zip(ranked, score_texts)
+        ),
+    ])
+
+
+@_answers_refusals
 def screen_green_solvent_candidates(
     feed_polymers: list[str],
     target_polymer: Optional[str] = None,
@@ -2462,256 +2600,109 @@ def screen_green_solvent_candidates(
     excluding known-too-low conditions; ``True`` excludes both and ``False``
     excludes neither.
     """
-    tool = "screen_green_solvent_candidates"
     if not isinstance(feed_polymers, list) or not feed_polymers:
-        return tool_error(tool, "At least one feed polymer is required.", error_code="invalid_feed")
+        raise _InputError("invalid_feed", "At least one feed polymer is required.")
     if target_polymer is None:  # one polymer is its own target; several need it named
         if len(feed_polymers) > 1:
-            return tool_error(tool, "Name the target_polymer to dissolve when there are several feed polymers.",
-                              error_code="invalid_input")
+            raise _InputError("invalid_input", "Name the target_polymer to dissolve when there are several feed polymers.")
         target_polymer = str(feed_polymers[0])
-    requested = list(dict.fromkeys(str(item).strip() for item in feed_polymers if str(item).strip()))
     polymers, unsupported = _grid_polymers([str(supplied) for supplied in feed_polymers])
-    ambiguity = _polymer_ambiguity_error(
-        tool, target_polymer, "target_polymer",
-    )
-    if ambiguity:
-        return ambiguity
+    _require_point_polymer(target_polymer, "target_polymer")
     target = thermo.resolve_polymer(str(target_polymer))
+    metric_token = _screening_metric(metric, maximum_chem21_score)
     try:
-        metric_token = _screening_metric(metric, maximum_chem21_score)
-    except _InputError as error:
-        return tool_error(tool, str(error), error_code=error.code)
-    use_g_metric = metric_token == "g_score"
-    try:
-        # A domain referent is never invented by a literal default: an
-        # absent bound resolves to the engine's typed fitted window.
-        lower = float(
-            thermo.FITTED_TEMP_MIN_C
-            if temperature_min_c is None else temperature_min_c
-        )
-        upper = float(
-            thermo.FITTED_TEMP_MAX_C
-            if temperature_max_c is None else temperature_max_c
-        )
-        supplied_g_floor = minimum_g_score is not None
-        g_floor = float(
-            _DEFAULT_MINIMUM_G_SCORE if minimum_g_score is None else minimum_g_score
-        )
-        solubility_floor = float(minimum_target_solubility_wt_pct)
-        selectivity_floor = float(minimum_selectivity_points)
-        bounded_limit = max(1, min(int(limit), 10))
-        chem21_ceiling = (
-            None if maximum_chem21_score is None else float(maximum_chem21_score)
+        request = _GreenRequest(
+            target=target or str(target_polymer),
+            retained=[polymer for polymer in polymers if polymer != target],
+            temperature_min_c=float(thermo.FITTED_TEMP_MIN_C if temperature_min_c is None else temperature_min_c),
+            temperature_max_c=float(thermo.FITTED_TEMP_MAX_C if temperature_max_c is None else temperature_max_c),
+            strict_maximum=bool(strict_maximum), require_atmospheric=require_atmospheric,
+            exclude_chlorinated=bool(exclude_chlorinated), metric=metric_token,
+            g_floor=float(_DEFAULT_MINIMUM_G_SCORE if minimum_g_score is None else minimum_g_score),
+            g_floor_supplied=minimum_g_score is not None,
+            solubility_floor=float(minimum_target_solubility_wt_pct),
+            selectivity_floor=float(minimum_selectivity_points),
+            limit=max(1, min(int(limit), 10)),
+            chem21_ceiling=None if maximum_chem21_score is None else float(maximum_chem21_score),
         )
     except (TypeError, ValueError):
-        return tool_error(tool, "Bounds, thresholds, and limit must be numeric.", error_code="invalid_numeric_input")
-    if not all(math.isfinite(value) for value in (
-        lower, upper, g_floor, solubility_floor, selectivity_floor,
-        *(() if chem21_ceiling is None else (chem21_ceiling,)),
-    )) or upper < lower:
-        return tool_error(tool, "Bounds and thresholds must be finite and ordered.", error_code="invalid_numeric_input")
+        raise _InputError("invalid_numeric_input", "Bounds, thresholds, and limit must be numeric.") from None
+    lower, upper = request.temperature_min_c, request.temperature_max_c
+    if upper < lower or not all(math.isfinite(value) for value in (
+        lower, upper, request.g_floor, request.solubility_floor, request.selectivity_floor,
+        *(() if request.chem21_ceiling is None else (request.chem21_ceiling,)),
+    )):
+        raise _InputError("invalid_numeric_input", "Bounds and thresholds must be finite and ordered.")
     if unsupported or target not in polymers:
-        return tool_success(
-            tool, analysis_type="green_first_solvent_scope_gap", complete=False,
-            requested_polymers=requested, polymers=polymers,
-            target_polymer=target or str(target_polymer),
-            unsupported_thermodynamic_polymers=unsupported,
-            temperature_min_c=lower, temperature_max_c=upper,
-            strict_maximum=bool(strict_maximum), exclude_chlorinated=bool(exclude_chlorinated),
-            **_g_floor_disclosure(g_floor, supplied=supplied_g_floor),
-            minimum_target_solubility_wt_pct=solubility_floor,
-            minimum_selectivity_points=selectivity_floor,
-            selectivity_computable=False, screen_executed=False,
-            available_thermodynamic_polymers=sorted(thermo.get_available_polymers()),
-            provenance={"thermodynamics": "thermodynamics.duckdb", "g_score_screen": "not executed"},
-            warnings=[
-                "No solvent shortlist was ranked because every feed polymer needs thermodynamic coverage for target/off-target selectivity.",
-                "HSP fallback evidence is qualitative and cannot satisfy a numerical selectivity constraint.",
-                *_g_floor_warnings(supplied=supplied_g_floor),
-            ],
-        )
-    retained = [polymer for polymer in polymers if polymer != target]
-    from .thermodynamics import (
-        _atmospheric_exclusion_counts,
-        _excluded_at_every_temperature,
-        _lowest_qualifying,
-        _temperature_grid,
-    )
-
-    temperatures = _temperature_grid(lower, upper, 5.0, bool(strict_maximum))
+        return _green_scope_gap(request, feed_polymers, polymers, unsupported)
+    temperatures = _temperature_grid(lower, upper, 5.0, request.strict_maximum)
     if not temperatures:
-        return tool_error(tool, "No temperatures remain inside the requested bound.", error_code="empty_temperature_grid")
-    eligible, chlorinated, below_g, missing_g, no_condition = [], [], [], [], []
-    missing_chem21, above_chem21 = [], []
+        raise _InputError("empty_temperature_grid", "No temperatures remain inside the requested bound.")
+
+    left_out: dict[str, set[str]] = defaultdict(set)
     atmospheric_exclusions = _atmospheric_exclusion_counts()
-    sources: list[str] = []
-    for solvent_key in sorted(thermo.get_available_solvents()):
-        score = _grid_gscore(solvent_key)
-        canonical = thermo.canonical_solvent_name(solvent_key)
-        g_score = _number(score.get("g_score"))
-        chem21_payload = None
-        chem21_metric_value = None
-        if use_g_metric:
-            if g_score is None:
-                missing_g.append(canonical)
-                continue
-        else:
-            chem21_payload = score_chem21_she(canonical)
-            chem21_metric_value = _chem21_metric_value(chem21_payload, metric_token)
-            if chem21_metric_value is None:
-                missing_chem21.append(canonical)
-                continue
-            if g_score is None:
-                missing_g.append(canonical)
-        contains_chlorine = "Cl" in str(score.get("smiles") or "")
-        if exclude_chlorinated and contains_chlorine:
-            chlorinated.append(canonical)
-            continue
-        if use_g_metric:
-            if g_score < g_floor:
-                below_g.append(canonical)
-                continue
-        elif chem21_ceiling is not None and float(chem21_metric_value) > chem21_ceiling:
-            above_chem21.append(canonical)
-            continue
-        boiling = thermo.get_boiling_point(solvent_key)
-        excluded = _excluded_at_every_temperature(temperatures, boiling, require_atmospheric)
-        if excluded is not None:
-            atmospheric_exclusions[excluded] += 1
-            continue
-        temperature, found, excluded = _lowest_qualifying(
-            temperatures, boiling, require_atmospheric,
-            partial(_dissolves_selectively, target, retained, solvent_key, solubility_floor, selectivity_floor),
-        )
-        if temperature is None:
-            if excluded is not None:
-                atmospheric_exclusions[excluded] += 1
-            else:
-                no_condition.append(canonical)
-            continue
-        target_value, off_targets, limiting, selectivity = found
-        condition = {
-            "solvent": canonical,
-            "temperature_c": temperature,
-            "target_polymer": target,
-            "target_solubility_pct": target_value,
-            "limiting_off_target_polymer": limiting,
-            "max_off_target_solubility_pct": None if limiting is None else float(off_targets[limiting]),
-            "off_target_solubilities_pct": off_targets,
-            "selectivity_pct": selectivity,
-            "boiling_point_c": boiling,
-            "boiling_point_margin_c": None if boiling is None else boiling - temperature,
-            "atmospheric_feasible": None if boiling is None else temperature < boiling,
-            "g_score": g_score,
-            "g_score_rating": (
-                None if g_score is None
-                else "Excellent" if g_score >= 8.0 else "Good"
-            ),
-            "g_score_source": score.get("source"),
-            "g_score_is_ml_predicted": bool(score.get("ml_predicted")),
-            "g_score_uncertainty": score.get("uncertainty"),
-            "g_score_data_quality": score.get("data_quality"),
-            "solvent_classification": score.get("classification"),
-            "contains_chlorine": contains_chlorine,
-            **thermo.get_solvent_hazard_framing(solvent_key),
-        }
-        if chem21_payload is not None:
-            condition["chem21_safety_score"] = chem21_payload[
-                "chem21_safety_score"
-            ]
-            condition["chem21_health_score"] = chem21_payload[
-                "chem21_health_score"
-            ]
-            condition["chem21_environment_score"] = chem21_payload[
-                "chem21_environment_score"
-            ]
-            condition["chem21_worst"] = _chem21_worst(chem21_payload)
-            condition["chem21_default_ranking"] = chem21_payload[
-                "chem21_default_ranking"
-            ]
-        sources.append(str(score.get("source") or ""))
-        eligible.append(condition)
-    metric_field = "chem21_safety_score" if metric_token == "chem21_safety" else "chem21_worst"
-    if use_g_metric:
-        eligible.sort(key=lambda row: (
-            -float(row["g_score"]), float(row["temperature_c"]),
-            -_tie_break(row), str(row["solvent"]),
-        ))
-    else:
-        eligible.sort(key=lambda row: (
-            float(row[metric_field]), float(row["temperature_c"]),
-            -_tie_break(row), str(row["solvent"]),
-        ))
-    ranked = eligible[:bounded_limit]
+    eligible = [
+        row for solvent_key in sorted(thermo.get_available_solvents())
+        if (row := _green_candidate(request, solvent_key, temperatures, left_out, atmospheric_exclusions)) is not None
+    ]
+    by_g_score = request.metric == "g_score"
+    score_field = {"g_score": "g_score", "chem21_safety": "chem21_safety_score"}.get(request.metric, "chem21_worst")
+    eligible.sort(key=lambda row: (
+        -float(row[score_field]) if by_g_score else float(row[score_field]), float(row["temperature_c"]),
+        -_tie_break(row), str(row["solvent"]),
+    ))
+    ranked = eligible[:request.limit]
     for rank, row in enumerate(ranked, 1):
         row["rank"] = rank
-    if use_g_metric:
-        display_lines = [
-            "Green-first filter: non-chlorinated; G-score >= " + f"{g_floor:g}.",
-            f"{'Rank':<5} {'Solvent':<22} {'G':>6} {'T C':>7} {'Target wt%':>10} {'Gap pts':>9}",
-            "─" * 64,
-            *(
-                f"{row['rank']:<5} {str(row['solvent'])[:22]:<22} {row['g_score']:>6.3f} "
-                f"{row['temperature_c']:>7.1f} {row['target_solubility_pct']:>9.3f} "
-                f"{_gap_text(row):>9}"
-                for row in ranked
-            ),
-        ]
-        ranking_basis = (
-            "G-score descending, then lower qualifying temperature and " + _tie_break_text(retained)
+
+    heuristics = [
+        _heuristics_warning(request.solubility_floor, request.selectivity_floor, request.retained),
+        "Normal-boiling-point feasibility is an operability check; flash point, toxicity, and heated handling still require candidate-specific assessment.",
+    ]
+    g_floor = request.g_floor
+    if by_g_score:
+        display = _green_display(
+            f"G-score >= {g_floor:g}", "G", [f"{row['g_score']:.3f}" for row in ranked], ranked,
         )
-        metric_extra: dict[str, Any] = {}
-        metric_warnings = [
+        order = "G-score descending"
+        warnings = [
             f"G-score >= {g_floor:g} is an EHS screening cutoff, not proof of low process hazard.",
-            _heuristics_warning(solubility_floor, selectivity_floor, retained),
-            "Normal-boiling-point feasibility is an operability check; flash point, toxicity, and heated handling still require candidate-specific assessment.",
-            *_g_floor_warnings(supplied=supplied_g_floor),
+            *heuristics,
+            *_g_floor_warnings(supplied=request.g_floor_supplied),
         ]
-        floor_block = {
-            **_g_floor_disclosure(g_floor, supplied=supplied_g_floor),
-            "g_score_rating_floor": (
-                "Excellent" if g_floor >= 8.0 else "Good" if g_floor >= 6.0 else "Problematic"
-            ),
+        floor_fields = {
+            **_g_floor_disclosure(g_floor, supplied=request.g_floor_supplied),
+            "g_score_rating_floor": "Excellent" if g_floor >= 8.0 else "Good" if g_floor >= 6.0 else "Problematic",
         }
+        metric_fields = {}
     else:
-        label = _CHEM21_LABELS[metric_token]
-        display_lines = [
-            f"Green-first filter: non-chlorinated; {label} (lower is better).",
-            f"{'Rank':<5} {'Solvent':<22} {'C21':>6} {'T C':>7} {'Target wt%':>10} {'Gap pts':>9}",
-            "─" * 64,
-            *(
-                f"{row['rank']:<5} {str(row['solvent'])[:22]:<22} {row[metric_field]:>6.0f} "
-                f"{row['temperature_c']:>7.1f} {row['target_solubility_pct']:>9.3f} "
-                f"{_gap_text(row):>9}"
-                for row in ranked
-            ),
-        ]
-        ranking_basis = (
-            f"{label} ascending, then lower qualifying temperature and " + _tie_break_text(retained)
+        label = _CHEM21_LABELS[request.metric]
+        display = _green_display(
+            f"{label} (lower is better)", "C21", [f"{row[score_field]:.0f}" for row in ranked], ranked,
         )
-        metric_extra = {
-            "metric": metric_token,
-            **_chem21_ceiling_disclosure(chem21_ceiling),
-            "excluded_missing_chem21_count": len(set(missing_chem21)),
-            "excluded_above_chem21_score_count": len(set(above_chem21)),
-        }
-        metric_warnings = [
+        order = f"{label} ascending"
+        warnings = [
             f"{label} is a published hazard score (1–10, higher = more hazardous), not a G-score.",
-            _heuristics_warning(solubility_floor, selectivity_floor, retained),
-            "Normal-boiling-point feasibility is an operability check; flash point, toxicity, and heated handling still require candidate-specific assessment.",
+            *heuristics,
         ]
-        floor_block = {}
+        floor_fields = {}
+        metric_fields = {
+            "metric": request.metric,
+            **_chem21_ceiling_disclosure(request.chem21_ceiling),
+            "excluded_missing_chem21_count": len(left_out["missing_chem21"]),
+            "excluded_above_chem21_score_count": len(left_out["above_chem21"]),
+        }
     return tool_success(
-        tool, display=_box("DISSOLVE GREEN-FIRST SOLVENT SCREEN", display_lines),
+        "screen_green_solvent_candidates", display=display,
         analysis_type="green_first_solvent_screen", polymers=polymers,
-        target_polymer=target, other_polymers=retained,
+        target_polymer=request.target, other_polymers=request.retained,
         temperature_min_c=lower, temperature_max_c=upper,
-        strict_maximum=bool(strict_maximum), require_atmospheric=require_atmospheric, pressure_basis=thermo.pressure_basis(require_atmospheric),
-        exclude_chlorinated=bool(exclude_chlorinated),
-        **floor_block,
-        minimum_target_solubility_wt_pct=solubility_floor,
-        minimum_selectivity_points=selectivity_floor,
+        strict_maximum=request.strict_maximum, require_atmospheric=require_atmospheric,
+        pressure_basis=thermo.pressure_basis(require_atmospheric),
+        exclude_chlorinated=request.exclude_chlorinated,
+        **floor_fields,
+        minimum_target_solubility_wt_pct=request.solubility_floor,
+        minimum_selectivity_points=request.selectivity_floor,
         condition_selection=(
             "lowest screened atmospheric temperature meeting both thermodynamic references"
             if require_atmospheric is True else
@@ -2720,27 +2711,27 @@ def screen_green_solvent_candidates(
             if require_atmospheric is None else
             "lowest screened temperature meeting both thermodynamic references"
         ),
-        ranking_basis=ranking_basis,
+        ranking_basis=f"{order}, then lower qualifying temperature and " + _tie_break_text(request.retained),
         eligible_candidate_count=len(eligible), ranked_candidates=ranked,
-        excluded_chlorinated=sorted(set(chlorinated)),
-        excluded_below_g_score_count=len(set(below_g)),
-        excluded_missing_g_score_count=len(set(missing_g)),
-        excluded_no_qualifying_condition_count=len(set(no_condition)),
+        excluded_chlorinated=sorted(left_out["chlorinated"]),
+        excluded_below_g_score_count=len(left_out["below_g_score"]),
+        excluded_missing_g_score_count=len(left_out["missing_g_score"]),
+        excluded_no_qualifying_condition_count=len(left_out["no_condition"]),
         **atmospheric_exclusions,
         best_result_is_weak=not ranked,
         provenance={
             "thermodynamics": "thermodynamics.duckdb",
-            "g_score_sources": "; ".join(sorted(set(filter(None, sources)))),
+            "g_score_sources": "; ".join(sorted({str(row["g_score_source"]) for row in eligible if row["g_score_source"]})),
         },
         solvent_catalog_provenance=thermo.get_solvent_catalog_provenance(),
         artifact={
             "kind": "green_solvent_screen", "format": "text",
             "title": "Green-first solvent screen",
         },
-        warnings=metric_warnings,
+        warnings=warnings,
         model_basis="green-first filter over the unified grid-first solubility model and sourced solvent scores",
         **thermo.solvent_scope_stamp(),
-        **metric_extra,
+        **metric_fields,
     )
 
 
