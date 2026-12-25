@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import duckdb
 import pytest
 import standin_tea
 from guards import block_network, block_processes
@@ -1513,7 +1514,7 @@ _FENCE = (
     "enumerating_function=get_available_solvents  scope=all  origin=built_in  n=990\n"
     "served GSK=130  GreenSolventDB=846  neither=14  (published: 130, 840, 20)\n"
     "both_table=128  leftover=1,2-dimethoxyethane (110-71-4), cis-decalin (493-01-6)\n"
-    "average MAE=0.30  signed_mean=+0.01  green_lookup=LIMIT 1 no ORDER BY\n"
+    "average MAE=0.30  signed_mean=+0.01  green_lookup=own name before CAS number\n"
     "green_screen=screen_green_solvent_candidates  network=offline  floor=6.0 unsourced\n"
     "route=screen_route_solvent_substitutions  include_pubchem=False (default)\n"
     "card=get_solvent_safety_card  include_pubchem=False (default)\n"
@@ -1782,6 +1783,33 @@ def test_the_screen_and_the_card_score_the_same_grid_solvents():
     assert h2s["name"] == "Hydrogen Sulfide" and h2s["g_score"] == pytest.approx(5.045, abs=5e-4)
     screen = json.loads(green_screens.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))["data"]
     assert screen["excluded_missing_g_score_count"] == 14
+
+
+def test_a_g_score_follows_the_name_when_two_source_rows_match(monkeypatch, tmp_path):
+    """Ethanol shares its CAS number with "IMS (ethanol, denatured)", whose score is under the default floor of 6."""
+    def scores():
+        rows = {key: safety._local_properties(key) for key in thermo.get_available_solvents()}
+        return {key: safety._gscore(str(row.get("name") or key), str(row.get("cas_number") or "")).get("g_score")
+                for key, row in rows.items()}
+
+    published = scores()
+    assert [round(published[key], 3) for key in ("ethanol", "trans-dibromoethene", "methylsilane")] == [
+        6.632, 5.023, 5.063]
+    # The same tables with their source rows numbered from the other end.
+    renumbered = tmp_path / "safety.duckdb"
+    renumbered.write_bytes(safety._ASSET.read_bytes())
+    with duckdb.connect(str(renumbered)) as connection:
+        for table in ("gsk_safety", "green_solvent"):
+            connection.execute(f"UPDATE {table} SET source_row = -source_row")
+    with duckdb.connect(str(renumbered), read_only=True) as connection:
+        monkeypatch.setattr(safety._LOCAL, "safety_connection", connection)
+        safety._gscore_rows.cache_clear()
+        try:
+            other_order = scores()
+        finally:
+            safety._gscore_rows.cache_clear()
+    # Both rows of methylsilane carry its name, so there the first in source order is served.
+    assert {key for key, score in published.items() if other_order[key] != score} == {"methylsilane"}
 
 
 def test_grid_solvents_without_a_published_row_for_their_structure_stay_unscored():

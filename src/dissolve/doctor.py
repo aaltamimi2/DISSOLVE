@@ -74,7 +74,7 @@ def format_published_hazard_methods_copy() -> str:
         f"(published: {row['served_gsk']}, {row['served_green']}, {row['served_neither']})\n"
         f"both_table={row['both_table_hits']}  leftover={leftover}\n"
         f"average MAE={row['mae_2dp']:.2f}  signed_mean={row['signed_mean_2dp']:+.2f}  "
-        f"green_lookup=LIMIT 1 no ORDER BY\n"
+        f"green_lookup=own name before CAS number\n"
         f"green_screen=screen_green_solvent_candidates  network=offline  "
         f"floor={row['default_minimum_g_score']} unsourced\n"
         f"route={route}  include_pubchem={_pubchem_default(route)} (default)\n"

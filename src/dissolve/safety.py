@@ -148,10 +148,10 @@ def _local_properties(query: str) -> dict[str, Any]:
 @lru_cache(maxsize=1)
 def _gscore_rows() -> tuple[dict[tuple[str, str], tuple[Any, ...]], ...]:
     """The GSK and GreenSolventDB rows by ("name", lowered name) and by ("cas", CAS number); the first row in source
-    order keeps a label. A row starts with its source_row, name and CAS number."""
+    order keeps a label. A row starts with its source_row, name, CAS number and G-score."""
     tables = []
     for query in (
-        "SELECT source_row, common_name, cas_number, classification, g_score, smiles "
+        "SELECT source_row, common_name, cas_number, g_score, classification, smiles "
         "FROM gsk_safety ORDER BY source_row",
         "SELECT source_row, name, cas_number, g_score, uncertainty, data_quality, smiles "
         "FROM green_solvent ORDER BY source_row",
@@ -164,24 +164,28 @@ def _gscore_rows() -> tuple[dict[tuple[str, str], tuple[Any, ...]], ...]:
     return tuple(tables)
 
 
-def _first_gscore_row(
+def _gscore_row(
     index: Mapping[tuple[str, str], tuple[Any, ...]], name: str, cas_number: str,
 ) -> Optional[tuple[Any, ...]]:
-    """The first row in source order that has this name or, when one is given, this CAS number."""
-    found = [index.get(("name", _fold(name))), index.get(("cas", cas_number)) if cas_number else None]
-    return min((row for row in found if row), key=lambda row: row[0], default=None)
+    """The row that has this name or, when one is given, this CAS number. Where the two have different scores the name
+    decides ("Ethanol" and "IMS (ethanol, denatured)" share a CAS number), else the first in source order is served."""
+    named = index.get(("name", _fold(name)))
+    numbered = index.get(("cas", cas_number)) if cas_number else None
+    if named and numbered and named[3] == numbered[3]:
+        return min(named, numbered, key=lambda row: row[0])
+    return named or numbered
 
 
 def _gscore(name: str, cas_number: str = "") -> dict[str, Any]:
     gsk, green = _gscore_rows()
-    row = _first_gscore_row(gsk, name, cas_number)
+    row = _gscore_row(gsk, name, cas_number)
     if row:
         return {
-            "name": row[1], "classification": row[3], "cas_number": row[2],
-            "g_score": row[4], "smiles": row[5], "ml_predicted": False,
+            "name": row[1], "classification": row[4], "cas_number": row[2],
+            "g_score": row[3], "smiles": row[5], "ml_predicted": False,
             "source": "GSK_dataset.csv",
         }
-    row = _first_gscore_row(green, name, cas_number)
+    row = _gscore_row(green, name, cas_number)
     return ({
         "name": row[1], "cas_number": row[2], "g_score": row[3],
         "uncertainty": row[4], "data_quality": row[5], "smiles": row[6],
