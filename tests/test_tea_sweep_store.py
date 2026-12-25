@@ -7,6 +7,7 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
 
 from dissolve import tea, tea_sweep_store as sweep
 import standin_tea
@@ -16,6 +17,14 @@ tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, 
 FINGERPRINT = {"process_model_sha256": "a" * 64, "worker_source_sha256": "b" * 64,
                "runtime_versions": {"biosteam": "2.52.17", "thermosteam": "0.52.16", "biorefineries": "2.34.10"},
                "cited_package_sha256": {"x.py": "c" * 64}}
+
+
+@pytest.fixture
+def remote(tmp_path):
+    """The published store: an empty folder to write partitions into."""
+    folder = tmp_path / "remote"
+    folder.mkdir()
+    return folder
 
 
 def _config(**change):
@@ -55,9 +64,8 @@ def test_signature_matches_the_aws_worked_example():
     assert "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date" in headers["Authorization"]
 
 
-def test_a_stored_plant_is_served_only_for_its_exact_key_and_engine(tmp_path):
-    remote, local = tmp_path / "remote", tmp_path / "local"
-    remote.mkdir()
+def test_a_stored_plant_is_served_only_for_its_exact_key_and_engine(remote, tmp_path):
+    local = tmp_path / "local"
     plants = [(_config(irr=round(0.10 + i / 100, 2)), _result(1.0 + i)) for i in range(5)]
     _build(remote, plants)
     store = sweep.SweepStore(remote.as_uri(), local, 50 * 1024 * 1024)
@@ -70,9 +78,8 @@ def test_a_stored_plant_is_served_only_for_its_exact_key_and_engine(tmp_path):
     assert store.stats["hit"] == 5 and store.stats["miss"] == 1 and store.stats["engine_mismatch"] == 1
 
 
-def test_a_file_whose_checksum_differs_is_refused_and_not_kept(tmp_path):
-    remote, local = tmp_path / "remote", tmp_path / "local"
-    remote.mkdir()
+def test_a_file_whose_checksum_differs_is_refused_and_not_kept(remote, tmp_path):
+    local = tmp_path / "local"
     config = _config()
     entries = _build(remote, [(config, _result(2.0))])
     manifest = json.loads((remote / "manifest.json").read_text())
@@ -84,9 +91,8 @@ def test_a_file_whose_checksum_differs_is_refused_and_not_kept(tmp_path):
     assert not list(local.glob("*.sqlite")) and store.stats["download_error"] == 1
 
 
-def test_the_local_directory_stays_under_its_cap_least_recently_used_first(tmp_path):
-    remote, local = tmp_path / "remote", tmp_path / "local"
-    remote.mkdir()
+def test_the_local_directory_stays_under_its_cap_least_recently_used_first(remote, tmp_path):
+    local = tmp_path / "local"
     cases = ["C1", "C2", "C3"]
     plants = [(_config(energy_case=case, irr=round(0.1 + j / 100, 2)), _result(1.0 + j, case)) for case in cases
               for j in range(40)]
@@ -101,9 +107,8 @@ def test_the_local_directory_stays_under_its_cap_least_recently_used_first(tmp_p
     assert not (local / f"{c1}.sqlite").exists() and store.stats["evicted"] == 1
 
 
-def test_forty_people_at_once_download_each_file_once_and_all_get_their_plant(tmp_path):
-    remote, local = tmp_path / "remote", tmp_path / "local"
-    remote.mkdir()
+def test_forty_people_at_once_download_each_file_once_and_all_get_their_plant(remote, tmp_path):
+    local = tmp_path / "local"
     plants = [(_config(irr=round(0.05 + i / 100, 2)), _result(1.0 + i / 10)) for i in range(40)]
     _build(remote, plants)
     gets = []
@@ -156,10 +161,9 @@ def test_a_file_left_from_another_engine_is_downloaded_again(tmp_path):
     assert not after_a_restart.stats["downloaded"]
 
 
-def test_a_downloaded_file_is_used_on_the_word_of_the_manifest(tmp_path):
+def test_a_downloaded_file_is_used_on_the_word_of_the_manifest(remote, tmp_path):
     """The manifest's checksum vouches for it, so a manifest given a new fingerprint does not cost a download a lookup."""
-    remote, config = tmp_path / "remote", _config()
-    remote.mkdir()
+    config = _config()
     _build(remote, [(config, _result(2.0))])
     manifest = json.loads((remote / "manifest.json").read_text())
     renamed = manifest["fingerprint"] = {**FINGERPRINT, "worker_source_sha256": "d" * 64}
@@ -176,13 +180,11 @@ def test_an_unreachable_store_answers_nothing_and_raises_nothing(tmp_path):
     assert store.stats["manifest_error"] == 1
 
 
-def test_the_tea_path_serves_a_grid_plant_without_a_live_child(tmp_path, monkeypatch):
+def test_the_tea_path_serves_a_grid_plant_without_a_live_child(remote, tmp_path, monkeypatch):
     """With a store configured, an exact grid plant comes back as a stored result, labelled as the core grid, and the
     panel's check counts it as stored; a different plant still needs the live engine."""
     fingerprint = tea._sweep_engine_fingerprint()
     assert fingerprint["process_model_sha256"] and fingerprint["worker_source_sha256"]
-    remote = tmp_path / "remote"
-    remote.mkdir()
     config = _config(irr=0.123)
     _build(remote, [(config, _result(3.21))], fingerprint)
     monkeypatch.setenv(sweep.URL_ENV, remote.as_uri())

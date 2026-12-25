@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,7 +41,7 @@ from dissolve import (
 from dissolve import tea_polymer_parameters as params
 from dissolve.agent import CONSUMERS, dispatch, tool_schemas
 from dissolve.cli import CliApp, doctor_report
-from dissolve.contracts import parse_tool_result, tool_success
+from dissolve.contracts import tool_success
 from dissolve.session import (
     bind_tool_session,
     handle_rows,
@@ -50,39 +50,33 @@ from dissolve.session import (
     store_handle,
 )
 import standin_tea
+import tea_helpers
 from standin_tea import OWN_PLASTICS, needs_own_engine, needs_own_plastics, patch_everywhere, write_pe_package
+from tea_helpers import (
+    CANONICAL, ask, data_of, held_of, item_of, nonnull, plant_of, sealed_entry, shortlist_of, store_rows,
+    stored_plant, write_registry,
+)
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
+session = tea_helpers.session
 
 
 # --- from test_evaluate_process.py: evaluate_process lookup, evaluate, sensitivity, and route.
-_SEALED = tea_ranking.SHIPPED_CAMPAIGN
-
-
-_CANONICAL = (
-    "ef62efb3a708d782ce58cac3295cc9de71b0a7e8d076f6ca79f1ba5830a29636"
-)
-
-
-_APPEND_LOG = (
-    "8b11ee68ce9948418872d892076bf275cb8b0dc1f95e72b0af80bbd2ac1eee3a"
-)
-
-
 _LEGAL_MODES = ("lookup", "evaluate", "sensitivity", "route")
-
-
-def _data(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    assert isinstance(envelope["data"], dict)
-    return envelope["data"]
 
 
 def _no_result(error_type="timeout"):
     """A started run that produces no result: its row fails and quotes nothing."""
     return lambda config, timeout: {
         "success": False, "error_type": error_type, "error": "the live TEA run produced no result",
+    }
+
+
+def _live_result(msp=1.5, tci=2.0e7, aoc=3.0e6, gwp=0.5):
+    """A started run that ends with these numbers."""
+    return lambda config, timeout: {
+        "success": True, "solvent": config["solvent"], "target_plastic": config["target_plastic"], "operations": {},
+        "tea": {"msp_usd_per_kg": msp, "tci_usd": tci, "aoc_usd_per_yr": aoc}, "lca": {"gwp_kg_co2e_per_kg": gwp},
     }
 
 
@@ -96,13 +90,13 @@ def _forbid_pair_record(monkeypatch):
 
 def _start_a_live_run(mode: str) -> str:
     """Confirm one plant the store does not hold, through the public tool."""
-    record = _record_by_label("ldpe-route-c1")
+    record = stored_plant()
     if mode == "route":
         composition, route = _planned_route()
         return json.dumps(_cost_route(composition, route, engine_mode="live", confirm_live_tea=True))
     sweep = {"parameter": "solvent_price", "values": [0.5]} if mode == "sensitivity" else {}
     return tea.evaluate_process(
-        mode=mode, process_config=_public_from_record(record), engine_mode="live", confirm_live_tea=True, **sweep,
+        mode=mode, process_config=plant_of(record), engine_mode="live", confirm_live_tea=True, **sweep,
     )
 
 
@@ -119,12 +113,9 @@ def test_a_live_run_nobody_planned_fails_the_test(tea_engine, mode):
 
 
 def test_a_planned_live_run_gets_the_whole_configuration_and_serves_its_result(tea_engine):
-    result = {"success": True, "solvent": "Dodecane", "target_plastic": "LDPE", "operations": {},
-              "tea": {"msp_usd_per_kg": 1.5, "tci_usd": 2.0e7, "aoc_usd_per_yr": 3.0e6},
-              "lca": {"gwp_kg_co2e_per_kg": 0.5}}
-    tea_engine.run = lambda config, timeout: result
-    payload = _data(_start_a_live_run("evaluate"))
-    config = _record_by_label("ldpe-route-c1")["config"]
+    tea_engine.run = _live_result(msp=1.5)
+    payload = data_of(_start_a_live_run("evaluate"))
+    config = stored_plant()["config"]
     assert {name: tea_engine.sent[0][name] for name in config} == config
     row = payload["comparison_rows"][0]
     assert (row["success"], row["engine_mode"], row["msp_usd_per_kg"]) == (True, "live", 1.5)
@@ -139,21 +130,6 @@ def test_the_tea_interpreter_started_any_other_way_fails_the_test(tea_engine):
 
 def _schema(name: str) -> dict:
     return next(item for item in tool_schemas() if item["name"] == name)
-
-
-def _write_registry(tmp_path: Path, entries: dict) -> Path:
-    path = tmp_path / "campaign_registry.json"
-    path.write_text(json.dumps(entries), encoding="utf-8")
-    return path
-
-
-def _sealed_entry() -> dict:
-    manifest = _SEALED / "manifest.json"
-    return {
-        "manifest_path": str(manifest),
-        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
-        "append_log_aliases": [_APPEND_LOG],
-    }
 
 
 def _parity_keys(payload: dict) -> dict:
@@ -211,17 +187,17 @@ def test_schema_uses_two_typed_objects_not_top_level_polymer():
     assert "screening_shortlist" in props
     assert "held_process_basis" in props
     assert "confirm_live_tea" in props
-    assert _nonnull(props["lookup_filter"]) == "object"
-    assert _nonnull(props["process_config"]) == "object"
-    assert _nonnull(props["process_configs"]) == "array"
-    assert _nonnull(props["process_configs"]["items"]) == "object"
-    assert _nonnull(props["screening_shortlist"]) == "object"
-    assert _nonnull(props["held_process_basis"]) == "object"
-    assert _nonnull(props["confirm_live_tea"]) == "boolean"
+    assert nonnull(props["lookup_filter"]) == "object"
+    assert nonnull(props["process_config"]) == "object"
+    assert nonnull(props["process_configs"]) == "array"
+    assert nonnull(props["process_configs"]["items"]) == "object"
+    assert nonnull(props["screening_shortlist"]) == "object"
+    assert nonnull(props["held_process_basis"]) == "object"
+    assert nonnull(props["confirm_live_tea"]) == "boolean"
     assert "target_polymer" not in props
     assert "solvent" not in props
-    assert _nonnull(props["parameter"]) == "string"  # sensitivity mode's swept field (the model never sent it unlisted)
-    assert _nonnull(props["values"]) == "array"
+    assert nonnull(props["parameter"]) == "string"  # sensitivity mode's swept field (the model never sent it unlisted)
+    assert nonnull(props["values"]) == "array"
     assert "scenarios" not in props
     assert "feed_mass_fractions" not in props
     required = _schema("evaluate_process")["parameters"].get("required") or []
@@ -235,9 +211,9 @@ def test_schema_uses_two_typed_objects_not_top_level_polymer():
 
 
 def test_missing_mode_is_named_envelope():
-    omitted = _data(tea.evaluate_process())
-    blank = _data(tea.evaluate_process(mode=""))
-    whitespace = _data(tea.evaluate_process(mode="  "))
+    omitted = data_of(tea.evaluate_process())
+    blank = ask("")
+    whitespace = ask("  ")
     for payload in (omitted, blank, whitespace):
         assert payload.get("success") is False
         assert payload.get("error_code") == "missing_mode"
@@ -251,7 +227,7 @@ def test_missing_mode_is_named_envelope():
 
 def test_unknown_mode_lists_closed_set():
     for token in ("optimization", "pareto", "sort", "waste"):
-        payload = _data(tea.evaluate_process(mode=token))
+        payload = ask(token)
         assert payload.get("success") is False
         assert payload.get("error_code") == "invalid_admitted_record_query"
         assert payload.get("error_code") != "missing_mode"
@@ -260,10 +236,7 @@ def test_unknown_mode_lists_closed_set():
 
 
 def test_top_level_polymer_is_unknown_extra():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        target_polymer="LDPE",
-    ))
+    payload = ask("lookup", target_polymer="LDPE")
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_process_field"
     assert payload.get("extra_keys") == ["target_polymer"]
@@ -271,70 +244,45 @@ def test_top_level_polymer_is_unknown_extra():
 
 
 def test_process_config_on_lookup_is_not_applicable():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE"},
-        process_config={"target_polymer": "LDPE"},
-    ))
+    payload = ask("lookup", lookup_filter={"target_polymer": "LDPE"}, process_config={"target_polymer": "LDPE"})
     assert payload.get("success") is False
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["process_config"]
-    empty = _data(tea.evaluate_process(
-        mode="lookup",
-        process_config={},
-    ))
+    empty = ask("lookup", process_config={})
     assert empty.get("error_code") == "not_applicable_in_mode"
-    batch = _data(tea.evaluate_process(
-        mode="lookup",
-        process_configs=[{"target_polymer": "LDPE"}],
-    ))
+    batch = ask("lookup", process_configs=[{"target_polymer": "LDPE"}])
     assert batch.get("error_code") == "not_applicable_in_mode"
     assert batch.get("inapplicable_fields") == ["process_configs"]
 
 
 def test_screening_handoff_on_lookup_is_not_applicable():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE"},
-        screening_shortlist={"source": "explicit", "items": []},
-    ))
+    payload = ask(
+        "lookup", lookup_filter={"target_polymer": "LDPE"}, screening_shortlist={"source": "explicit", "items": []}
+    )
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["screening_shortlist"]
     assert payload.get("applicable_mode") == "evaluate"
-    held = _data(tea.evaluate_process(
-        mode="lookup",
-        held_process_basis={"energy_case": "C1"},
-    ))
+    held = ask("lookup", held_process_basis={"energy_case": "C1"})
     assert held.get("error_code") == "not_applicable_in_mode"
     assert held.get("inapplicable_fields") == ["held_process_basis"]
 
 
 def test_lookup_filter_extra_keys_are_unknown():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE", "msp_usd_per_kg": 1},
-    ))
+    payload = ask("lookup", lookup_filter={"target_polymer": "LDPE", "msp_usd_per_kg": 1})
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_process_field"
     assert payload.get("extra_keys") == ["msp_usd_per_kg"]
 
 
 def test_lookup_filter_must_be_an_object():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter=["LDPE"],
-    ))
+    payload = ask("lookup", lookup_filter=["LDPE"])
     assert payload.get("success") is False
     assert payload.get("error_code") == "invalid_admitted_record_query"
     assert payload.get("field") == "lookup_filter"
 
 
 def test_parameter_on_lookup_is_not_applicable():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={"target_polymer": "LDPE"},
-        parameter="solvent_price",
-    ))
+    payload = ask("lookup", lookup_filter={"target_polymer": "LDPE"}, parameter="solvent_price")
     assert payload.get("success") is False
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["parameter"]
@@ -343,22 +291,13 @@ def test_parameter_on_lookup_is_not_applicable():
 def test_admitted_cache_lookup_parity_via_filter():
     cache_n = len(tea._records())
     assert cache_n > 0
-    direct = _data(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={
-            "target_polymer": "LDPE",
-            "solvent": "Dodecane",
-        },
-    ))
+    direct = data_of(tea.lookup_admitted_process_records(target_polymer="LDPE", solvent="Dodecane"))
+    wrapped = ask("lookup", lookup_filter={"target_polymer": "LDPE", "solvent": "Dodecane"})
     assert wrapped.get("tool_name") == "evaluate_process"
     assert direct.get("tool_name") == "lookup_admitted_process_records"
     assert _parity_keys(wrapped) == _parity_keys(direct)
     assert wrapped.get("success") is True
-    omitted = _data(tea.evaluate_process(mode="lookup"))
+    omitted = ask("lookup")
     assert omitted.get("success") is False
     assert omitted.get("error_code") == "missing_target_polymer"
     assert omitted.get("tool_name") == "evaluate_process"
@@ -368,14 +307,10 @@ def test_admitted_cache_lookup_parity_via_filter():
 
 
 def test_sensitivity_selector_stays_on_lookup_filter():
-    payload = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={
-            "target_polymer": "LDPE",
-            "solvent": "Dodecane",
-            "sensitivity_axes": ["solvent_price"],
-        },
-    ))
+    payload = ask(
+        "lookup",
+        lookup_filter={"target_polymer": "LDPE", "solvent": "Dodecane", "sensitivity_axes": ["solvent_price"]},
+    )
     assert payload.get("success") is True
     assert payload["analysis_type"] == "admitted_process_sensitivity_records"
     labels = {str(row.get("label") or "") for row in payload["comparison_rows"]}
@@ -383,7 +318,7 @@ def test_sensitivity_selector_stays_on_lookup_filter():
 
 
 def _looked_up(**asked) -> dict:
-    return _data(tea.evaluate_process(mode="lookup", lookup_filter=asked))
+    return ask("lookup", lookup_filter=asked)
 
 
 def test_an_energy_case_filters_the_records_of_a_sensitivity_axis():
@@ -398,8 +333,8 @@ def test_an_energy_case_filters_the_records_of_a_sensitivity_axis():
 
 
 def test_a_lookup_says_what_evaluate_says_about_a_solvent_it_cannot_use():
-    plant = _public_from_record(_record_by_label("ldpe-route-c1"), solvent="ethylene glicol")
-    refused = _data(tea.evaluate_process(mode="evaluate", process_config=plant))
+    plant = plant_of(stored_plant(), solvent="ethylene glicol")
+    refused = ask("evaluate", process_config=plant)
     looked_up = _looked_up(target_polymer="LDPE", solvent="ethylene glicol")
     for field in ("error", "error_code", "requested_solvent", "solvent_support_status"):
         assert looked_up[field] == refused[field]
@@ -430,32 +365,22 @@ def test_a_level_selector_without_an_axis_is_refused():
 
 def test_route_missing_handle_is_named_refuse(monkeypatch):
     _forbid_pair_record(monkeypatch)
-    payload = _data(tea.evaluate_process(mode="route"))
+    payload = ask("route")
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_handle"
     assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("error_code") != "missing_stored_route"
     assert payload.get("tool_name") == "evaluate_process"
-    blank = _data(tea.evaluate_process(mode="route", handle="  "))
+    blank = ask("route", handle="  ")
     assert blank.get("error_code") == "unknown_handle"
     assert blank.get("error_code") != "tool_not_wired"
-    filtered = _data(tea.evaluate_process(
-        mode="route",
-        lookup_filter={"target_polymer": "LDPE"},
-    ))
+    filtered = ask("route", lookup_filter={"target_polymer": "LDPE"})
     assert filtered.get("error_code") == "not_applicable_in_mode"
     assert filtered.get("inapplicable_fields") == ["lookup_filter"]
-    batch = _data(tea.evaluate_process(
-        mode="route",
-        process_configs=[{"target_polymer": "LDPE"}],
-    ))
+    batch = ask("route", process_configs=[{"target_polymer": "LDPE"}])
     assert batch.get("error_code") == "not_applicable_in_mode"
     assert batch.get("inapplicable_fields") == ["process_configs"]
-    config = _data(tea.evaluate_process(
-        mode="route",
-        process_config={"target_polymer": "LDPE"},
-        handle="h1",
-    ))
+    config = ask("route", process_config={"target_polymer": "LDPE"}, handle="h1")
     assert config.get("error_code") == "not_applicable_in_mode"
     assert config.get("inapplicable_fields") == ["process_config"]
     assert config.get("applicable_mode") == "evaluate"
@@ -465,109 +390,31 @@ def test_route_missing_handle_is_named_refuse(monkeypatch):
     old = dispatch("evaluate_stored_route_tea_lca")
     assert old.get("available") is False
     assert old.get("refusal") == "unknown_tool"
-    assert _data(tea.lookup_admitted_process_records(
-        target_polymer="LDPE",
-        solvent="Dodecane",
-    )).get("success") is True
+    assert (
+        data_of(tea.lookup_admitted_process_records(target_polymer="LDPE", solvent="Dodecane")).get("success") is True
+    )
 
 
 def test_campaign_lookup_via_filter(monkeypatch, tmp_path):
-    registry_path = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
+    registry_path = write_registry(tmp_path, {CANONICAL: sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry_path))
-    direct = _data(tea.lookup_admitted_process_records(
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={
-            "source": "campaign",
-            "campaign_fingerprint": _CANONICAL,
-        },
-    ))
+    direct = data_of(tea.lookup_admitted_process_records(source="campaign", campaign_fingerprint=CANONICAL))
+    wrapped = ask("lookup", lookup_filter={"source": "campaign", "campaign_fingerprint": CANONICAL})
     assert wrapped.get("success") is True
     assert wrapped.get("tool_name") == "evaluate_process"
     assert wrapped.get("ingested_into_admitted_cache") is False
     assert _parity_keys(wrapped) == _parity_keys(direct)
 
 
-def test_dispatch_lookup_mode_issues_handle():
-    session = new_session()
-    with bind_tool_session(session):
-        out = dispatch(
-            "evaluate_process",
-            mode="lookup",
-            lookup_filter={
-                "target_polymer": "LDPE",
-                "solvent": "Dodecane",
-            },
-        )
-        assert out.get("available") is True
-        assert out.get("handle")
-        assert out.get("source_basis") == "tea_cache_exact"
-        stored = load_handle(session, out["handle"])
-        assert stored.get("tool") == "evaluate_process"
-        assert "comparison_rows" in stored["exact"]
-        assert "top" not in out
-
-
-def _record_with_energy(energy_case: str) -> dict:
-    return next(
-        record for record in tea._records()
-        if str(record["config"].get("energy_case") or "").upper() == energy_case
-    )
-
-
-def _public_from_record(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    scenario = {
-        "target_polymer": cfg["target_plastic"],
-        "solvent": cfg["solvent"],
-        "target_mass_percent": cfg["target_plastic_percent"],
-        "processing_capacity_mt_per_yr": cfg["processing_capacity"],
-        "energy_case": cfg["energy_case"],
-        "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-        "precipitation_temperature_c": cfg["precipitation_temperature_c"],
-        "solvent_price_usd_per_kg": cfg["solvent_price"],
-        "solvent_loss_pct": cfg["solvent_loss_pct"],
-        "feedstock_distance_km": cfg["feedstock_distance_km"],
-        "dissolution_capacity": cfg["dissolution_capacity"],
-        "labor_cost_usd_per_employee_yr": cfg["labor_cost"],
-    }
-    scenario.update(overrides)
-    return scenario
-
-
-def _held_from_record(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    held = {
-        "target_mass_percent": cfg["target_plastic_percent"],
-        "processing_capacity_mt_per_yr": cfg["processing_capacity"],
-        "energy_case": cfg["energy_case"],
-        "precipitation_temperature_c": cfg["precipitation_temperature_c"],
-        "solvent_price_usd_per_kg": cfg["solvent_price"],
-        "solvent_loss_pct": cfg["solvent_loss_pct"],
-        "feedstock_distance_km": cfg["feedstock_distance_km"],
-        "dissolution_capacity": cfg["dissolution_capacity"],
-        "labor_cost_usd_per_employee_yr": cfg["labor_cost"],
-    }
-    held.update(overrides)
-    return held
-
-
-def _item_from_record(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    item = {
-        "target_polymer": cfg["target_plastic"],
-        "solvent": cfg["solvent"],
-        "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-    }
-    item.update(overrides)
-    return item
-
-
-def _shortlist(*items, source="explicit"):
-    return {"source": source, "items": list(items)}
+def test_dispatch_lookup_mode_issues_handle(session):
+    out = dispatch("evaluate_process", mode="lookup", lookup_filter={"target_polymer": "LDPE", "solvent": "Dodecane"})
+    assert out.get("available") is True
+    assert out.get("handle")
+    assert out.get("source_basis") == "tea_cache_exact"
+    stored = load_handle(session, out["handle"])
+    assert stored.get("tool") == "evaluate_process"
+    assert "comparison_rows" in stored["exact"]
+    assert "top" not in out
 
 
 def _evaluate_parity(payload: dict) -> dict:
@@ -587,61 +434,49 @@ def _evaluate_parity(payload: dict) -> dict:
 
 
 def test_evaluate_mode_without_config_is_missing_scenarios():
-    payload = _data(tea.evaluate_process(mode="evaluate", engine_mode="auto"))
+    payload = ask("evaluate")
     assert payload.get("success") is False
     assert payload.get("error_code") == "missing_scenarios"
     assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
-    dispatched = dispatch("evaluate_process", mode="evaluate", engine_mode="auto")
+    dispatched = dispatch("evaluate_process", mode="evaluate")
     assert dispatched.get("available") is False
     assert dispatched.get("refusal") == "missing_scenarios"
 
 
 def test_evaluate_mode_singular_config_matches_old_name():
-    record = _record_with_energy("C1")
-    twelve = _public_from_record(record)
-    direct = _data(tea.evaluate_tea_lca_scenarios(
-        [twelve], engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=twelve,
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    twelve = plant_of(record)
+    direct = data_of(tea.evaluate_tea_lca_scenarios([twelve]))
+    wrapped = ask("evaluate", process_config=twelve)
     assert wrapped.get("tool_name") == "evaluate_process"
     assert direct.get("tool_name") == "evaluate_tea_lca_scenarios"
     assert wrapped.get("success") is True
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
     sibling = next(
-        item for item in tea._records()
+        item
+        for item in tea._records()
         if str(item["config"].get("energy_case") or "").upper() == "C1"
         and item["config"]["target_plastic"] != record["config"]["target_plastic"]
     )
-    other = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(sibling),
-        engine_mode="auto",
-    ))
+    other = ask("evaluate", process_config=plant_of(sibling))
     assert other.get("success") is True
     assert _evaluate_parity(other)["polymers"] != _evaluate_parity(wrapped)["polymers"]
     assert _evaluate_parity(other)["msps"] != _evaluate_parity(wrapped)["msps"]
 
 
 def test_evaluate_mode_batch_process_configs_matches_old_name():
-    c1 = _record_with_energy("C1")
+    c1 = stored_plant()
     c2 = next(
-        item for item in tea._records()
+        item
+        for item in tea._records()
         if str(item["config"].get("energy_case") or "").upper() == "C2"
         and item["config"]["target_plastic"] == c1["config"]["target_plastic"]
         and item["config"]["solvent"] == c1["config"]["solvent"]
     )
-    batch = [_public_from_record(c1), _public_from_record(c2)]
-    direct = _data(tea.evaluate_tea_lca_scenarios(batch, engine_mode="auto"))
-    wrapped = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=batch,
-        engine_mode="auto",
-    ))
+    batch = [plant_of(c1), plant_of(c2)]
+    direct = data_of(tea.evaluate_tea_lca_scenarios(batch))
+    wrapped = ask("evaluate", process_configs=batch)
     assert wrapped.get("success") is True
     assert wrapped.get("tool_name") == "evaluate_process"
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
@@ -650,21 +485,15 @@ def test_evaluate_mode_batch_process_configs_matches_old_name():
 
 
 def test_evaluate_mode_incomplete_lists_missing_public_fields():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
     partial = {
         "target_polymer": cfg["target_plastic"],
         "solvent": cfg["solvent"],
         "dissolution_temperature_c": cfg["dissolution_temperature_c"],
     }
-    direct = _data(tea.evaluate_tea_lca_scenarios(
-        [partial], engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=partial,
-        engine_mode="auto",
-    ))
+    direct = data_of(tea.evaluate_tea_lca_scenarios([partial]))
+    wrapped = ask("evaluate", process_config=partial)
     assert wrapped.get("error_code") == "incomplete_process_config"
     assert wrapped.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert wrapped.get("tool_name") == "evaluate_process"
@@ -673,15 +502,10 @@ def test_evaluate_mode_incomplete_lists_missing_public_fields():
 
 
 def test_evaluate_mode_temperature_c_is_unknown_extra():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(
-            record,
-            temperature_c=record["config"]["dissolution_temperature_c"],
-        ),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask(
+        "evaluate", process_config=plant_of(record, temperature_c=record["config"]["dissolution_temperature_c"])
+    )
     assert payload.get("error_code") == "unknown_process_field"
     assert "temperature_c" in list(payload.get("extra_keys") or [])
 
@@ -710,16 +534,10 @@ def test_evaluate_mode_transcript_dict_refuses_unknown_keys_at_ingest(monkeypatc
     patch_everywhere(monkeypatch, tea, "seed_public_process_config", _ingest_must_not_run)
     patch_everywhere(monkeypatch, tea, "_scenario_config", _ingest_must_not_run)
     patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=dict(_TRANSCRIPT_PROCESS_CONFIG),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=dict(_TRANSCRIPT_PROCESS_CONFIG))
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_process_field"
-    assert payload.get("extra_keys") == [
-        "polymer", "solubility_pct", "temperature_c",
-    ]
+    assert payload.get("extra_keys") == ["polymer", "solubility_pct", "temperature_c"]
     assert payload.get("tool_name") == "evaluate_process"
     assert "msp_usd_per_kg" not in payload
     assert "comparison_rows" not in payload
@@ -727,23 +545,13 @@ def test_evaluate_mode_transcript_dict_refuses_unknown_keys_at_ingest(monkeypatc
 
 def test_evaluate_mode_process_configs_transcript_item_refuses(monkeypatch):
     patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=[dict(_TRANSCRIPT_PROCESS_CONFIG)],
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_configs=[dict(_TRANSCRIPT_PROCESS_CONFIG)])
     assert payload.get("error_code") == "unknown_process_field"
-    assert payload.get("extra_keys") == [
-        "polymer", "solubility_pct", "temperature_c",
-    ]
+    assert payload.get("extra_keys") == ["polymer", "solubility_pct", "temperature_c"]
 
 
 def test_evaluate_mode_real_public_names_do_not_refuse_on_field_names():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=dict(_FOUR_PUBLIC_NAMES),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=dict(_FOUR_PUBLIC_NAMES))
     assert payload.get("error_code") != "unknown_process_field"
     assert payload.get("error_code") == "incomplete_process_config"
     assert "solvent_price_usd_per_kg" in list(payload.get("missing") or [])
@@ -773,15 +581,11 @@ def test_seed_accepts_real_public_and_internal_names():
 
 
 def test_evaluate_mode_dual_key_conflict_refuses(monkeypatch):
-    record = _record_with_energy("C1")
+    record = stored_plant()
     patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
-    config = _public_from_record(record, target_plastic="HDPE")
+    config = plant_of(record, target_plastic="HDPE")
     config["target_polymer"] = "LDPE"
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=config,
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=config)
     assert payload.get("error_code") == "conflicting_process_field"
     collisions = payload.get("collisions") or []
     assert collisions
@@ -789,21 +593,16 @@ def test_evaluate_mode_dual_key_conflict_refuses(monkeypatch):
 
 
 def test_evaluate_mode_agreeing_dual_keys_are_not_a_field_name_refusal():
-    record = _record_with_energy("C1")
-    config = _public_from_record(record)
+    record = stored_plant()
+    config = plant_of(record)
     config["target_plastic"] = config["target_polymer"]
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=config,
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=config)
     assert payload.get("error_code") != "unknown_process_field"
     assert payload.get("error_code") != "conflicting_process_field"
 
 
 def test_evaluate_mode_allowed_extras_are_not_unknown():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
+    payload = ask("evaluate",
         process_config={
             **_FOUR_PUBLIC_NAMES,
             "label": "probe",
@@ -811,38 +610,24 @@ def test_evaluate_mode_allowed_extras_are_not_unknown():
             "facilities": (),
             "turbogenerator": (),
         },
-        engine_mode="auto",
-    ))
+    )
     assert payload.get("error_code") != "unknown_process_field"
     assert payload.get("error_code") == "incomplete_process_config"
 
 
 def test_evaluate_mode_screening_temperature_c_still_maps():
-    record = _record_with_energy("C1")
-    shortlist = _shortlist(_item_from_record(record))
+    record = stored_plant()
+    shortlist = shortlist_of(item_of(record))
     item = dict(shortlist["items"][0])
     item["temperature_c"] = item.pop("dissolution_temperature_c")
-    shortlist = _shortlist(item)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=shortlist,
-        held_process_basis=_held_from_record(record),
-        engine_mode="auto",
-    ))
+    shortlist = shortlist_of(item)
+    payload = ask("evaluate", screening_shortlist=shortlist, held_process_basis=held_of(record))
     assert payload.get("error_code") != "unknown_process_field"
 
 
 def test_omitting_dissolution_capacity_lists_it_defaulted_at_3():
-    config = {
-        "target_polymer": "LDPE",
-        "solvent": "Dodecane",
-        "dissolution_temperature_c": 105.0,
-    }
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=config,
-        engine_mode="auto",
-    ))
+    config = {"target_polymer": "LDPE", "solvent": "Dodecane", "dissolution_temperature_c": 105.0}
+    payload = ask("evaluate", process_config=config)
     assert payload.get("error_code") != "unknown_process_field"
     assert payload.get("silently_defaulted", {}).get("dissolution_capacity") == 3.0
     assert payload.get("field_origin", {}).get("dissolution_capacity") == "default"
@@ -852,11 +637,7 @@ def test_omitting_dissolution_capacity_lists_it_defaulted_at_3():
 
 
 def test_named_dissolution_capacity_is_not_a_silent_default():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=dict(_FOUR_PUBLIC_NAMES),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=dict(_FOUR_PUBLIC_NAMES))
     silent = payload.get("silently_defaulted") or {}
     assert "dissolution_capacity" not in silent
     assert payload.get("field_origin", {}).get("dissolution_capacity") == "supplied"
@@ -865,23 +646,15 @@ def test_named_dissolution_capacity_is_not_a_silent_default():
 
 
 def test_transcript_dict_does_not_reach_silent_defaults():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=dict(_TRANSCRIPT_PROCESS_CONFIG),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=dict(_TRANSCRIPT_PROCESS_CONFIG))
     assert payload.get("error_code") == "unknown_process_field"
     assert "silently_defaulted" not in payload
 
 
 def test_complete_twelve_success_lists_unnamed_first_run_defaults():
-    record = _record_with_energy("C1")
-    config = _public_from_record(record)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=config,
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    config = plant_of(record)
+    payload = ask("evaluate", process_config=config)
     assert payload.get("success") is True
     silent = payload.get("silently_defaulted") or {}
     origin = payload.get("field_origin") or {}
@@ -894,14 +667,10 @@ def test_complete_twelve_success_lists_unnamed_first_run_defaults():
 
 
 def test_complete_twelve_omitting_capacity_lists_default_3_without_msp():
-    record = _record_with_energy("C1")
-    config = _public_from_record(record)
+    record = stored_plant()
+    config = plant_of(record)
     config.pop("dissolution_capacity")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=config,
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=config)
     assert payload.get("success") is not True
     assert payload.get("silently_defaulted", {}).get("dissolution_capacity") == 3.0
     assert payload.get("field_origin", {}).get("dissolution_capacity") == "default"
@@ -909,28 +678,21 @@ def test_complete_twelve_omitting_capacity_lists_default_3_without_msp():
 
 
 def test_capacity_alias_is_named_not_defaulted():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
+    payload = ask("evaluate",
         process_config={
             "target_polymer": "LDPE",
             "solvent": "Dodecane",
             "dissolution_temperature_c": 105.0,
             "dissolution_capacity": 14.54225715,
         },
-        engine_mode="auto",
-    ))
+    )
     assert "dissolution_capacity" not in (payload.get("silently_defaulted") or {})
     assert payload["missing"] == [name for name in tea._NINE_HELD_PUBLIC_FIELDS if name != "dissolution_capacity"]
 
 
 def test_handoff_from_screen_is_not_overwritten_by_default():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(_item_from_record(record)),
-        held_process_basis=_held_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate", screening_shortlist=shortlist_of(item_of(record)), held_process_basis=held_of(record))
     assert payload.get("success") is True
     origin = payload["comparison_rows"][0]["field_origin"]
     assert origin["target_polymer"] == "from_screen"
@@ -945,12 +707,8 @@ def test_handoff_from_screen_is_not_overwritten_by_default():
 
 
 def test_complete_twelve_success_quotes_the_46_field_c1_basis():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate", process_config=plant_of(record))
     assert payload.get("success") is True
     basis = payload.get("process_basis") or []
     origin = payload.get("field_origin") or {}
@@ -963,12 +721,8 @@ def test_complete_twelve_success_quotes_the_46_field_c1_basis():
 
 
 def test_c2_success_quotes_the_44_field_basis():
-    record = _record_with_energy("C2")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant("ldpe-route-c2")
+    payload = ask("evaluate", process_config=plant_of(record))
     assert payload.get("success") is True
     basis = payload.get("process_basis") or []
     origin = payload.get("field_origin") or {}
@@ -979,11 +733,7 @@ def test_c2_success_quotes_the_44_field_basis():
 
 
 def test_four_field_payload_has_no_msp():
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=dict(_FOUR_PUBLIC_NAMES),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", process_config=dict(_FOUR_PUBLIC_NAMES))
     assert payload.get("success") is not True
     assert "msp_usd_per_kg" not in payload
     assert payload.get("lowest_msp_scenario") is None
@@ -1010,41 +760,26 @@ def test_confirmation_abort_shape_has_no_msp(tmp_path, monkeypatch):
 
 
 def test_evaluate_mode_parameter_is_not_applicable():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate", process_config=plant_of(record), parameter="solvent_price")
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["parameter"]
     assert payload.get("error_code") != "tool_not_wired"
 
 
 def test_evaluate_mode_too_many_process_configs():
-    record = _record_with_energy("C1")
-    twelve = _public_from_record(record)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=[twelve] * 21,
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    twelve = plant_of(record)
+    payload = ask("evaluate", process_configs=[twelve] * 21)
     assert payload.get("error_code") == "too_many_scenarios"
     assert payload.get("tool_name") == "evaluate_process"
 
 
 def test_evaluate_mode_shortlist_without_held_lists_the_nine():
-    record = _record_with_energy("C1")
-    shortlist = _shortlist(_item_from_record(record))
-    direct = _data(tea.evaluate_tea_lca_scenarios(
-        screening_shortlist=shortlist, engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=shortlist,
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    shortlist = shortlist_of(item_of(record))
+    direct = data_of(tea.evaluate_tea_lca_scenarios(screening_shortlist=shortlist))
+    wrapped = ask("evaluate", screening_shortlist=shortlist)
     assert wrapped.get("error_code") == "screening_basis_incomplete"
     assert wrapped.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert wrapped.get("tool_name") == "evaluate_process"
@@ -1054,20 +789,11 @@ def test_evaluate_mode_shortlist_without_held_lists_the_nine():
 
 
 def test_evaluate_mode_shortlist_plus_held_matches_old_name():
-    record = _record_with_energy("C1")
-    shortlist = _shortlist(_item_from_record(record))
-    held = _held_from_record(record)
-    direct = _data(tea.evaluate_tea_lca_scenarios(
-        screening_shortlist=shortlist,
-        held_process_basis=held,
-        engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=shortlist,
-        held_process_basis=held,
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    shortlist = shortlist_of(item_of(record))
+    held = held_of(record)
+    direct = data_of(tea.evaluate_tea_lca_scenarios(screening_shortlist=shortlist, held_process_basis=held))
+    wrapped = ask("evaluate", screening_shortlist=shortlist, held_process_basis=held)
     assert wrapped.get("tool_name") == "evaluate_process"
     assert direct.get("tool_name") == "evaluate_tea_lca_scenarios"
     assert wrapped.get("success") is True
@@ -1083,110 +809,81 @@ def test_evaluate_mode_shortlist_plus_held_matches_old_name():
 
 
 def test_evaluate_mode_process_config_and_shortlist_conflict():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        screening_shortlist=_shortlist(_item_from_record(record)),
-        held_process_basis=_held_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate",
+        process_config=plant_of(record),
+        screening_shortlist=shortlist_of(item_of(record)),
+        held_process_basis=held_of(record),
+    )
     assert payload.get("error_code") == "conflicting_evaluate_composition"
     assert payload.get("tool_name") == "evaluate_process"
 
 
 def test_screening_handoff_on_sensitivity_and_route_is_not_applicable(monkeypatch):
-    record = _record_with_energy("C1")
+    record = stored_plant()
     _forbid_pair_record(monkeypatch)
-    shortlist = _shortlist(_item_from_record(record))
-    sensitivity = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=_public_from_record(record),
-        screening_shortlist=shortlist,
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    shortlist = shortlist_of(item_of(record))
+    sensitivity = ask(
+        "sensitivity", process_config=plant_of(record), screening_shortlist=shortlist, parameter="solvent_price"
+    )
     assert sensitivity.get("error_code") == "not_applicable_in_mode"
     assert sensitivity.get("inapplicable_fields") == ["screening_shortlist"]
     assert sensitivity.get("applicable_mode") == "evaluate"
-    route = _data(tea.evaluate_process(
-        mode="route",
-        screening_shortlist=shortlist,
-        handle="h1",
-    ))
+    route = ask("route", screening_shortlist=shortlist, handle="h1")
     assert route.get("error_code") == "not_applicable_in_mode"
     assert route.get("inapplicable_fields") == ["screening_shortlist"]
     assert route.get("applicable_mode") == "evaluate"
 
 
-def test_dispatch_evaluate_mode_shortlist_issues_handle():
-    record = _record_with_energy("C1")
-    session = new_session()
-    with bind_tool_session(session):
-        out = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            screening_shortlist=_shortlist(_item_from_record(record)),
-            held_process_basis=_held_from_record(record),
-            engine_mode="auto",
-        )
-        assert out.get("available") is True
-        assert out.get("handle")
-        stored = load_handle(session, out["handle"])
-        assert stored.get("tool") == "evaluate_process"
-        assert stored["exact"]["tool_name"] == "evaluate_process"
-        origin = stored["exact"]["comparison_rows"][0]["field_origin"]
-        assert origin["target_polymer"] == "from_screen"
-        for name in tea._NINE_HELD_PUBLIC_FIELDS:
-            assert origin[name] == "supplied"
+def test_dispatch_evaluate_mode_shortlist_issues_handle(session):
+    record = stored_plant()
+    out = dispatch(
+        "evaluate_process",
+        mode="evaluate",
+        screening_shortlist=shortlist_of(item_of(record)),
+        held_process_basis=held_of(record),
+    )
+    assert out.get("available") is True
+    assert out.get("handle")
+    stored = load_handle(session, out["handle"])
+    assert stored.get("tool") == "evaluate_process"
+    assert stored["exact"]["tool_name"] == "evaluate_process"
+    origin = stored["exact"]["comparison_rows"][0]["field_origin"]
+    assert origin["target_polymer"] == "from_screen"
+    for name in tea._NINE_HELD_PUBLIC_FIELDS:
+        assert origin[name] == "supplied"
 
 
 def test_evaluate_mode_process_configs_must_be_a_list():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=_public_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate", process_configs=plant_of(record))
     assert payload.get("error_code") == "invalid_admitted_record_query"
     assert payload.get("field") == "process_configs"
 
 
-def test_evaluate_mode_inherits_omitted_fields_from_handle():
-    record = _record_with_energy("C1")
+def test_evaluate_mode_inherits_omitted_fields_from_handle(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_process(
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        wrapped = _data(tea.evaluate_process(
-            mode="evaluate",
-            process_config={
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            },
-            handle=handle,
-            engine_mode="auto",
-        ))
-        direct = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=handle,
-            engine_mode="auto",
-        ))
+    first = ask("evaluate",
+        process_config=plant_of(record),
+    )
+    handle = store_rows(session, first)
+    wrapped = ask("evaluate",
+        process_config={
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        },
+        handle=handle,
+    )
+    direct = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=handle,
+    ))
     assert wrapped.get("success") is True
     origin = wrapped["comparison_rows"][0]["field_origin"]
     assert origin["target_polymer"] == "supplied"
@@ -1197,31 +894,17 @@ def test_evaluate_mode_inherits_omitted_fields_from_handle():
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
 
 
-def test_dispatch_evaluate_mode_issues_handle():
-    record = _record_with_energy("C1")
-    session = new_session()
-    with bind_tool_session(session):
-        out = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        )
-        assert out.get("available") is True
-        assert out.get("handle")
-        assert out.get("source_basis") == "tea_cache_exact"
-        stored = load_handle(session, out["handle"])
-        assert stored.get("tool") == "evaluate_process"
-        assert "comparison_rows" in stored["exact"]
-        assert "top" not in out
-        assert stored["exact"]["tool_name"] == "evaluate_process"
-
-
-def _route_c1() -> dict:
-    return next(
-        record for record in tea._records()
-        if str(record.get("label") or "").casefold() == "ldpe-route-c1"
-    )
+def test_dispatch_evaluate_mode_issues_handle(session):
+    record = stored_plant()
+    out = dispatch("evaluate_process", mode="evaluate", process_config=plant_of(record))
+    assert out.get("available") is True
+    assert out.get("handle")
+    assert out.get("source_basis") == "tea_cache_exact"
+    stored = load_handle(session, out["handle"])
+    assert stored.get("tool") == "evaluate_process"
+    assert "comparison_rows" in stored["exact"]
+    assert "top" not in out
+    assert stored["exact"]["tool_name"] == "evaluate_process"
 
 
 def _sensitivity_parity(payload: dict) -> dict:
@@ -1242,7 +925,7 @@ def _sensitivity_parity(payload: dict) -> dict:
 
 
 def test_sensitivity_mode_without_parameter_is_unsupported():
-    payload = _data(tea.evaluate_process(mode="sensitivity"))
+    payload = ask("sensitivity")
     assert payload.get("success") is False
     assert payload.get("error_code") == "unsupported_parameter"
     assert payload.get("error_code") != "tool_not_wired"
@@ -1250,30 +933,18 @@ def test_sensitivity_mode_without_parameter_is_unsupported():
 
 
 def test_sensitivity_mode_process_configs_is_not_applicable():
-    record = _route_c1()
-    payload = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_configs=[_public_from_record(record)],
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("sensitivity", process_configs=[plant_of(record)], parameter="solvent_price")
     assert payload.get("error_code") == "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") == ["process_configs"]
     assert payload.get("applicable_mode") == "evaluate"
 
 
 def test_sensitivity_mode_solvent_price_matches_old_name():
-    record = _route_c1()
-    twelve = _public_from_record(record)
-    direct = _data(tea.analyze_tea_sensitivity(
-        twelve, parameter="solvent_price", engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=twelve,
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    twelve = plant_of(record)
+    direct = data_of(tea.analyze_tea_sensitivity(twelve, parameter="solvent_price"))
+    wrapped = ask("sensitivity", process_config=twelve, parameter="solvent_price")
     assert wrapped.get("tool_name") == "evaluate_process"
     assert direct.get("tool_name") == "analyze_tea_sensitivity"
     assert wrapped.get("success") is True
@@ -1282,22 +953,15 @@ def test_sensitivity_mode_solvent_price_matches_old_name():
 
 
 def test_sensitivity_mode_incomplete_lists_missing_public_fields():
-    record = _route_c1()
+    record = stored_plant()
     cfg = record["config"]
     partial = {
         "target_polymer": cfg["target_plastic"],
         "solvent": cfg["solvent"],
         "dissolution_temperature_c": cfg["dissolution_temperature_c"],
     }
-    direct = _data(tea.analyze_tea_sensitivity(
-        partial, parameter="solvent_price", engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=partial,
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    direct = data_of(tea.analyze_tea_sensitivity(partial, parameter="solvent_price"))
+    wrapped = ask("sensitivity", process_config=partial, parameter="solvent_price")
     assert wrapped.get("error_code") == "incomplete_process_config"
     assert wrapped.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert wrapped.get("tool_name") == "evaluate_process"
@@ -1305,45 +969,33 @@ def test_sensitivity_mode_incomplete_lists_missing_public_fields():
     assert _sensitivity_parity(wrapped) == _sensitivity_parity(direct)
 
 
-def test_sensitivity_mode_inherits_baseline_from_evaluate_handle():
-    record = _route_c1()
+def test_sensitivity_mode_inherits_baseline_from_evaluate_handle(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_process(
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        wrapped = _data(tea.evaluate_process(
-            mode="sensitivity",
-            process_config={
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            },
-            parameter="solvent_price",
-            handle=handle,
-            engine_mode="auto",
-            analysis_mode="tornado",
-        ))
-        direct = _data(tea.analyze_tea_sensitivity(
-            {
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            },
-            parameter="solvent_price",
-            handle=handle,
-            engine_mode="auto",
-            analysis_mode="tornado",
-        ))
+    first = ask("evaluate",
+        process_config=plant_of(record),
+    )
+    handle = store_rows(session, first)
+    wrapped = ask("sensitivity",
+        process_config={
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        },
+        parameter="solvent_price",
+        handle=handle,
+        analysis_mode="tornado",
+    )
+    direct = data_of(tea.analyze_tea_sensitivity(
+        {
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        },
+        parameter="solvent_price",
+        handle=handle,
+        analysis_mode="tornado",
+    ))
     assert wrapped.get("success") is True
     origin = wrapped["sensitivity_rows"][0]["field_origin"]
     assert origin["target_polymer"] == "supplied"
@@ -1354,24 +1006,16 @@ def test_sensitivity_mode_inherits_baseline_from_evaluate_handle():
     assert _sensitivity_parity(wrapped) == _sensitivity_parity(direct)
 
 
-def test_dispatch_sensitivity_mode_issues_handle():
-    record = _route_c1()
-    session = new_session()
-    with bind_tool_session(session):
-        out = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            process_config=_public_from_record(record),
-            parameter="solvent_price",
-            engine_mode="auto",
-        )
-        assert out.get("available") is True
-        assert out.get("handle")
-        assert out.get("source_basis") == "tea_cache_exact"
-        stored = load_handle(session, out["handle"])
-        assert stored.get("tool") == "evaluate_process"
-        assert "sensitivity_rows" in stored["exact"]
-        assert stored["exact"]["tool_name"] == "evaluate_process"
+def test_dispatch_sensitivity_mode_issues_handle(session):
+    record = stored_plant()
+    out = dispatch("evaluate_process", mode="sensitivity", process_config=plant_of(record), parameter="solvent_price")
+    assert out.get("available") is True
+    assert out.get("handle")
+    assert out.get("source_basis") == "tea_cache_exact"
+    stored = load_handle(session, out["handle"])
+    assert stored.get("tool") == "evaluate_process"
+    assert "sensitivity_rows" in stored["exact"]
+    assert stored["exact"]["tool_name"] == "evaluate_process"
 
 
 # The planner's one-step route on 55 wt% LDPE with nylon 6: dodecane at 145 C. At this plant that is ldpe-route-c1, a
@@ -1381,7 +1025,7 @@ _ROUTE_PLANT = {"processing_capacity_mt_per_yr": 20_000.0, "energy_case": "C1", 
 
 @functools.cache
 def _published_route(target: str, share: float) -> str:
-    plan = _data(agent.BY_NAME["plan_multistage_separation"].fn(
+    plan = data_of(agent.BY_NAME["plan_multistage_separation"].fn(
         feed_polymers=[target, "NYLON6"], feed_mass_fractions={target: share, "NYLON6": 1.0 - share}, top_k_routes=10,
     ))
     assert plan["success"] is True
@@ -1417,7 +1061,7 @@ def _ask_about_route(composition: dict, route: dict, **args) -> dict:
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
-        return _data(tea.evaluate_process(mode="route", handle=handle, **args))
+        return ask("route", handle=handle, **args)
 
 
 def _cost_route(composition: dict, route: dict, **args) -> dict:
@@ -1425,53 +1069,30 @@ def _cost_route(composition: dict, route: dict, **args) -> dict:
     return _ask_about_route(composition, route, **{**_ROUTE_PLANT, **args})
 
 
-def test_route_unknown_handle_is_named(monkeypatch):
+def test_route_unknown_handle_is_named(monkeypatch, session):
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle="no-such-handle",
-            engine_mode="auto",
-        ))
+    payload = ask("route", handle="no-such-handle")
     assert payload.get("error_code") == "unknown_handle"
     assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
 
 
-def test_route_evaluate_handle_is_not_a_route(monkeypatch):
-    record = _route_c1()
+def test_route_evaluate_handle_is_not_a_route(monkeypatch, session):
+    record = stored_plant()
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_process(
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            engine_mode="auto",
-        ))
+    first = ask("evaluate", process_config=plant_of(record))
+    handle = store_rows(session, first)
+    payload = ask("route", handle=handle)
     assert payload.get("error_code") == "not_route_handle"
     assert payload.get("error_code") != "tool_not_wired"
     assert payload.get("tool_name") == "evaluate_process"
 
 
-def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch):
+def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch, session):
     composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(mode=" ROUTE ", handle=handle, **_ROUTE_PLANT))
+    handle = _store_planner_route_handle(session, composition, route)
+    payload = ask(" ROUTE ", handle=handle, **_ROUTE_PLANT)
     assert payload["tool_name"] == "evaluate_process"
     assert payload["success"] is True
     assert payload["analysis_type"] == "multistage_route_tea_lca"
@@ -1482,31 +1103,27 @@ def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch):
     assert payload["comparison_rows"] == payload["stage_results"]
 
 
-def test_dispatch_route_mode_issues_handle(monkeypatch):
+def test_dispatch_route_mode_issues_handle(monkeypatch, session):
     composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        out = dispatch("evaluate_process", mode="route", handle=handle, **_ROUTE_PLANT)
-        assert out["available"] is True
-        assert out["handle"] and out["handle"] != handle
-        stored = load_handle(session, out["handle"])
+    handle = _store_planner_route_handle(session, composition, route)
+    out = dispatch("evaluate_process", mode="route", handle=handle, **_ROUTE_PLANT)
+    assert out["available"] is True
+    assert out["handle"] and out["handle"] != handle
+    stored = load_handle(session, out["handle"])
     assert stored["tool"] == stored["exact"]["tool_name"] == "evaluate_process"
     assert len(stored["exact"]["comparison_rows"]) == len(stored["exact"]["stage_results"]) == 1
 
 
-def test_route_mode_row_id_costs_a_real_handle(monkeypatch):
+def test_route_mode_row_id_costs_a_real_handle(monkeypatch, session):
     composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        plan = {"success": True, "feed_mass_fractions": composition, "top_k_sequences": [route, copy.deepcopy(route)],
-                **{key: route[key] for key in ("complete", "steps", "final_residue")}}
-        handle = store_handle(session, tool="plan_multistage_separation", source_basis="cosmo_rs_grid", data=plan)
-        unnamed = _data(tea.evaluate_process(mode="route", handle=handle, **_ROUTE_PLANT))
-        payload = _data(tea.evaluate_process(mode="route", handle=handle, row_id=1, **_ROUTE_PLANT))
-        assert session.last_route is None
+    plan = {"success": True, "feed_mass_fractions": composition, "top_k_sequences": [route, copy.deepcopy(route)],
+            **{key: route[key] for key in ("complete", "steps", "final_residue")}}
+    handle = store_handle(session, tool="plan_multistage_separation", source_basis="cosmo_rs_grid", data=plan)
+    unnamed = ask("route", handle=handle, **_ROUTE_PLANT)
+    payload = ask("route", handle=handle, row_id=1, **_ROUTE_PLANT)
+    assert session.last_route is None
     assert unnamed["error_code"] == "ambiguous_handle_row"
     assert (payload["success"], payload["tool_name"]) == (True, "evaluate_process")
     assert [stage["target_polymer"] for stage in payload["stage_results"]] == ["LDPE"]
@@ -1570,32 +1187,6 @@ def test_d8_no_pair_route_keeps_generic_process_basis_refusal(tea_engine):
 
 
 # --- from test_tea_exposed_coefficients.py: Unreached @parameter baselines join the serve key once they are public.
-def _data_tea_exposed_coefficients(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    return envelope["data"]
-
-
-def _public_from_record_tea_exposed_coefficients(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    scenario = {
-        "target_polymer": cfg["target_plastic"],
-        "solvent": cfg["solvent"],
-        "target_mass_percent": cfg["target_plastic_percent"],
-        "processing_capacity_mt_per_yr": cfg["processing_capacity"],
-        "energy_case": cfg["energy_case"],
-        "dissolution_temp_c": cfg["dissolution_temperature_c"],
-        "precipitation_temp_c": cfg["precipitation_temperature_c"],
-        "solvent_price": cfg["solvent_price"],
-        "solvent_loss_pct": cfg["solvent_loss_pct"],
-        "feedstock_distance_km": cfg["feedstock_distance_km"],
-        "dissolution_capacity": cfg["dissolution_capacity"],
-        "labor_cost": cfg["labor_cost"],
-    }
-    scenario.update(overrides)
-    return scenario
-
-
 # Every coefficient of a plant: its default, other values it takes (the ends of its range among them), values it refuses.
 _COEFFICIENTS = {
     "irr": (0.10, [0.15], [10]),
@@ -1647,15 +1238,15 @@ def test_the_coefficient_table_names_every_coefficient_of_each_energy_case():
 def test_a_stored_plant_ran_at_the_default_of_every_coefficient(energy_case):
     """A stored plant names twelve fields. The same plant with every default spelled out has the same serve key, and
     the served row shows the value of each coefficient."""
-    record = _record_with_energy(energy_case)
+    record = stored_plant(f"ldpe-route-{energy_case.lower()}")
     defaults = {name: row[0] for name, row in (_COEFFICIENTS if energy_case == "C2" else _ALL_COEFFICIENTS).items()}
-    config = tea._scenario_config(_public_from_record(record))
+    config = tea._scenario_config(plant_of(record))
     assert {name: value for name, value in json.loads(json.dumps(config)).items() if name in _ALL_COEFFICIENTS} == defaults
     key = tea._config_key(record["config"])
     assert tea._cache_index()[key]["label"] == record["label"]
     for same in (config, {name: config[name] for name in (*record["config"], *defaults)}):
         assert tea._config_key(same) == key
-    payload = _data(tea.evaluate_process(mode="evaluate", process_config=_public_from_record(record)))
+    payload = ask("evaluate", process_config=plant_of(record))
     (row,) = payload["comparison_rows"]
     assert {name: row[name] for name in defaults} == defaults
     assert row["msp_usd_per_kg"] == pytest.approx(record["result"]["tea"]["msp_usd_per_kg"])
@@ -1667,9 +1258,9 @@ def test_a_stored_plant_ran_at_the_default_of_every_coefficient(energy_case):
     ("lang_factor", None), ("lang_factor", ""),
 ])
 def test_a_default_given_in_another_form_is_the_same_plant(field, same):
-    config = _record_with_energy("C1")["config"]
+    config = stored_plant()["config"]
     assert tea._config_key({**config, field: same}) == tea._config_key(config)
-    asked = tea._scenario_config(_public_from_record(_record_with_energy("C1"), **{field: same}))
+    asked = tea._scenario_config(plant_of(stored_plant(), **{field: same}))
     assert tea._config_key(asked) == tea._config_key(config)
 
 
@@ -1677,9 +1268,9 @@ def test_a_default_given_in_another_form_is_the_same_plant(field, same):
     (field, value) for field, (_default, others, _refused) in _ALL_COEFFICIENTS.items() for value in others])
 def test_another_value_of_a_coefficient_is_another_plant(field, value):
     """The stored plant is not served in its place: the refusal quotes a live run and names the one field that differs."""
-    record = _record_with_energy("C1")
+    record = stored_plant()
     assert tea._config_key({**record["config"], field: value}) != tea._config_key(record["config"])
-    payload = _data(tea.evaluate_process(mode="evaluate", process_config=_public_from_record(record, **{field: value})))
+    payload = ask("evaluate", process_config=plant_of(record, **{field: value}))
     assert (payload["success"], payload["error_code"]) == (False, "live_tea_cost_confirmation_required")
     row = payload["stored_plant_differs"][0]
     assert row.get("msp_usd_per_kg") is None
@@ -1695,8 +1286,8 @@ def test_another_value_of_a_coefficient_is_another_plant(field, value):
     ("C2", "energy_case_contract", "steam_power_depreciation", "MACRS20"),
 ])
 def test_a_coefficient_the_plant_cannot_run_is_refused(energy_case, error_code, field, value):
-    plant = _public_from_record(_record_with_energy(energy_case), **{field: value})
-    payload = _data(tea.evaluate_process(mode="evaluate", process_config=plant))
+    plant = plant_of(stored_plant(f"ldpe-route-{energy_case.lower()}"), **{field: value})
+    payload = ask("evaluate", process_config=plant)
     assert (payload["success"], payload["error_code"], payload["field"]) == (False, error_code, field)
     assert "comparison_rows" not in payload
 
@@ -1731,41 +1322,34 @@ def test_with_several_bad_coefficients_the_first_one_checked_is_the_one_reported
 
 
 def test_polymer_ratio_is_not_on_single_step():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_exposed_coefficients(record, polymer_ratio=0.5))
+        tea._scenario_config(plant_of(record, polymer_ratio=0.5))
     assert caught.value.error_code == "field_not_on_this_instance"
 
 
 def test_recovery_is_not_in_the_model():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_exposed_coefficients(record, recovery=0.5))
+        tea._scenario_config(plant_of(record, recovery=0.5))
     assert caught.value.error_code == "field_not_in_model"
-    payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_tea_exposed_coefficients(record, recovery=0.9)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record, recovery=0.9)]))
     assert payload.get("error_code") == "field_not_in_model"
 
 
 def test_commented_out_setter_is_not_adjustable():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_exposed_coefficients(
-            record, set_boiling_point=400,
-        ))
+        tea._scenario_config(plant_of(record, set_boiling_point=400))
     assert caught.value.error_code == "field_not_adjustable"
 
 
 def test_tau_is_expert_surface_only():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_exposed_coefficients(record, tau_h=4.0))
+        tea._scenario_config(plant_of(record, tau_h=4.0))
     assert caught.value.error_code == "expert_surface_only"
-    assert "tea_polymer_parameters.py" in str(
-        caught.value.details.get("expert_surface") or caught.value
-    )
+    assert "tea_polymer_parameters.py" in str(caught.value.details.get("expert_surface") or caught.value)
 
 
 def test_d8_overlay_still_excludes_coefficients():
@@ -1857,26 +1441,6 @@ def test_worker_defaults_are_the_ones_the_serve_key_assumes(monkeypatch):
 
 
 # --- from test_tea_flowsheet_switches.py: Flowsheet switches belong in the serve key. The twelve-only cache is a trap.
-def _public_from_record_tea_flowsheet_switches(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    scenario = {
-        "target_polymer": cfg["target_plastic"],
-        "solvent": cfg["solvent"],
-        "target_mass_percent": cfg["target_plastic_percent"],
-        "processing_capacity_mt_per_yr": cfg["processing_capacity"],
-        "energy_case": cfg["energy_case"],
-        "dissolution_temp_c": cfg["dissolution_temperature_c"],
-        "precipitation_temp_c": cfg["precipitation_temperature_c"],
-        "solvent_price": cfg["solvent_price"],
-        "solvent_loss_pct": cfg["solvent_loss_pct"],
-        "feedstock_distance_km": cfg["feedstock_distance_km"],
-        "dissolution_capacity": cfg["dissolution_capacity"],
-        "labor_cost": cfg["labor_cost"],
-    }
-    scenario.update(overrides)
-    return scenario
-
-
 def test_cache_index_stays_unique_after_switch_projection():
     records = tea._records()
     index = tea._cache_index()
@@ -1885,7 +1449,7 @@ def test_cache_index_stays_unique_after_switch_projection():
 
 
 def test_omitted_and_explicit_production_defaults_share_the_serve_key():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     twelve = dict(record["config"])
     explicit = {
         **twelve,
@@ -1898,20 +1462,18 @@ def test_omitted_and_explicit_production_defaults_share_the_serve_key():
     hit = tea._cache_index().get(tea._config_key(twelve))
     assert hit is not None
     assert hit["label"] == record["label"]
-    reconstructed = tea._scenario_config(_public_from_record_tea_flowsheet_switches(record))
+    reconstructed = tea._scenario_config(plant_of(record))
     reconstructed_hit = tea._cache_index().get(tea._config_key(reconstructed))
     assert reconstructed_hit is not None
     assert reconstructed_hit["label"] == record["label"]
     assert reconstructed["sell_leftover_plastic"] is False
     assert reconstructed["burn_leftover_plastic"] is False
     assert reconstructed["precipitation_temperature_format"] == "constant"
-    assert reconstructed["precipitation_configuration"] == (
-        "integrated heat transfer"
-    )
+    assert reconstructed["precipitation_configuration"] == ("integrated heat transfer")
 
 
 def test_burn_true_does_not_share_the_twelve_only_serve_key():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     burned = {**dict(record["config"]), "burn_leftover_plastic": True}
     assert tea._config_key(record["config"]) != tea._config_key(burned)
     assert tea._cache_index().get(tea._config_key(burned)) is None
@@ -1921,14 +1483,11 @@ def test_burn_true_does_not_share_the_twelve_only_serve_key():
 
 
 def test_stored_record_is_not_served_for_flowsheet_mismatch_instead_of_the_other_plant():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     recorded_msp = (record["result"].get("tea") or {}).get("msp_usd_per_kg")
     assert recorded_msp is not None
 
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_tea_flowsheet_switches(record, burn_leftover_plastic=True)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record, burn_leftover_plastic=True)]))
     assert payload.get("success") is False
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     failures = list(payload.get("stored_plant_differs") or [])
@@ -1944,72 +1503,51 @@ def test_stored_record_is_not_served_for_flowsheet_mismatch_instead_of_the_other
 
 
 def test_existing_twelve_lookup_still_hits_a_real_record():
-    record = _record_with_energy("C1")
+    record = stored_plant()
 
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_tea_flowsheet_switches(record)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)]))
     assert payload.get("success") is True
     assert payload.get("engine_mode") == "cache"
     assert payload.get("cache_match_status") == "exact"
     rows = list(payload.get("comparison_rows") or [])
     assert len(rows) == 1
-    assert rows[0]["msp_usd_per_kg"] == pytest.approx(
-        float(record["result"]["tea"]["msp_usd_per_kg"])
-    )
+    assert rows[0]["msp_usd_per_kg"] == pytest.approx(float(record["result"]["tea"]["msp_usd_per_kg"]))
     assert rows[0]["burn_leftover_plastic"] is False
 
 
 def test_leftover_disposition_conflict_refuses_both_true():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_flowsheet_switches(
-            record,
-            sell_leftover_plastic=True,
-            burn_leftover_plastic=True,
-        ))
+        tea._scenario_config(plant_of(record, sell_leftover_plastic=True, burn_leftover_plastic=True))
     assert caught.value.error_code == "leftover_disposition_conflict"
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_tea_flowsheet_switches(
-            record,
-            sell_leftover_plastic=True,
-            burn_leftover_plastic=True,
-        )],
-        engine_mode="auto",
-    ))
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios([plant_of(record, sell_leftover_plastic=True, burn_leftover_plastic=True)])
+    )
     assert payload.get("success") is False
     assert payload.get("error_code") == "leftover_disposition_conflict"
 
 
 def test_burn_requires_facilities_on_c2():
-    record = _record_with_energy("C2")
+    record = stored_plant("ldpe-route-c2")
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_flowsheet_switches(
-            record, burn_leftover_plastic=True,
-        ))
+        tea._scenario_config(plant_of(record, burn_leftover_plastic=True))
     assert caught.value.error_code == "burn_requires_facilities"
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_tea_flowsheet_switches(record, burn_leftover_plastic=True)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record, burn_leftover_plastic=True)]))
     assert payload.get("success") is False
     assert payload.get("error_code") == "burn_requires_facilities"
 
 
 def test_independent_facilities_knob_is_energy_case_contract():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_flowsheet_switches(record, facilities=False))
+        tea._scenario_config(plant_of(record, facilities=False))
     assert caught.value.error_code == "energy_case_contract"
 
 
 def test_drop_precipitation_format_is_not_on_this_instance():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     with pytest.raises(tea._ScenarioInputError) as caught:
-        tea._scenario_config(_public_from_record_tea_flowsheet_switches(
-            record, precipitation_temperature_format="drop",
-        ))
+        tea._scenario_config(plant_of(record, precipitation_temperature_format="drop"))
     assert caught.value.error_code == "field_not_on_this_instance"
 
 
@@ -2062,68 +1600,11 @@ def _setpoints(process) -> dict[str, float]:
     }
 
 
-def _shown_standing(payload: dict) -> tuple:
-    """What a caller can see of a live MSP's standing, on the payload and beside the MSP."""
-    return tuple((part.get("can_cite_as_validated_process"), part.get("process_parameter_status"))
-                 for part in (payload, payload["tea"]))
-
-
-def _assert_standing_is_bound(payload: dict) -> None:
-    """A served MSP says whether it can be cited and, when it cannot, names its status, in both places."""
-    assert payload["tea"]["msp_usd_per_kg"] is not None
-    shown = _shown_standing(payload)
-    provisional = any(citable is False for citable, _status in shown)
-    for citable, status in shown:
-        assert citable is not None
-        assert not provisional or status["msp_usd_per_kg"]
-
-
 def _committed_pe_toluene_config(**overrides):
-    committed = params.COMMITTED_PAIR_STEPS[("PE", "toluene")]
-    config = {
-        "solvent": "toluene",
-        "target_plastic": "LDPE",
-        "target_plastic_percent": 60.0,
-        "processing_capacity": 20_000.0,
-        "energy_case": "C1",
-        **_setpoints(committed),
-        "solvent_price": 1.312,
-        "solvent_loss_pct": 0.01,
-        "feedstock_distance_km": 0.0,
-        "labor_cost": 120_000.0,
+    return {
+        **stored_plant()["config"], "solvent": "toluene", "target_plastic_percent": 60.0, "solvent_price": 1.312,
+        **_setpoints(params.COMMITTED_PAIR_STEPS[("PE", "toluene")]), **overrides,
     }
-    config.update(overrides)
-    return config
-
-
-# Synthetic standing-shape fixtures. Not live endpoints. The PE/Toluene
-# MSP 1.13492 belongs to a 55% target-plastic run, not this 60% config;
-# do not reattach that number here.
-STANDING_SHAPE_TOLUENE = {
-    "msp_usd_per_kg": 9.0,
-    "tci_usd": 1.0e6,
-    "aoc_usd_per_yr": 2.0e5,
-    "gwp_kg_co2e_per_kg": 0.5,
-}
-
-
-LDPE_DODECANE_C1 = {
-    "solvent": "Dodecane",
-    "target_plastic": "LDPE",
-    "target_plastic_percent": 55.0,
-    "processing_capacity": 20_000.0,
-    "energy_case": "C1",
-    "dissolution_temperature_c": 145.0,
-    "precipitation_temperature_c": 25.0,
-    "solvent_price": 4.08,
-    "solvent_loss_pct": 0.01,
-    "feedstock_distance_km": 0.0,
-    "dissolution_capacity": 3.0,
-    "labor_cost": 120_000.0,
-}
-
-
-STANDING_SHAPE_DODECANE_MSP = 8.0
 
 
 def test_expert_surface_lists_every_grid_polymer_including_refusals():
@@ -2322,128 +1803,23 @@ def test_refuse_reason_is_populated_for_every_refused_polymer():
 
 
 def test_run_binds_standing_on_injected_live_success(tea_engine):
-    unlabelled = {
-        "success": True,
-        "solvent": "toluene",
-        "target_plastic": "PES",
-        "tea": {
-            "msp_usd_per_kg": 1.25,
-            "tci_usd": 1.0,
-            "aoc_usd_per_yr": 1.0,
-        },
-        "lca": {"gwp_kg_co2e_per_kg": 0.8},
-        "operations": {},
-    }
-    tea_engine.run = lambda config, timeout: dict(unlabelled)
-    config = {
-        "solvent": "toluene",
-        "target_plastic": "PES",
-        "target_plastic_percent": 60.0,
-        "processing_capacity": 20_000.0,
-        "energy_case": "C1",
-        "dissolution_temperature_c": 130.0,
-        "precipitation_temperature_c": 25.0,
-        "solvent_price": 2.17,
-        "solvent_loss_pct": 0.01,
-        "feedstock_distance_km": 0.0,
-        "dissolution_capacity": 3.0,
-        "labor_cost": 120_000.0,
-    }
-    pes = tea._run(dict(config), "live", 1)
-    assert pes["success"] is True
-    _assert_standing_is_bound(pes)
-    assert pes["tea"]["can_cite_as_validated_process"] is False
-    assert pes["tea"]["process_parameter_status"]["msp_usd_per_kg"]
+    """A live MSP can be cited only for the committed pair at its committed setpoints; every other one is labelled, on
+    the payload and beside the MSP. The metrics are planted: this says nothing about the engine's own numbers."""
+    tea_engine.run = _live_result(msp=9.0)
+    pes, moved, committed = (tea._run(_committed_pe_toluene_config(**changes), "live", 1) for changes in (
+        {"target_plastic": "PES", "dissolution_temperature_c": 130.0}, {"precipitation_temperature_c": 25.0}, {}))
+    dodecane = tea._run(stored_plant()["config"], "live", 1)
+    for run in (pes, moved, committed, dodecane):
+        assert (run["success"], run["tea"]["msp_usd_per_kg"]) == (True, 9.0)
+        citable = run is committed
+        for part in (run, run["tea"]):
+            assert part["can_cite_as_validated_process"] is citable
+            assert citable or part["process_parameter_status"]["msp_usd_per_kg"]
     row = tea_results._comparison_row("pes", pes)
     assert row["process_parameter_status"]["msp_usd_per_kg"]
     assert row["can_cite_as_validated_process"] is False
-
-    config["target_plastic"] = "LDPE"
-    config["dissolution_temperature_c"] = 95.0
-    unlabelled["target_plastic"] = "LDPE"
-    ldpe_wrong_precip = tea._run(dict(config), "live", 1)
-    assert ldpe_wrong_precip["success"] is True
-    _assert_standing_is_bound(ldpe_wrong_precip)
-    assert ldpe_wrong_precip["tea"]["can_cite_as_validated_process"] is False
-    assert "precipitation_temperature_c" in ldpe_wrong_precip[
-        "live_parameter_standing"
-    ]["committed_setpoint_mismatches"]
-
-    config["precipitation_temperature_c"] = 35.0
-    ldpe = tea._run(dict(config), "live", 1)
-    assert ldpe["success"] is True
-    _assert_standing_is_bound(ldpe)
-    assert ldpe["tea"]["can_cite_as_validated_process"] is True
-    assert _shown_standing(pes) != _shown_standing(ldpe)
-    assert _shown_standing(ldpe_wrong_precip) != _shown_standing(ldpe)
-
-
-def test_standing_shape_keeps_validated_apart_from_correct(tea_engine):
-    """Standing-shape unit test: injected metrics, not a live oracle.
-
-    The planned run proves validated vs provisional follows executed
-    setpoints and committed-pair membership. It does not bind MSP/TCI/AOC/GWP
-    to BioSTEAM. The production-bound child handshake is
-    ``test_runpy_child_returns_named_json_for_refused_target``.
-    """
-
-    def fake_live(config, timeout):
-        solvent = str(config.get("solvent") or "").casefold()
-        plastic = str(config.get("target_plastic") or "").upper()
-        if plastic == "LDPE" and solvent == "toluene":
-            return {
-                "success": True,
-                "solvent": "toluene",
-                "target_plastic": "LDPE",
-                "tea": {
-                    "msp_usd_per_kg": STANDING_SHAPE_TOLUENE["msp_usd_per_kg"],
-                    "tci_usd": STANDING_SHAPE_TOLUENE["tci_usd"],
-                    "aoc_usd_per_yr": STANDING_SHAPE_TOLUENE["aoc_usd_per_yr"],
-                },
-                "lca": {"gwp_kg_co2e_per_kg": STANDING_SHAPE_TOLUENE["gwp_kg_co2e_per_kg"]},
-                "operations": {},
-            }
-        if plastic == "LDPE" and solvent == "dodecane":
-            return {
-                "success": True,
-                "solvent": "Dodecane",
-                "target_plastic": "LDPE",
-                "tea": {
-                    "msp_usd_per_kg": STANDING_SHAPE_DODECANE_MSP,
-                    "tci_usd": 87102535.73687321,
-                    "aoc_usd_per_yr": 2356462.05524089,
-                },
-                "lca": {"gwp_kg_co2e_per_kg": 0.6207154872703069},
-                "operations": {},
-            }
-        raise AssertionError(f"unexpected live config {config!r}")
-
-    tea_engine.run = fake_live
-    committed = tea._run(_committed_pe_toluene_config(), "live", 1)
-    moved = tea._run(
-        _committed_pe_toluene_config(precipitation_temperature_c=25.0),
-        "live",
-        1,
-    )
-    dodecane = tea._run(dict(LDPE_DODECANE_C1), "live", 1)
-
-    assert committed["tea"]["msp_usd_per_kg"] == STANDING_SHAPE_TOLUENE["msp_usd_per_kg"]
-    assert committed["can_cite_as_validated_process"] is True
-    _assert_standing_is_bound(committed)
-
-    assert moved["tea"]["msp_usd_per_kg"] == STANDING_SHAPE_TOLUENE["msp_usd_per_kg"]
-    assert moved["can_cite_as_validated_process"] is False
-    assert "precipitation_temperature_c" in moved["live_parameter_standing"][
-        "committed_setpoint_mismatches"
-    ]
-    assert moved["process_parameter_status"]["msp_usd_per_kg"]
-
-    assert dodecane["tea"]["msp_usd_per_kg"] == STANDING_SHAPE_DODECANE_MSP
-    assert dodecane["can_cite_as_validated_process"] is False
+    assert moved["live_parameter_standing"]["committed_setpoint_mismatches"] == ["precipitation_temperature_c"]
     assert dodecane["live_parameter_standing"]["committed_pair"] is None
-    assert dodecane["process_parameter_status"]["msp_usd_per_kg"]
-    assert _shown_standing(committed) != _shown_standing(dodecane)
-    assert _shown_standing(committed) != _shown_standing(moved)
 
 
 def test_parent_refuses_unlabelled_provisional_live_result():
@@ -2527,12 +1903,12 @@ def test_stored_lca_is_the_live_result_with_its_coverage(tea_engine):
         tea_live._expected_live_runtime_versions()
     )
     for label, gwp in _LIVE_GWP.items():
-        record = _record_by_label(label)
+        record = stored_plant(label)
         served = tea._run(record["config"], "auto", 60)
         assert (served["engine_mode"], served["lca"]["gwp_kg_co2e_per_kg"]) == ("cache", gwp)
         assert served["lca_coverage"]["lca_metrics_status"] == "partial"
         assert "lca_metric_status" not in served and "electricity_intensity_mj_per_kg" not in served["operations"]
-    rows = _data(tea.evaluate_tea_lca_scenarios([_public_from_record(_record_by_label(label)) for label in _LIVE_GWP]))
+    rows = data_of(tea.evaluate_tea_lca_scenarios([plant_of(stored_plant(label)) for label in _LIVE_GWP]))
     assert rows["lowest_gwp_scenario"] == "scenario-1"  # C1 is lowest once the natural-gas double count is gone
     assert any("Uncharacterized active contributors" in gap for gap in rows["process_data_gaps"])
 
@@ -2542,7 +1918,7 @@ def test_known_answer_one_stored_record_per_energy_case_reproduces_live(tea_engi
     """Runs BioSTEAM three times (about 40 s); hold /tmp/dissolve-tea-worker.lock if other live TEA work may run."""
     tea_engine.stand_aside()
     for label in _LIVE_GWP:
-        record = _record_by_label(label)
+        record = stored_plant(label)
         live = tea._live(record["config"], 600)
         for block in ("tea", "lca"):
             for key, stored in record["result"][block].items():
@@ -2550,9 +1926,9 @@ def test_known_answer_one_stored_record_per_energy_case_reproduces_live(tea_engi
 
 
 def test_no_tea_answer_without_live_tea_not_even_a_stored_one(tea_engine):
-    record = _record_with_energy("C1")
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    public = _public_from_record(record)
+    public = plant_of(record)
     polymer = record["config"]["target_plastic"]
     tea_engine.take_down()
     calls = {
@@ -2564,7 +1940,7 @@ def test_no_tea_answer_without_live_tea_not_even_a_stored_one(tea_engine):
         "analyze_tea_sensitivity": lambda: tea.analyze_tea_sensitivity(public, parameter="solvent_price"),
     }
     for name, call in calls.items():
-        payload = _data(call())
+        payload = data_of(call())
         assert (payload["tool_name"], payload["success"], payload["error_code"]) == (name, False, "live_tea_unavailable")
         assert payload["live_tea_reason"] == "plastics_path_required"
         assert "Set DISSOLVE_PLASTICS_PATH" in payload["error"]
@@ -2575,7 +1951,7 @@ def test_no_tea_answer_without_live_tea_not_even_a_stored_one(tea_engine):
 
 
 def test_a_stored_result_serves_once_live_tea_works():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     stored = tea._run(record["config"], "auto", 60)
     assert (stored["success"], stored["engine_mode"], stored["cache_match_status"]) == (True, "cache", "exact")
     assert stored["tea"]["msp_usd_per_kg"] == pytest.approx(record["result"]["tea"]["msp_usd_per_kg"])
@@ -2597,7 +1973,7 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
 
     patch_everywhere(monkeypatch, tea, "live_engine_status", status)
     for calls in (1, 2):
-        answer = _data(three_plants())
+        answer = data_of(three_plants())
         assert (answer["blocked"], answer["status"]) == (None, state)
         assert checks == [True] * calls
     with tea.one_live_check():
@@ -2605,7 +1981,7 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
         three_plants()
         assert len(checks) == 3
     state["available"] = False
-    assert _data(three_plants())["error_code"] == "live_tea_unavailable"
+    assert data_of(three_plants())["error_code"] == "live_tea_unavailable"
     with tea.one_live_check():
         assert [tea_live._checked_live_status()["available"] for _ in range(2)] == [False, False]
         state["available"] = True
@@ -2617,69 +1993,28 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
 
 
 def test_cache_is_not_an_engine_mode():
-    record = _record_with_energy("C1")
-    public = _public_from_record(record)
+    record = stored_plant()
+    public = plant_of(record)
     for raw in (
         tea.evaluate_tea_lca_scenarios([public], engine_mode="cache"),
         tea.evaluate_process(mode="evaluate", process_config=public, engine_mode="cache"),
         tea.analyze_tea_sensitivity(public, parameter="solvent_price", engine_mode="cache"),
     ):
-        payload = _data(raw)
+        payload = data_of(raw)
         assert (payload["error_code"], payload["engine_mode"]) == ("invalid_engine_mode", "cache")
     assert tea._run(record["config"], "cache", 60)["error_type"] == "invalid_engine_mode"
 
 
 def test_public_scenario_overrides_cannot_cite_committed_pair_names(tea_engine):
-    captured = {}
-    unlabelled = {
-        "success": True,
-        "solvent": "toluene",
-        "target_plastic": "LDPE",
-        "tea": {
-            "msp_usd_per_kg": 7.25,
-            "tci_usd": 1.0,
-            "aoc_usd_per_yr": 1.0,
-        },
-        "lca": {"gwp_kg_co2e_per_kg": 0.8},
-        "operations": {},
-    }
-
-    def fake_live(config, timeout):
-        captured.update(config)
-        return dict(unlabelled)
-
-    tea_engine.run = fake_live
-    raw = tea.evaluate_tea_lca_scenarios(
-        scenarios=[{
-            "target_polymer": "LDPE",
-            "solvent": "toluene",
-            "target_mass_percent": 60.0,
-            "processing_capacity_mt_per_yr": 20_000.0,
-            "energy_case": "C1",
-            "dissolution_temp_c": 200.0,
-            "precipitation_temp_c": 10.0,
-            "dissolution_capacity": 9.0,
-            "solvent_price": 2.17,
-            "solvent_loss_pct": 0.01,
-            "feedstock_distance_km": 0.0,
-            "labor_cost": 120_000.0,
-        }],
-        engine_mode="live",
-        confirm_live_tea=True,
-    )
-    payload = json.loads(raw)
-    assert captured["dissolution_temperature_c"] == 200.0
-    assert captured["precipitation_temperature_c"] == 10.0
-    assert captured["dissolution_capacity"] == 9.0
-    rows = payload["data"]["comparison_rows"]
-    assert rows[0]["success"] is True
-    assert rows[0]["msp_usd_per_kg"] == 7.25
-    assert rows[0]["can_cite_as_validated_process"] is False
-    assert rows[0]["process_parameter_status"]["msp_usd_per_kg"]
-    mismatches = rows[0]["live_parameter_standing"]["committed_setpoint_mismatches"]
-    assert "dissolution_temperature_c" in mismatches
-    assert "precipitation_temperature_c" in mismatches
-    assert "dissolution_capacity" in mismatches
+    tea_engine.run = _live_result(msp=7.25)
+    asked = {"dissolution_temperature_c": 200.0, "precipitation_temperature_c": 10.0, "dissolution_capacity": 9.0}
+    plant = plant_of(stored_plant(), solvent="toluene", target_mass_percent=60.0, **asked)
+    payload = data_of(tea.evaluate_tea_lca_scenarios(scenarios=[plant], engine_mode="live", confirm_live_tea=True))
+    assert {name: tea_engine.sent[0][name] for name in asked} == asked
+    (row,) = payload["comparison_rows"]
+    assert (row["success"], row["msp_usd_per_kg"], row["can_cite_as_validated_process"]) == (True, 7.25, False)
+    assert row["process_parameter_status"]["msp_usd_per_kg"]
+    assert set(asked) <= set(row["live_parameter_standing"]["committed_setpoint_mismatches"])
 
 
 def test_mutating_committed_precip_makes_validation_fail(monkeypatch):
@@ -2748,37 +2083,42 @@ def test_package_chemical_mutation_makes_validation_fail(tmp_path):
     assert payload["can_cite_as_validated_process"] is False
 
 
-def test_doctor_malformed_property_package_is_named_fail(tmp_path, monkeypatch):
-    root = tmp_path / "plastics-root"
-    strap = root / "plastics" / "strap"
-    strap.mkdir(parents=True)
-    (strap / "property_package.py").write_text("def (\n", encoding="utf-8")
-    (strap / "process_model.py").write_text("# stub\n", encoding="utf-8")
+def _package_with_a_torn_file(root: Path, monkeypatch, filename: str) -> str:
+    """The plastics package of this machine, with one file that is not Python. Returns that file's path."""
+    write_pe_package(root, process_model=standin_tea.PROCESS_MODEL)
+    torn = root / "plastics" / "strap" / filename
+    torn.write_text("def (\n", encoding="utf-8")
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
+    return str(torn)
+
+
+_TORN_FILES = pytest.mark.parametrize("filename, reason", [
+    ("property_package.py", "property_package_unreadable"),
+    ("dissolution_steps.py", "cited_package_unreadable"),
+    ("precipitation_steps.py", "cited_package_unreadable"),
+])
+
+
+@_TORN_FILES
+def test_doctor_names_a_malformed_package_file(tmp_path, monkeypatch, filename, reason):
+    torn = _package_with_a_torn_file(tmp_path / "plastics-root", monkeypatch, filename)
     monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)
     monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
     report = tea.live_environment_report()
-    assert report["reason"] == "property_package_unreadable"
-    assert report["check_status"] == "fail"
-    assert str(strap / "property_package.py") in (report["why_unavailable"] or "")
-    assert "Traceback" not in (report["why_unavailable"] or "")
-    doctor = doctor_report(tmp_path, model_alias="muse-spark")
-    check = next(c for c in doctor["checks"] if c["name"] == "Live TEA")
-    assert check["status"] == "fail"
-    assert check["reason"] == "property_package_unreadable"
-    assert str(strap / "property_package.py") in (check["detail"] or "")
+    assert (report["reason"], report["check_status"]) == (reason, "fail")
+    assert torn in report["why_unavailable"] and "Traceback" not in report["why_unavailable"]
+    checks = doctor_report(tmp_path, model_alias="muse-spark")["checks"]
+    check = next(check for check in checks if check["name"] == "Live TEA")
+    assert (check["reason"], check["status"]) == (reason, "fail")
+    assert torn in check["detail"]
 
 
-def test_worker_malformed_package_is_named_refusal(tmp_path, monkeypatch):
-    root = tmp_path / "plastics-root"
-    strap = root / "plastics" / "strap"
-    strap.mkdir(parents=True)
-    (strap / "property_package.py").write_text("def (\n", encoding="utf-8")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
+@_TORN_FILES
+def test_worker_names_a_malformed_package_file(tmp_path, monkeypatch, filename, reason):
+    torn = _package_with_a_torn_file(tmp_path, monkeypatch, filename)
     result = tea_worker.run({"target_plastic": "LDPE"})
-    assert result["success"] is False
-    assert result["error_type"] == "property_package_unreadable"
-    assert str(strap / "property_package.py") in result["error"]
+    assert (result["success"], result["error_type"]) == (False, reason)
+    assert torn in result["error"]
 
 
 def test_cited_package_hashes_seal_the_files_the_table_cites(tmp_path):
@@ -2916,51 +2256,6 @@ STRAP_chemicals_outline = bst.ChemicalsOutline([
     assert payload["can_cite_as_validated_process"] is False
 
 
-@pytest.mark.parametrize(
-    "filename",
-    ("dissolution_steps.py", "precipitation_steps.py"),
-)
-def test_doctor_malformed_cited_step_is_named_fail(
-    tmp_path, monkeypatch, filename,
-):
-    root = tmp_path / "plastics-root"
-    write_pe_package(root)
-    strap = root / "plastics" / "strap"
-    (strap / filename).write_text("def (\n", encoding="utf-8")
-    (strap / "process_model.py").write_text("# stub\n", encoding="utf-8")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
-    monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)
-    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
-    report = tea.live_environment_report()
-    assert report["reason"] == "cited_package_unreadable"
-    assert report["check_status"] == "fail"
-    assert str(strap / filename) in (report["why_unavailable"] or "")
-    assert "Traceback" not in (report["why_unavailable"] or "")
-    doctor = doctor_report(tmp_path, model_alias="muse-spark")
-    check = next(c for c in doctor["checks"] if c["name"] == "Live TEA")
-    assert check["status"] == "fail"
-    assert check["reason"] == "cited_package_unreadable"
-    assert str(strap / filename) in (check["detail"] or "")
-
-
-@pytest.mark.parametrize(
-    "filename",
-    ("dissolution_steps.py", "precipitation_steps.py"),
-)
-def test_worker_malformed_cited_step_is_named_refusal(
-    tmp_path, monkeypatch, filename,
-):
-    root = tmp_path / "plastics-root"
-    write_pe_package(root)
-    strap = root / "plastics" / "strap"
-    (strap / filename).write_text("def (\n", encoding="utf-8")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
-    result = tea_worker.run({"target_plastic": "LDPE"})
-    assert result["success"] is False
-    assert result["error_type"] == "cited_package_unreadable"
-    assert str(strap / filename) in result["error"]
-
-
 def test_live_engine_status_parses_cited_steps_before_ready(tea_engine):
     steps = tea_engine.plastics / "plastics" / "strap" / "dissolution_steps.py"
     steps.write_text("def (\n", encoding="utf-8")
@@ -3052,35 +2347,6 @@ def test_group_meeting_interpreter_is_not_ready(tea_engine, monkeypatch):
     assert str(resolved.get("python") or "").startswith("3.11")
 
 
-def test_unreadable_cited_source_is_named_not_traceback(tmp_path, monkeypatch):
-    root = tmp_path / "plastics-root"
-    write_pe_package(root)
-    strap = root / "plastics" / "strap"
-    (strap / "process_model.py").write_text("# stub\n", encoding="utf-8")
-    target = strap / "dissolution_steps.py"
-    original = Path.read_bytes
-
-    def boom(self):
-        if Path(self).resolve() == target.resolve():
-            raise PermissionError("injected")
-        return original(self)
-
-    monkeypatch.setattr(Path, "read_bytes", boom)
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
-    monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)
-    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
-    report = tea.live_environment_report()
-    assert report["reason"] == "cited_package_unreadable"
-    assert report["check_status"] == "fail"
-    assert str(target) in (report["why_unavailable"] or "")
-    assert "Traceback" not in (report["why_unavailable"] or "")
-    result = tea_worker.run({"target_plastic": "LDPE"})
-    assert result["success"] is False
-    assert result["error_type"] == "cited_package_unreadable"
-    assert str(target) in result["error"]
-    assert "Traceback" not in result["error"]
-
-
 def _unreadable(monkeypatch, path: Path) -> None:
     """Reading this one file fails, as it does without permission."""
     original, blocked = Path.read_bytes, path.resolve()
@@ -3091,6 +2357,21 @@ def _unreadable(monkeypatch, path: Path) -> None:
         return original(self)
 
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def test_unreadable_cited_source_is_named_not_traceback(tmp_path, monkeypatch):
+    write_pe_package(tmp_path, process_model=standin_tea.PROCESS_MODEL)
+    target = tmp_path / "plastics" / "strap" / "dissolution_steps.py"
+    _unreadable(monkeypatch, target)
+    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
+    monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)
+    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
+    report = tea.live_environment_report()
+    assert (report["reason"], report["check_status"]) == ("cited_package_unreadable", "fail")
+    result = tea_worker.run({"target_plastic": "LDPE"})
+    assert (result["success"], result["error_type"]) == (False, "cited_package_unreadable")
+    for text in (report["why_unavailable"], result["error"]):
+        assert str(target) in text and "Traceback" not in text
 
 
 def test_an_unreadable_cited_source_stops_readiness(tea_engine, monkeypatch):
@@ -3122,7 +2403,7 @@ def test_unreadable_worker_source_is_named_parent_and_public(monkeypatch):
     report = tea.live_environment_report()
     assert report["reason"] == "worker_source_unreadable"
     assert report["check_status"] == "fail"
-    run = tea._live(_record_by_label("ldpe-route-c1")["config"], 30)
+    run = tea._live(stored_plant()["config"], 30)
     assert (run["success"], run["error_type"]) == (False, "worker_source_unreadable")
     raw = tea.evaluate_tea_lca_scenarios(
         [{
@@ -3152,14 +2433,7 @@ def test_unreadable_worker_source_is_named_parent_and_public(monkeypatch):
 
 def test_loaded_worker_source_read_failure_is_named(monkeypatch):
     worker = Path(tea_worker.__file__).resolve()
-    original = Path.read_bytes
-
-    def boom(self):
-        if Path(self).resolve() == worker:
-            raise PermissionError("injected")
-        return original(self)
-
-    monkeypatch.setattr(Path, "read_bytes", boom)
+    _unreadable(monkeypatch, worker)
     provenance, error_type, error = tea_worker._verify_loaded_live_provenance({
         "runtime_versions": {
             name: "0" for name in tea_worker._LIVE_RUNTIME_MODULES
@@ -3190,19 +2464,8 @@ _TRIPLE = ["LDPE", "PP", "PS"]
 _PAIR = ["LDPE", "PP"]
 
 
-def _record_by_label(label: str) -> dict:
-    return next(
-        record for record in tea._records()
-        if str(record.get("label") or "").casefold() == label
-    )
-
-
 def _admitted_ldpe_trio():
-    return (
-        _record_by_label("ldpe-dissolution-low"),
-        _record_by_label("ldpe-route-c1"),
-        _record_by_label("ldpe-dissolution-high"),
-    )
+    return (stored_plant("ldpe-dissolution-low"), stored_plant(), stored_plant("ldpe-dissolution-high"))
 
 
 def test_registry_stays_two_public_tea_names():
@@ -3217,15 +2480,7 @@ def test_registry_stays_two_public_tea_names():
 
 def test_shortlist_of_three_without_held_names_the_nine():
     low, mid, high = _admitted_ldpe_trio()
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(
-            _item_from_record(low),
-            _item_from_record(mid),
-            _item_from_record(high),
-        ),
-        engine_mode="auto",
-    ))
+    payload = ask("evaluate", screening_shortlist=shortlist_of(item_of(low), item_of(mid), item_of(high)))
     assert payload.get("error_code") == "screening_basis_incomplete"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert payload.get("error_code") != "tool_not_wired"
@@ -3236,19 +2491,14 @@ def test_shortlist_of_three_without_held_names_the_nine():
 def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(tea_engine):
     low, mid, high = _admitted_ldpe_trio()
     tea_engine.run = _no_result()
-    held = _held_from_record(mid)
-    miss = _item_from_record(mid, dissolution_temperature_c=999.0)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(
-            _item_from_record(low, thermo_rank=3),
-            _item_from_record(mid, thermo_rank=2),
-            miss,
-        ),
+    held = held_of(mid)
+    miss = item_of(mid, dissolution_temperature_c=999.0)
+    payload = ask(
+        "evaluate",
+        screening_shortlist=shortlist_of(item_of(low, thermo_rank=3), item_of(mid, thermo_rank=2), miss),
         held_process_basis=held,
-        engine_mode="auto",
         confirm_live_tea=True,
-    ))
+    )
     rows = list(payload.get("comparison_rows") or payload.get("failures") or [])
     assert len(rows) == 3
     assert payload.get("error_code") != "tool_not_wired"
@@ -3272,15 +2522,10 @@ def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(tea_engine):
 
 def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(tea_engine):
     low, mid, high = _admitted_ldpe_trio()
-    miss_a = _item_from_record(mid, dissolution_temperature_c=998.0, thermo_rank=1)
-    miss_b = _item_from_record(high, dissolution_temperature_c=999.0, thermo_rank=2)
-    hit = _item_from_record(low, thermo_rank=3)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(miss_a, miss_b, hit),
-        held_process_basis=_held_from_record(mid),
-        engine_mode="auto",
-    ))
+    miss_a = item_of(mid, dissolution_temperature_c=998.0, thermo_rank=1)
+    miss_b = item_of(high, dissolution_temperature_c=999.0, thermo_rank=2)
+    hit = item_of(low, thermo_rank=3)
+    payload = ask("evaluate", screening_shortlist=shortlist_of(miss_a, miss_b, hit), held_process_basis=held_of(mid))
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert payload.get("engine_mode") == "auto"
     assert payload.get("n_live") == 2
@@ -3290,101 +2535,69 @@ def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(tea_engine):
     assert payload.get("per_stage_per_ordering") is True
     assert payload.get("tool_name") == "evaluate_process"
     assert tea_engine.sent == []
-    omitted = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(miss_a, miss_b, hit),
-        held_process_basis=_held_from_record(mid),
-        engine_mode="auto",
+    omitted = ask(
+        "evaluate",
+        screening_shortlist=shortlist_of(miss_a, miss_b, hit),
+        held_process_basis=held_of(mid),
         confirm_live_tea=False,
-    ))
+    )
     assert omitted.get("error_code") == "live_tea_cost_confirmation_required"
     assert omitted.get("n_live") == 2
     assert tea_engine.sent == []
 
 
 def test_confirm_live_tea_runs_children_one_at_a_time(tea_engine):
-    _mid = _record_by_label("ldpe-route-c1")
+    _mid = stored_plant()
     order = []
 
     def planted(config, timeout_seconds):
         order.append(config.get("dissolution_temperature_c"))
-        return {
-            "success": False,
-            "error": "planted live miss",
-            "error_type": "planted_live",
-            "config": config,
-        }
+        return {"success": False, "error": "planted live miss", "error_type": "planted_live", "config": config}
 
     tea_engine.run = planted
     items = [
-        _item_from_record(_mid, dissolution_temperature_c=997.0, thermo_rank=1),
-        _item_from_record(_mid, dissolution_temperature_c=998.0, thermo_rank=2),
-        _item_from_record(_mid, dissolution_temperature_c=999.0, thermo_rank=3),
+        item_of(_mid, dissolution_temperature_c=997.0, thermo_rank=1),
+        item_of(_mid, dissolution_temperature_c=998.0, thermo_rank=2),
+        item_of(_mid, dissolution_temperature_c=999.0, thermo_rank=3),
     ]
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(*items),
-        held_process_basis=_held_from_record(_mid),
-        engine_mode="auto",
-        confirm_live_tea=True,
-    ))
+    payload = ask(
+        "evaluate", screening_shortlist=shortlist_of(*items), held_process_basis=held_of(_mid), confirm_live_tea=True
+    )
     assert order == [997.0, 998.0, 999.0]
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
-    assert payload.get("error_code") == "no_simulation_result" or payload.get(
-        "failed"
-    ) == 3
+    assert payload.get("error_code") == "no_simulation_result" or payload.get("failed") == 3
 
 
 def test_confirm_live_tea_on_process_configs_quotes_live_without_starting(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
-    twelve = _public_from_record(record)
-    quoted = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=twelve,
-        engine_mode="live",
-        confirm_live_tea=False,
-    ))
+    record = stored_plant()
+    twelve = plant_of(record)
+    quoted = ask("evaluate", process_config=twelve, engine_mode="live", confirm_live_tea=False)
     assert quoted.get("error_code") == "live_tea_cost_confirmation_required"
     assert quoted.get("engine_mode") == "live"
     assert quoted.get("n_live") == 1
     assert quoted.get("n_cache") == 0
     assert quoted.get("per_stage_per_ordering") is True
     assert tea_engine.sent == []
-    omitted = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=twelve,
-        engine_mode="live",
-    ))
+    omitted = ask("evaluate", process_config=twelve, engine_mode="live")
     assert omitted.get("error_code") == "live_tea_cost_confirmation_required"
     assert omitted.get("engine_mode") == "live"
     assert tea_engine.sent == []
-    cache_path = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=twelve,
-        engine_mode="auto",
-        confirm_live_tea=True,
-    ))
+    cache_path = ask("evaluate", process_config=twelve, confirm_live_tea=True)
     assert cache_path.get("success") is True
     assert cache_path.get("error_code") != "live_tea_cost_confirmation_required"
     assert cache_path.get("error_code") != "not_applicable_in_mode"
 
 
 def test_confirm_live_tea_false_on_empty_scenarios_is_not_inapplicable():
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [], confirm_live_tea=False,
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([], confirm_live_tea=False))
     assert payload.get("success") is False
     assert payload.get("error_code") == "missing_scenarios"  # B09-R4: the code, not only "not X"
     assert payload.get("inapplicable_fields") != ["confirm_live_tea"]
 
 
 def test_scenarios_live_without_confirm_quotes_and_starts_no_child(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)],
-        engine_mode="live",
-        confirm_live_tea=False,
-    ))
+    record = stored_plant()
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)], engine_mode="live", confirm_live_tea=False))
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert payload.get("engine_mode") == "live"
     assert payload.get("n_live") == 1
@@ -3394,26 +2607,17 @@ def test_scenarios_live_without_confirm_quotes_and_starts_no_child(tea_engine):
 
 
 def test_scenarios_confirm_live_tea_runs_children_one_at_a_time(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
+    record = stored_plant()
     order = []
 
     def planted(config, timeout_seconds=None, **_kwargs):
         order.append(config.get("dissolution_temperature_c"))
-        return {
-            "success": False,
-            "error": "planted live miss",
-            "error_type": "planted_live",
-            "config": config,
-        }
+        return {"success": False, "error": "planted live miss", "error_type": "planted_live", "config": config}
 
     tea_engine.run = planted
-    first = _public_from_record(record, dissolution_temperature_c=997.0)
-    second = _public_from_record(record, dissolution_temperature_c=998.0)
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [first, second],
-        engine_mode="live",
-        confirm_live_tea=True,
-    ))
+    first = plant_of(record, dissolution_temperature_c=997.0)
+    second = plant_of(record, dissolution_temperature_c=998.0)
+    payload = data_of(tea.evaluate_tea_lca_scenarios([first, second], engine_mode="live", confirm_live_tea=True))
     assert order == [997.0, 998.0]
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
 
@@ -3437,16 +2641,13 @@ def test_stored_route_confirm_live_tea_proceeds_without_a_real_child(tea_engine)
 
 
 def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
+    record = stored_plant()
     baseline_price = float(record["config"]["solvent_price"])
     requested = [0.5, 1.5]
     expected_values = list(dict.fromkeys([baseline_price, *requested]))
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        values=requested,
-        engine_mode="live",
-    ))
+    payload = data_of(
+        tea.analyze_tea_sensitivity(plant_of(record), parameter="solvent_price", values=requested, engine_mode="live")
+    )
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert payload.get("engine_mode") == "live"
     assert payload.get("n_live") == len(expected_values)
@@ -3454,20 +2655,18 @@ def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(tea_engine)
     assert payload.get("error_code") != "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") != ["confirm_live_tea"]
     assert tea_engine.sent == []
-    accepted = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        values=requested,
-        engine_mode="live",
-        confirm_live_tea=False,
-    ))
+    accepted = data_of(
+        tea.analyze_tea_sensitivity(
+            plant_of(record), parameter="solvent_price", values=requested, engine_mode="live", confirm_live_tea=False
+        )
+    )
     assert accepted.get("error_code") == "live_tea_cost_confirmation_required"
     assert accepted.get("inapplicable_fields") != ["confirm_live_tea"]
     assert tea_engine.sent == []
 
 
 def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
+    record = stored_plant()
     baseline_price = float(record["config"]["solvent_price"])
     requested = [0.5, 1.5]
     expected_values = list(dict.fromkeys([baseline_price, *requested]))
@@ -3475,60 +2674,34 @@ def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(tea_engine):
 
     def planted(config, timeout_seconds=None, **_kwargs):
         order.append(config.get("solvent_price"))
-        return {
-            "success": False,
-            "error": "planted live miss",
-            "error_type": "planted_live",
-            "config": config,
-        }
+        return {"success": False, "error": "planted live miss", "error_type": "planted_live", "config": config}
 
     tea_engine.run = planted
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        values=requested,
-        engine_mode="live",
-        confirm_live_tea=True,
-    ))
+    payload = data_of(
+        tea.analyze_tea_sensitivity(
+            plant_of(record), parameter="solvent_price", values=requested, engine_mode="live", confirm_live_tea=True
+        )
+    )
     assert order == expected_values
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
 
 
-def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement():
+def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement(session):
     low, mid, high = _admitted_ldpe_trio()
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_process(
-            mode="evaluate",
-            screening_shortlist=_shortlist(
-                _item_from_record(high, thermo_rank=1),
-                _item_from_record(low, thermo_rank=2),
-                _item_from_record(mid, thermo_rank=3),
-            ),
-            held_process_basis=_held_from_record(mid),
-            engine_mode="auto",
-        ))
-        assert first.get("success") is True
-        assert [row.get("original_thermo_rank") for row in first["comparison_rows"]] == [
-            1, 2, 3,
-        ]
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        payload = _data(tea.rank_landscape(
-            source="process_rows",
-            operation="pareto_dominance",
-            handle=handle,
-        ))
-        sorted_payload = _data(tea.rank_landscape(
-            source="process_rows",
-            operation="sort",
-            objective="msp_usd_per_kg",
-            handle=handle,
-        ))
+    first = ask(
+        "evaluate",
+        screening_shortlist=shortlist_of(
+            item_of(high, thermo_rank=1), item_of(low, thermo_rank=2), item_of(mid, thermo_rank=3)
+        ),
+        held_process_basis=held_of(mid),
+    )
+    assert first.get("success") is True
+    assert [row.get("original_thermo_rank") for row in first["comparison_rows"]] == [1, 2, 3]
+    handle = store_rows(session, first)
+    payload = data_of(tea.rank_landscape(source="process_rows", operation="pareto_dominance", handle=handle))
+    sorted_payload = data_of(
+        tea.rank_landscape(source="process_rows", operation="sort", objective="msp_usd_per_kg", handle=handle)
+    )
     assert payload.get("success") is True
     points = payload["landscape_points"]
     frontier = payload["frontier_points"]
@@ -3541,9 +2714,7 @@ def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement():
     assert thermo_best["rank"] != 1
     assert thermo_best["thermo_econ_rank_disagreement"] is True
     for point in points:
-        assert point["thermo_econ_rank_disagreement"] is (
-            point["original_thermo_rank"] != point["rank"]
-        )
+        assert point["thermo_econ_rank_disagreement"] is (point["original_thermo_rank"] != point["rank"])
     cheap = min(points, key=lambda point: float(point["msp_usd_per_kg"]))
     assert cheap["rank"] == 1
     assert cheap["original_thermo_rank"] == 2
@@ -3552,50 +2723,27 @@ def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement():
     assert sort_points[0]["msp_usd_per_kg"] <= sort_points[1]["msp_usd_per_kg"]
 
 
-def test_missing_thermo_rank_is_null_and_cannot_claim_disagreement():
+def test_missing_thermo_rank_is_null_and_cannot_claim_disagreement(session):
     low, mid, _high = _admitted_ldpe_trio()
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_process(
-            mode="evaluate",
-            screening_shortlist=_shortlist(
-                _item_from_record(low),
-                _item_from_record(mid),
-            ),
-            held_process_basis=_held_from_record(mid),
-            engine_mode="auto",
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        payload = _data(tea.rank_landscape(
-            source="process_rows",
-            operation="sort",
-            handle=handle,
-        ))
+    first = ask(
+        "evaluate", screening_shortlist=shortlist_of(item_of(low), item_of(mid)), held_process_basis=held_of(mid)
+    )
+    handle = store_rows(session, first)
+    payload = data_of(tea.rank_landscape(source="process_rows", operation="sort", handle=handle))
     points = payload["landscape_points"]
     assert all(point.get("original_thermo_rank") is None for point in points)
     assert all(point.get("thermo_econ_rank_disagreement") is False for point in points)
 
 
-def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch):
+def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch, session):
     def forbidden(*args, **kwargs):
         raise AssertionError("planner must not start TEA")
 
     patch_everywhere(monkeypatch, tea, "evaluate_process", forbidden)
     patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", forbidden)
-    session = new_session()
-    with bind_tool_session(session):
-        out = dispatch(
-            _PLAN,
-            feed_polymers=_TRIPLE,
-            breadth=5,
-        )
-        stored = load_handle(session, out["handle"])
-        exact = stored["exact"]
+    out = dispatch(_PLAN, feed_polymers=_TRIPLE, breadth=5)
+    stored = load_handle(session, out["handle"])
+    exact = stored["exact"]
     shortlists = exact.get("stage1_shortlists")
     assert isinstance(shortlists, list)
     assert shortlists
@@ -3616,11 +2764,7 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch):
         if not steps:
             continue
         step = steps[0]
-        published.add((
-            step.get("dissolved_polymer"),
-            step.get("solvent"),
-            step.get("temperature_c"),
-        ))
+        published.add((step.get("dissolved_polymer"), step.get("solvent"), step.get("temperature_c")))
     assert max_keep > 1
     visible = out.get("data") or {}
     assert "stage1_shortlists" in visible
@@ -3628,109 +2772,93 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch):
     assert exact.get("top_k_sequences")
 
 
-def test_residue_polymer_that_is_not_a_first_stage_is_residue_was_costed():
-    record = _record_by_label("ldpe-route-c1")
-    session = new_session()
-    with bind_tool_session(session):
-        planned = dispatch(_PLAN, feed_polymers=_PAIR, breadth=5)
-        handle = planned["handle"]
-        exact = load_handle(session, handle)["exact"]
-        residue = exact["final_residue"]
-        first = {
-            (item.get("target_polymer"), item.get("solvent"), item.get("dissolution_temperature_c"))
-            for block in exact.get("stage1_shortlists") or []
-            for item in (block.get("items") or [])
-        }
-        payload = _data(tea.evaluate_process(
-            mode="evaluate",
-            screening_shortlist={
-                "source": "plan_multistage_separation",
-                "handle": handle,
-                "items": [{
+def test_residue_polymer_that_is_not_a_first_stage_is_residue_was_costed(session):
+    record = stored_plant()
+    planned = dispatch(_PLAN, feed_polymers=_PAIR, breadth=5)
+    handle = planned["handle"]
+    exact = load_handle(session, handle)["exact"]
+    residue = exact["final_residue"]
+    first = {
+        (item.get("target_polymer"), item.get("solvent"), item.get("dissolution_temperature_c"))
+        for block in exact.get("stage1_shortlists") or []
+        for item in (block.get("items") or [])
+    }
+    payload = ask(
+        "evaluate",
+        screening_shortlist={
+            "source": "plan_multistage_separation",
+            "handle": handle,
+            "items": [
+                {
                     "target_polymer": residue,
                     "solvent": record["config"]["solvent"],
-                    "dissolution_temperature_c": record["config"][
-                        "dissolution_temperature_c"
-                    ],
+                    "dissolution_temperature_c": record["config"]["dissolution_temperature_c"],
                     "thermo_rank": 1,
-                }],
-            },
-            held_process_basis=_held_from_record(record),
-            engine_mode="auto",
-        ))
-    assert (residue, record["config"]["solvent"], record["config"][
-        "dissolution_temperature_c"
-    ]) not in first
+                }
+            ],
+        },
+        held_process_basis=held_of(record),
+    )
+    assert (residue, record["config"]["solvent"], record["config"]["dissolution_temperature_c"]) not in first
     assert payload.get("error_code") == "residue_was_costed"
     assert payload.get("polymer") == residue
     assert payload.get("final_residue") == residue
     assert "comparison_rows" not in payload
 
 
-def test_later_stage_identity_at_feed_basis_refuses():
-    record = _record_by_label("ldpe-route-c1")
-    session = new_session()
-    with bind_tool_session(session):
-        planned = dispatch(_PLAN, feed_polymers=_TRIPLE, breadth=1)
-        handle = planned["handle"]
-        exact = load_handle(session, handle)["exact"]
-        residue = tea_schema._key(exact.get("final_residue"))
-        first = set()
-        for block in exact.get("stage1_shortlists") or []:
-            for item in block.get("items") or []:
-                first.add((
-                    item.get("target_polymer"),
-                    item.get("solvent"),
-                    item.get("dissolution_temperature_c"),
-                ))
-        later_item = None
-        for route in exact.get("top_k_sequences") or []:
-            for step in (route.get("steps") or [])[1:]:
-                ident = (
-                    step.get("dissolved_polymer"),
-                    step.get("solvent"),
-                    step.get("temperature_c"),
-                )
-                if ident in first:
-                    continue
-                if tea_schema._key(ident[0]) == residue:
-                    continue
-                later_item = ident
-                break
-            if later_item:
-                break
-        assert later_item is not None
-        payload = _data(tea.evaluate_process(
-            mode="evaluate",
-            screening_shortlist={
-                "source": "plan_multistage_separation",
-                "handle": handle,
-                "items": [{
+def test_later_stage_identity_at_feed_basis_refuses(session):
+    record = stored_plant()
+    planned = dispatch(_PLAN, feed_polymers=_TRIPLE, breadth=1)
+    handle = planned["handle"]
+    exact = load_handle(session, handle)["exact"]
+    residue = tea_schema._key(exact.get("final_residue"))
+    first = set()
+    for block in exact.get("stage1_shortlists") or []:
+        for item in block.get("items") or []:
+            first.add((item.get("target_polymer"), item.get("solvent"), item.get("dissolution_temperature_c")))
+    later_item = None
+    for route in exact.get("top_k_sequences") or []:
+        for step in (route.get("steps") or [])[1:]:
+            ident = (step.get("dissolved_polymer"), step.get("solvent"), step.get("temperature_c"))
+            if ident in first:
+                continue
+            if tea_schema._key(ident[0]) == residue:
+                continue
+            later_item = ident
+            break
+        if later_item:
+            break
+    assert later_item is not None
+    payload = ask(
+        "evaluate",
+        screening_shortlist={
+            "source": "plan_multistage_separation",
+            "handle": handle,
+            "items": [
+                {
                     "target_polymer": later_item[0],
                     "solvent": later_item[1],
                     "dissolution_temperature_c": later_item[2],
                     "thermo_rank": 1,
-                }],
-            },
-            held_process_basis=_held_from_record(record),
-            engine_mode="auto",
-        ))
+                }
+            ],
+        },
+        held_process_basis=held_of(record),
+    )
     assert payload.get("error_code") == "stage_basis_not_derived"
     assert payload.get("named_blocker") == "incomplete_stage_basis_grid"
     assert "comparison_rows" not in payload
 
 
 def test_unadmitted_rows_quote_nothing_until_live_is_confirmed():
-    mid = _record_by_label("ldpe-route-c1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        screening_shortlist=_shortlist(
-            _item_from_record(mid, dissolution_temperature_c=999.0, thermo_rank=1),
-            _item_from_record(mid, dissolution_temperature_c=998.0, thermo_rank=2),
+    mid = stored_plant()
+    payload = ask("evaluate",
+        screening_shortlist=shortlist_of(
+            item_of(mid, dissolution_temperature_c=999.0, thermo_rank=1),
+            item_of(mid, dissolution_temperature_c=998.0, thermo_rank=2),
         ),
-        held_process_basis=_held_from_record(mid),
-        engine_mode="auto",
-    ))
+        held_process_basis=held_of(mid),
+    )
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert (payload.get("n_live"), payload.get("n_cache")) == (2, 0)
     assert "msp_usd_per_kg" not in json.dumps(payload)
@@ -3919,65 +3047,23 @@ def test_a4_cf_solvent_key_set_is_identity_unchanged():
 
 
 # --- from test_nonfinite_served_tea.py: Refuse a non-finite served TEA metric instead of success-with-null.
-def _plant_success_with_null_msp(
-    monkeypatch,
-    *,
-    error=None,
-    poison=None,
-    msp=None,
-):
-    """The stored result comes back a success with this MSP, before _run refuses non-finite metrics."""
+_CASHFLOW = "RuntimeError: nan encountered in cashflow array"
+
+
+def _spoil_stored(monkeypatch, errors: dict, metric: str = "msp_usd_per_kg", value=None) -> None:
+    """The stored plants of these polymers are read back as a success without a finite number for the metric, beside the
+    error text given for the polymer, if any."""
     real_result = tea._cached_result
+    block = "lca" if metric == "gwp_kg_co2e_per_kg" else "tea"
 
     def planted(config):
-        result = real_result(config)
-        if poison is not None and not poison(config, result):
-            return result
-        planted_result = dict(result)
-        tea_block = dict(result.get("tea") or {})
-        tea_block["msp_usd_per_kg"] = msp
-        planted_result["tea"] = tea_block
-        planted_result["success"] = True
-        planted_result.pop("error", None)
-        planted_result.pop("error_type", None)
-        planted_result.pop("nonfinite_served_metrics", None)
-        planted_result.pop("underlying_errors", None)
-        if error is not None:
-            planted_result["error"] = error
-        return planted_result
+        result, polymer = real_result(config), config["target_plastic"]
+        if polymer in errors:
+            result = {**result, block: {**result[block], metric: value}}
+            result.update({"error": errors[polymer]} if errors[polymer] else {})
+        return result
 
     patch_everywhere(monkeypatch, tea, "_cached_result", planted)
-
-
-def _plant_success_with_null_gwp(monkeypatch, *, poison=None):
-    real_run = tea._run
-
-    def planted(config, engine_mode, timeout_seconds):
-        result = copy.deepcopy(real_run(config, engine_mode, timeout_seconds))
-        if poison is not None and not poison(config, result):
-            return result
-        planted_result = dict(result)
-        lca_block = dict(result.get("lca") or {})
-        lca_block["gwp_kg_co2e_per_kg"] = None
-        planted_result["lca"] = lca_block
-        planted_result["success"] = True
-        planted_result.pop("error", None)
-        planted_result.pop("error_type", None)
-        planted_result.pop("nonfinite_served_metrics", None)
-        planted_result.pop("underlying_errors", None)
-        return planted_result
-
-    patch_everywhere(monkeypatch, tea, "_run", planted)
-
-
-def _two_c1_records():
-    c1 = _record_with_energy("C1")
-    sibling = next(
-        item for item in tea._records()
-        if str(item["config"].get("energy_case") or "").upper() == "C1"
-        and item["config"]["target_plastic"] != c1["config"]["target_plastic"]
-    )
-    return c1, sibling
 
 
 def test_served_tea_value_keeps_cashflow_runtime_error():
@@ -3985,13 +3071,9 @@ def test_served_tea_value_keeps_cashflow_runtime_error():
         raise RuntimeError("nan encountered in cashflow array")
 
     value, exc_name, context = tea_worker._served_tea_value(boom)
-    assert value is None
-    assert exc_name == "RuntimeError"
+    assert (value, exc_name) == (None, "RuntimeError")
     assert "nan encountered in cashflow array" in context
-    refusal = tea_worker._nonfinite_served_tea_refusal(
-        ["msp_usd_per_kg"],
-        [f"{exc_name}: {context}"],
-    )
+    refusal = tea_worker._nonfinite_served_tea_refusal(["msp_usd_per_kg"], [f"{exc_name}: {context}"])
     assert refusal["error_type"] == "tea_cashflow_undefined"
     assert "nan encountered in cashflow array" in refusal["error"]
     assert refusal["nonfinite_served_metrics"] == ["msp_usd_per_kg"]
@@ -4037,106 +3119,40 @@ def test_a_missing_capital_or_operating_cost_is_named_not_an_undefined_cashflow(
 
 
 def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
-    missing = tea_results._coerce_nonfinite_served_tea({
-        "success": True,
-        "tea": {
-            "msp_usd_per_kg": None,
-            "tci_usd": 1.0,
-            "aoc_usd_per_yr": 1.0,
-        },
-        "config": {"target_plastic_percent": 55.0},
-    })
-    assert missing["success"] is False
-    assert missing["error_type"] == "no_finite_msp"
-    assert missing["nonfinite_served_metrics"] == ["msp_usd_per_kg"]
+    def coerced(mass_percent=55.0, gwp=None, **tea_block):
+        result = {"success": True, "tea": {"msp_usd_per_kg": 1.2, "tci_usd": 3.0, "aoc_usd_per_yr": 4.0, **tea_block},
+                  "lca": {"gwp_kg_co2e_per_kg": gwp}, "config": {"target_plastic_percent": mass_percent}}
+        after_tea = tea_results._coerce_nonfinite_served_tea(result)
+        return after_tea, tea_results._coerce_nonfinite_served_gwp(after_tea)
 
-    cashflow = tea_results._coerce_nonfinite_served_tea({
-        "success": True,
-        "error": "RuntimeError: nan encountered in cashflow array",
-        "tea": {
-            "msp_usd_per_kg": None,
-            "tci_usd": None,
-            "aoc_usd_per_yr": None,
-        },
-        "config": {"target_plastic_percent": 55.0},
-    })
-    assert cashflow["success"] is False
-    assert cashflow["error_type"] == "tea_cashflow_undefined"
-    assert "nan encountered in cashflow array" in cashflow["error"]
-
-    finite_at_hundred = tea_results._coerce_nonfinite_served_tea({
-        "success": True,
-        "tea": {
-            "msp_usd_per_kg": 1.2,
-            "tci_usd": 3.0,
-            "aoc_usd_per_yr": 4.0,
-        },
-        "config": {"target_plastic_percent": 100.0},
-    })
-    assert finite_at_hundred["success"] is True
+    for answer in coerced(msp_usd_per_kg=None):  # the missing price is named first, and then the GWP is not looked at
+        assert (answer["success"], answer["error_type"]) == (False, "no_finite_msp")
+        assert answer["nonfinite_served_metrics"] == ["msp_usd_per_kg"]
+    finite, without_gwp = coerced(mass_percent=100.0)
+    assert finite["success"] is True
+    assert (without_gwp["success"], without_gwp["error_type"]) == (False, "no_finite_gwp")
+    assert without_gwp["nonfinite_served_metrics"] == ["gwp_kg_co2e_per_kg"]
     already = {"success": False, "error_type": "timeout"}
     assert tea_results._coerce_nonfinite_served_tea(already) is already
     assert tea_results._coerce_nonfinite_served_gwp(already) is already
 
-    gwp_missing = tea_results._coerce_nonfinite_served_gwp({
-        "success": True,
-        "tea": {
-            "msp_usd_per_kg": 1.2,
-            "tci_usd": 3.0,
-            "aoc_usd_per_yr": 4.0,
-        },
-        "lca": {"gwp_kg_co2e_per_kg": None},
-    })
-    assert gwp_missing["success"] is False
-    assert gwp_missing["error_type"] == "no_finite_gwp"
-    assert gwp_missing["nonfinite_served_metrics"] == ["gwp_kg_co2e_per_kg"]
 
-    tea_first = tea_results._coerce_nonfinite_served_gwp(
-        tea_results._coerce_nonfinite_served_tea({
-            "success": True,
-            "tea": {
-                "msp_usd_per_kg": None,
-                "tci_usd": 1.0,
-                "aoc_usd_per_yr": 1.0,
-            },
-            "lca": {"gwp_kg_co2e_per_kg": None},
-        })
-    )
-    assert tea_first["error_type"] == "no_finite_msp"
-
-
-def test_all_fail_error_code_promotes_only_homogeneous_classified():
-    assert tea_results._all_fail_error_code(
-        [{"error_type": "tea_cashflow_undefined"}]
-    ) == "tea_cashflow_undefined"
-    assert tea_results._all_fail_error_code(
-        [{"error_type": "no_finite_msp"}]
-    ) == "no_finite_msp"
-    assert tea_results._all_fail_error_code(
-        [{"error_type": "no_finite_gwp"}]
-    ) == "no_finite_gwp"
-    assert tea_results._all_fail_error_code(
-        [{"error_type": "priced_solvent_unmodellable"}]
-    ) == "priced_solvent_unmodellable"
-    assert tea_results._all_fail_error_code(
-        [{"error_type": "timeout"}]
-    ) == "no_simulation_result"
-    assert tea_results._all_fail_error_code([
-        {"error_type": "no_finite_msp"},
-        {"error_type": "tea_cashflow_undefined"},
-    ]) == "no_simulation_result"
-    assert tea_results._all_fail_error_code(
-        [{"error_type": ""}]
-    ) == "no_simulation_result"
+@pytest.mark.parametrize("failures, code", [
+    (["tea_cashflow_undefined"], "tea_cashflow_undefined"),
+    (["no_finite_msp"], "no_finite_msp"),
+    (["no_finite_gwp"], "no_finite_gwp"),
+    (["priced_solvent_unmodellable"], "priced_solvent_unmodellable"),
+    (["timeout"], "no_simulation_result"),
+    ([""], "no_simulation_result"),
+    (["no_finite_msp", "tea_cashflow_undefined"], "no_simulation_result"),
+])
+def test_all_fail_error_code_promotes_only_homogeneous_classified(failures, code):
+    assert tea_results._all_fail_error_code([{"error_type": kind} for kind in failures]) == code
 
 
 def test_complete_twelve_cache_still_serves_finite_msp():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = ask("evaluate", process_config=plant_of(record))
     assert payload.get("success") is True
     row = (payload.get("comparison_rows") or [None])[0]
     assert row is not None
@@ -4145,176 +3161,38 @@ def test_complete_twelve_cache_still_serves_finite_msp():
     assert math.isfinite(float(row["aoc_usd_per_yr"]))
 
 
-def test_evaluate_injected_null_msp_is_typed_not_typeerror(monkeypatch):
-    record = _record_with_energy("C1")
-    _plant_success_with_null_msp(
-        monkeypatch,
-        error="RuntimeError: nan encountered in cashflow array",
-    )
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "tea_cashflow_undefined"
-    assert payload.get("error_code") != "no_simulation_result"
-    failures = payload.get("failures") or []
-    assert failures
-    assert failures[0].get("error_type") == "tea_cashflow_undefined"
-    assert "nan encountered in cashflow array" in str(failures[0].get("error") or "")
-    assert failures[0].get("nonfinite_served_metrics") == ["msp_usd_per_kg"]
+@pytest.mark.parametrize("metric, value, error, code", [
+    ("msp_usd_per_kg", None, _CASHFLOW, "tea_cashflow_undefined"),
+    ("msp_usd_per_kg", None, None, "no_finite_msp"),
+    ("msp_usd_per_kg", float("inf"), None, "no_finite_msp"),
+    ("gwp_kg_co2e_per_kg", None, None, "no_finite_gwp"),
+])
+def test_a_plant_without_a_finite_number_is_a_named_failure(monkeypatch, metric, value, error, code):
+    _spoil_stored(monkeypatch, {"LDPE": error}, metric, value)
+    ldpe, evoh = (plant_of(stored_plant(label)) for label in ("ldpe-route-c1", "evoh-route-c1"))
+    alone = ask("evaluate", process_config=ldpe)
+    assert (alone["success"], alone["error_code"]) == (False, code)
+    (failure,) = alone["failures"]
+    assert (failure["error_type"], failure["nonfinite_served_metrics"]) == (code, [metric])
+    assert error is None or "nan encountered in cashflow array" in failure["error"]
+    batch = ask("evaluate", process_configs=[ldpe, evoh])
+    assert (batch["success"], batch["completed"], batch["failed"]) == (True, 1, 1)
+    failed, finite = batch["comparison_rows"]
+    assert (failed["error_type"], finite["success"]) == (code, True)
+    assert math.isfinite(finite["msp_usd_per_kg"])
 
 
-def test_evaluate_injected_null_msp_without_cashflow_promotes_no_finite_msp(
-    monkeypatch,
-):
-    record = _record_with_energy("C1")
-    _plant_success_with_null_msp(monkeypatch)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "no_finite_msp"
-    assert payload.get("error_code") != "no_simulation_result"
-    failures = payload.get("failures") or []
-    assert failures
-    assert failures[0].get("error_type") == "no_finite_msp"
-
-
-def test_evaluate_injected_inf_msp_promotes_no_finite_msp(monkeypatch):
-    record = _record_with_energy("C1")
-    _plant_success_with_null_msp(monkeypatch, msp=float("inf"))
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "no_finite_msp"
-    failures = payload.get("failures") or []
-    assert failures
-    assert failures[0].get("error_type") == "no_finite_msp"
-
-
-def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
-    c1, sibling = _two_c1_records()
-    cashflow_polymer = c1["config"]["target_plastic"]
-    real_result = tea._cached_result
-
-    def planted(config):
-        result = real_result(config)
-        planted_result = dict(result)
-        tea_block = dict(result.get("tea") or {})
-        tea_block["msp_usd_per_kg"] = None
-        planted_result["tea"] = tea_block
-        planted_result["success"] = True
-        planted_result.pop("error", None)
-        planted_result.pop("error_type", None)
-        planted_result.pop("nonfinite_served_metrics", None)
-        planted_result.pop("underlying_errors", None)
-        if config.get("target_plastic") == cashflow_polymer:
-            planted_result["error"] = (
-                "RuntimeError: nan encountered in cashflow array"
-            )
-        return planted_result
-
-    patch_everywhere(monkeypatch, tea, "_cached_result", planted)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=[
-            _public_from_record(c1),
-            _public_from_record(sibling),
-        ],
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "no_simulation_result"
-    types = {
-        str(row.get("error_type") or "")
-        for row in (payload.get("failures") or [])
-    }
-    assert types == {"tea_cashflow_undefined", "no_finite_msp"}
-
-
-def test_evaluate_injected_null_gwp_is_typed_not_untyped_drop(monkeypatch):
-    record = _record_with_energy("C1")
-    _plant_success_with_null_gwp(monkeypatch)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_config=_public_from_record(record),
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "no_finite_gwp"
-    assert payload.get("error_code") != "no_simulation_result"
-    failures = payload.get("failures") or []
-    assert failures
-    assert failures[0].get("error_type") == "no_finite_gwp"
-    assert failures[0].get("nonfinite_served_metrics") == ["gwp_kg_co2e_per_kg"]
-    assert math.isfinite(float(
-        (record["result"].get("tea") or {}).get("msp_usd_per_kg")
-    ))
-
-
-def test_evaluate_mixed_null_gwp_keeps_the_finite_sibling(monkeypatch):
-    c1, sibling = _two_c1_records()
-    poisoned = c1["config"]["target_plastic"]
-    _plant_success_with_null_gwp(
-        monkeypatch,
-        poison=lambda config, _result: config.get("target_plastic") == poisoned,
-    )
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=[
-            _public_from_record(c1),
-            _public_from_record(sibling),
-        ],
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is True
-    assert payload.get("completed") == 1
-    assert payload.get("failed") == 1
-    failed = [
-        row for row in (payload.get("comparison_rows") or [])
-        if row.get("success") is not True
-    ]
-    assert failed[0].get("error_type") == "no_finite_gwp"
-
-
-def test_evaluate_mixed_batch_keeps_the_finite_sibling(monkeypatch):
-    c1, sibling = _two_c1_records()
-    poisoned = c1["config"]["target_plastic"]
-    _plant_success_with_null_msp(
-        monkeypatch,
-        error="RuntimeError: nan encountered in cashflow array",
-        poison=lambda config, _result: config.get("target_plastic") == poisoned,
-    )
-    payload = _data(tea.evaluate_process(
-        mode="evaluate",
-        process_configs=[
-            _public_from_record(c1),
-            _public_from_record(sibling),
-        ],
-        engine_mode="auto",
-    ))
-    assert payload.get("success") is True
-    assert payload.get("completed") == 1
-    assert payload.get("failed") == 1
-    rows = payload.get("comparison_rows") or []
-    assert len(rows) == 2
-    usable = [row for row in rows if row.get("success") is True]
-    failed = [row for row in rows if row.get("success") is not True]
-    assert len(usable) == 1
-    assert math.isfinite(float(usable[0]["msp_usd_per_kg"]))
-    assert failed[0].get("error_type") == "tea_cashflow_undefined"
+def test_failures_of_two_kinds_stay_no_simulation_result(monkeypatch):
+    _spoil_stored(monkeypatch, {"LDPE": _CASHFLOW, "EVOH": None})
+    payload = ask("evaluate", process_configs=[
+        plant_of(stored_plant(label)) for label in ("ldpe-route-c1", "evoh-route-c1")])
+    assert (payload["success"], payload["error_code"]) == (False, "no_simulation_result")
+    assert [row["error_type"] for row in payload["failures"]] == ["tea_cashflow_undefined", "no_finite_msp"]
 
 
 def test_route_injected_null_msp_is_route_stage_failed(monkeypatch):
     _forbid_pair_record(monkeypatch)
-    _plant_success_with_null_msp(monkeypatch, error="RuntimeError: nan encountered in cashflow array")
+    _spoil_stored(monkeypatch, {"LDPE": _CASHFLOW})
     payload = _cost_route(*_planned_route())
     assert (payload["success"], payload["error_code"]) == (False, "route_stage_failed")
     failed = payload["failed_stage"]
@@ -4341,7 +3219,7 @@ def _count_screening_estimates(monkeypatch) -> list:
 
 def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(monkeypatch):
     _forbid_pair_record(monkeypatch)
-    _plant_success_with_null_msp(monkeypatch, error="RuntimeError: nan encountered in cashflow array")
+    _spoil_stored(monkeypatch, {"LDPE": _CASHFLOW})
     estimated = _count_screening_estimates(monkeypatch)
     payload = _cost_route(*_planned_route(), allow_screening_estimate=True)
     assert estimated == []
@@ -4368,24 +3246,16 @@ def test_json_roundtrip_of_worker_refusal_allows_null_metrics():
 
 
 # --- from test_economics_handle_inherit.py: Fill omitted process fields from an economics handle, not a screen or pair.
-def _store_evaluate_handle(session, record):
-    first = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)], engine_mode="auto",
-    ))
-    assert first.get("success") is True
-    return store_handle(
-        session,
-        tool="evaluate_process",
-        source_basis="tea_cache_exact",
-        data=first,
-    ), first
+def _evaluated(session, *records) -> tuple[str, dict]:
+    """The handle and the answer of an evaluation of these stored plants."""
+    first = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record) for record in records]))
+    assert first["success"] is True
+    return store_rows(session, first), first
 
 
 def test_evaluate_comparison_rows_carry_the_lookup_twelve():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record(record)], engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)]))
     row = payload["comparison_rows"][0]
     for name in tea._PUBLIC_REQUIRED_FIELDS:
         assert name in row
@@ -4395,37 +3265,33 @@ def test_evaluate_comparison_rows_carry_the_lookup_twelve():
 
 
 def test_first_incomplete_evaluate_still_refuses_without_handle():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
-    payload = _data(tea.evaluate_tea_lca_scenarios(
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
         [{
             "target_polymer": cfg["target_plastic"],
             "solvent": cfg["solvent"],
             "dissolution_temperature_c": cfg["dissolution_temperature_c"],
         }],
-        engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert "comparison_rows" not in payload
 
 
-def test_omitted_nine_inherit_from_evaluate_handle():
-    record = _record_with_energy("C1")
+def test_omitted_nine_inherit_from_evaluate_handle(session):
+    record = stored_plant()
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        handle, first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=handle,
-            engine_mode="auto",
-        ))
+    handle, first = _evaluated(session, record)
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=handle,
+    ))
     row = payload["comparison_rows"][0]
     origin = row["field_origin"]
     assert payload.get("success") is True
@@ -4453,16 +3319,12 @@ _BOILER_FIELDS = {"natural_gas_price_usd_per_m3", "steam_power_depreciation"}
 ])
 @pytest.mark.parametrize("runs", [True, False])
 @pytest.mark.parametrize("energy_case, n_fields", [("C1", 46), ("C2", 44), ("C3", 46)])
-def test_a_plant_from_a_handle_is_described_with_the_fields_of_its_energy_case(
-        tea_engine, energy_case, n_fields, runs, asked):
+def test_a_plant_from_a_handle_is_described_with_the_fields_of_its_energy_case(tea_engine, energy_case, n_fields, runs, asked, session):
     """Only a plant with its own boiler (C1 and C3) has a gas price and a boiler depreciation."""
-    record = _record_by_label(f"ldpe-route-{energy_case.lower()}")
+    record = stored_plant(f"ldpe-route-{energy_case.lower()}")
     tea_engine.run = _no_result() if not runs else lambda config, timeout: copy.deepcopy(record["result"])
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_process(
-            mode="evaluate", handle=handle, engine_mode="live", confirm_live_tea=True, **asked))
+    handle, _first = _evaluated(session, record)
+    payload = ask("evaluate", handle=handle, engine_mode="live", confirm_live_tea=True, **asked)
     assert payload["success"] is runs
     assert payload["comparison_rows" if runs else "failures"][0]["energy_case"] == energy_case
     assert len(payload["process_basis"]) == n_fields
@@ -4471,24 +3333,21 @@ def test_a_plant_from_a_handle_is_described_with_the_fields_of_its_energy_case(
     assert payload.get("silently_defaulted", {}).get("energy_case", energy_case) == energy_case
 
 
-def test_override_is_supplied_and_rest_inherited(tea_engine):
-    record = _record_with_energy("C1")
+def test_override_is_supplied_and_rest_inherited(tea_engine, session):
+    record = stored_plant()
     cfg = record["config"]
     tea_engine.run = _no_result()
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-                "precipitation_temperature_c": 999.0,
-            }],
-            handle=handle,
-            engine_mode="auto",
-            confirm_live_tea=True,
-        ))
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+            "precipitation_temperature_c": 999.0,
+        }],
+        handle=handle,
+        confirm_live_tea=True,
+    ))
     row = (payload.get("comparison_rows") or payload.get("failures") or [None])[0]
     assert row is not None
     origin = row["field_origin"]
@@ -4498,15 +3357,11 @@ def test_override_is_supplied_and_rest_inherited(tea_engine):
     assert row.get("success") is not True
 
 
-def test_handle_only_reruns_the_executed_twelve():
-    record = _record_with_energy("C1")
+def test_handle_only_reruns_the_executed_twelve(session):
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            handle=handle, engine_mode="auto",
-        ))
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.evaluate_tea_lca_scenarios(handle=handle))
     row = payload["comparison_rows"][0]
     origin = row["field_origin"]
     assert row["msp_usd_per_kg"] == pytest.approx(recorded_msp)
@@ -4514,37 +3369,24 @@ def test_handle_only_reruns_the_executed_twelve():
         assert origin[name] == "inherited"
 
 
-def test_complete_scenarios_win_over_leftover_handle():
-    record = _record_with_energy("C1")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            [_public_from_record(record)],
-            handle=handle,
-            engine_mode="auto",
-        ))
+def test_complete_scenarios_win_over_leftover_handle(session):
+    record = stored_plant()
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)], handle=handle))
     row = payload["comparison_rows"][0]
     assert "field_origin" not in row
-    assert row["msp_usd_per_kg"] == pytest.approx(
-        float(record["result"]["tea"]["msp_usd_per_kg"]),
-    )
+    assert row["msp_usd_per_kg"] == pytest.approx(float(record["result"]["tea"]["msp_usd_per_kg"]))
 
 
-def test_shortlist_without_held_inherits_nine_from_handle():
-    record = _record_with_energy("C1")
+def test_shortlist_without_held_inherits_nine_from_handle(session):
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            screening_shortlist={
-                "source": "explicit",
-                "items": [_item_from_record(record)],
-            },
-            handle=handle,
-            engine_mode="auto",
-        ))
+    handle, _first = _evaluated(session, record)
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            screening_shortlist={"source": "explicit", "items": [item_of(record)]}, handle=handle
+        )
+    )
     row = payload["comparison_rows"][0]
     origin = row["field_origin"]
     assert row["msp_usd_per_kg"] == pytest.approx(recorded_msp)
@@ -4555,21 +3397,17 @@ def test_shortlist_without_held_inherits_nine_from_handle():
         assert origin[name] == "inherited"
 
 
-def test_held_basis_beats_handle_for_the_nine():
-    record = _record_with_energy("C1")
+def test_held_basis_beats_handle_for_the_nine(session):
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            screening_shortlist={
-                "source": "explicit",
-                "items": [_item_from_record(record)],
-            },
-            held_process_basis=_held_from_record(record),
+    handle, _first = _evaluated(session, record)
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            screening_shortlist={"source": "explicit", "items": [item_of(record)]},
+            held_process_basis=held_of(record),
             handle=handle,
-            engine_mode="auto",
-        ))
+        )
+    )
     row = payload["comparison_rows"][0]
     origin = row["field_origin"]
     assert row["msp_usd_per_kg"] == pytest.approx(recorded_msp)
@@ -4578,123 +3416,97 @@ def test_held_basis_beats_handle_for_the_nine():
     assert origin["target_polymer"] == "from_screen"
 
 
-def test_screening_handle_cannot_be_the_inherit_source():
-    record = _record_with_energy("C1")
+def test_screening_handle_cannot_be_the_inherit_source(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        screen = dispatch(
-            "screen_polymer_separation",
-            feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
-            temperature_max_c=140.0, top_k=20,
-        )
-        assert screen.get("handle")
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=screen["handle"],
-            engine_mode="auto",
-        ))
+    screen = dispatch(
+        "screen_polymer_separation",
+        feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
+        temperature_max_c=140.0, top_k=20,
+    )
+    assert screen.get("handle")
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=screen["handle"],
+    ))
     assert payload.get("error_code") == "not_economics_handle"
     assert "comparison_rows" not in payload
 
 
-def test_multi_row_handle_without_row_id_is_ambiguous(tea_engine):
-    record = _record_with_energy("C1")
+def test_multi_row_handle_without_row_id_is_ambiguous(tea_engine, session):
+    record = stored_plant()
     cfg = record["config"]
     tea_engine.run = _no_result()
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data(tea.evaluate_tea_lca_scenarios(
-            [
-                _public_from_record(record),
-                _public_from_record(record, dissolution_temperature_c=999.0),
-            ],
-            engine_mode="auto",
-            confirm_live_tea=True,
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
+    first = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            [plant_of(record), plant_of(record, dissolution_temperature_c=999.0)], confirm_live_tea=True
         )
-        missing = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-            }],
-            handle=handle,
-            engine_mode="auto",
-        ))
-        selected = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
+    )
+    handle = store_rows(session, first)
+    missing = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            [{"target_polymer": cfg["target_plastic"], "solvent": cfg["solvent"]}], handle=handle
+        )
+    )
+    selected = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            [
+                {
+                    "target_polymer": cfg["target_plastic"],
+                    "solvent": cfg["solvent"],
+                    "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+                }
+            ],
             handle=handle,
             row_id=1,
-            engine_mode="auto",
-        ))
+        )
+    )
     assert missing.get("error_code") == "ambiguous_handle_row"
     assert missing.get("n_rows") == 2
     row = selected["comparison_rows"][0]
-    assert row["dissolution_temperature_c"] == pytest.approx(
-        cfg["dissolution_temperature_c"],
-    )
+    assert row["dissolution_temperature_c"] == pytest.approx(cfg["dissolution_temperature_c"])
     assert row["field_origin"]["dissolution_temperature_c"] == "supplied"
     assert row["field_origin"]["target_mass_percent"] == "inherited"
 
 
 def test_unknown_handle_refuses_incomplete_follow_up():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [{
-            "target_polymer": cfg["target_plastic"],
-            "solvent": cfg["solvent"],
-        }],
-        handle="ghost-white-fox",
-        engine_mode="auto",
-    ))
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            [{"target_polymer": cfg["target_plastic"], "solvent": cfg["solvent"]}], handle="ghost-white-fox"
+        )
+    )
     assert payload.get("error_code") == "unknown_handle"
 
 
-def test_lookup_row_is_an_economics_inherit_source():
-    record = _record_with_energy("C1")
+def test_lookup_row_is_an_economics_inherit_source(session):
+    record = stored_plant()
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        lookup = _data(tea.lookup_admitted_process_records(
-            target_polymer=cfg["target_plastic"],
-            solvent=cfg["solvent"],
-            energy_cases=[cfg["energy_case"]],
-            dissolution_temperature_c=cfg["dissolution_temperature_c"],
-            processing_capacity_mt_per_yr=cfg["processing_capacity"],
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=lookup,
-        )
-        rows = handle_rows(load_handle(session, handle))
-        assert len(rows) >= 1
-        payload = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=handle,
-            row_id=1 if len(rows) > 1 else None,
-            engine_mode="auto",
-        ))
+    lookup = data_of(tea.lookup_admitted_process_records(
+        target_polymer=cfg["target_plastic"],
+        solvent=cfg["solvent"],
+        energy_cases=[cfg["energy_case"]],
+        dissolution_temperature_c=cfg["dissolution_temperature_c"],
+        processing_capacity_mt_per_yr=cfg["processing_capacity"],
+    ))
+    handle = store_rows(session, lookup)
+    rows = handle_rows(load_handle(session, handle))
+    assert len(rows) >= 1
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=handle,
+        row_id=1 if len(rows) > 1 else None,
+    ))
     row = payload["comparison_rows"][0]
     assert row["msp_usd_per_kg"] == pytest.approx(recorded_msp)
     for name in tea._NINE_HELD_PUBLIC_FIELDS:
@@ -4702,15 +3514,10 @@ def test_lookup_row_is_an_economics_inherit_source():
 
 
 def test_dispatch_one_scenario_evaluate_issues_handle_and_keeps_rows():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     session = new_session()
     with bind_tool_session(session) as rec:
-        out = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        )
+        out = dispatch("evaluate_process", mode="evaluate", process_config=plant_of(record))
         assert out["available"] is True
         assert out.get("handle")
         assert "comparison_rows" in (out.get("data") or {})
@@ -4724,12 +3531,9 @@ def test_dispatch_one_scenario_evaluate_issues_handle_and_keeps_rows():
             process_config={
                 "target_polymer": record["config"]["target_plastic"],
                 "solvent": record["config"]["solvent"],
-                "dissolution_temperature_c": record["config"][
-                    "dissolution_temperature_c"
-                ],
+                "dissolution_temperature_c": record["config"]["dissolution_temperature_c"],
             },
             handle=out["handle"],
-            engine_mode="auto",
         )
     assert follow["available"] is True
     origin = follow["data"]["comparison_rows"][0]["field_origin"]
@@ -4744,55 +3548,28 @@ def test_evaluate_schema_names_handle_and_row_id():
     assert "handle" in params
     assert "row_id" in params
     wrap = schemas["evaluate_process"]["parameters"]["properties"]
-    assert _nonnull(wrap["process_config"]) == "object"
-    assert _nonnull(wrap["process_configs"]) == "array"
+    assert nonnull(wrap["process_config"]) == "object"
+    assert nonnull(wrap["process_configs"]) == "array"
     assert "handle" not in schemas["solubility_query"]["parameters"]["properties"]
 
 
 # --- from test_incomplete_process_config.py: Headless evaluate refuses an incomplete twelve instead of filling it.
-def _public_from_record_incomplete_process_config(record: dict, **overrides) -> dict:
-    cfg = record["config"]
-    scenario = {
-        "target_polymer": cfg["target_plastic"],
-        "solvent": cfg["solvent"],
-        "target_mass_percent": cfg["target_plastic_percent"],
-        "processing_capacity_mt_per_yr": cfg["processing_capacity"],
-        "energy_case": cfg["energy_case"],
-        "dissolution_temp_c": cfg["dissolution_temperature_c"],
-        "precipitation_temp_c": cfg["precipitation_temperature_c"],
-        "solvent_price": cfg["solvent_price"],
-        "solvent_loss_pct": cfg["solvent_loss_pct"],
-        "feedstock_distance_km": cfg["feedstock_distance_km"],
-        "dissolution_capacity": cfg["dissolution_capacity"],
-        "labor_cost": cfg["labor_cost"],
-    }
-    scenario.update(overrides)
-    return scenario
-
-
 def test_polymer_and_solvent_alone_list_missing_public_fields():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [{
-            "target_polymer": cfg["target_plastic"],
-            "solvent": cfg["solvent"],
-        }],
-        engine_mode="auto",
-    ))
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios([{"target_polymer": cfg["target_plastic"], "solvent": cfg["solvent"]}])
+    )
     assert payload.get("error_code") == "incomplete_process_config"
     missing = list(payload.get("missing") or [])
     assert "dissolution_temperature_c" in missing
-    assert missing == [
-        name for name in tea._PUBLIC_REQUIRED_FIELDS
-        if name not in {"target_polymer", "solvent"}
-    ]
+    assert missing == [name for name in tea._PUBLIC_REQUIRED_FIELDS if name not in {"target_polymer", "solvent"}]
     assert payload.get("msp_usd_per_kg") is None
     assert "comparison_rows" not in payload
 
 
 def test_polymer_solvent_and_t_lists_the_nine():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
     scenario = {
         "target_polymer": cfg["target_plastic"],
@@ -4803,74 +3580,57 @@ def test_polymer_solvent_and_t_lists_the_nine():
         tea._scenario_config(scenario)
     assert caught.value.error_code == "incomplete_process_config"
     assert caught.value.details["missing"] == list(tea._NINE_HELD_PUBLIC_FIELDS)
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [scenario], engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([scenario]))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert payload.get("comparison_rows") is None or "comparison_rows" not in payload
 
 
 def test_temperature_c_is_not_an_alias_and_does_not_fill():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_incomplete_process_config(
-            record,
-            temperature_c=record["config"]["dissolution_temperature_c"],
-        )],
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(
+        tea.evaluate_tea_lca_scenarios(
+            [plant_of(record, temperature_c=record["config"]["dissolution_temperature_c"])]
+        )
+    )
     assert payload.get("error_code") == "unknown_process_field"
     assert "temperature_c" in list(payload.get("extra_keys") or [])
     assert payload.get("cache_match_status") is None
 
 
 def test_temperature_c_rename_does_not_supply_dissolution_t():
-    record = _record_with_energy("C1")
-    scenario = _public_from_record_incomplete_process_config(record)
-    renamed = scenario.pop("dissolution_temp_c")
+    record = stored_plant()
+    scenario = plant_of(record)
+    renamed = scenario.pop("dissolution_temperature_c")
     scenario["temperature_c"] = renamed
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [scenario], engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([scenario]))
     assert payload.get("error_code") == "unknown_process_field"
     assert "temperature_c" in list(payload.get("extra_keys") or [])
     assert payload.get("error_code") != "incomplete_process_config"
 
 
 def test_unknown_extra_key_refuses_a_complete_twelve():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_incomplete_process_config(record, not_a_process_field=1)],
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record, not_a_process_field=1)]))
     assert payload.get("error_code") == "unknown_process_field"
     assert "not_a_process_field" in list(payload.get("extra_keys") or [])
 
 
 def test_complete_twelve_still_hits_the_cache():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_incomplete_process_config(record)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)]))
     assert payload.get("success") is True
     assert payload.get("cache_match_status") == "exact"
-    assert payload["comparison_rows"][0]["msp_usd_per_kg"] == pytest.approx(
-        recorded_msp
-    )
+    assert payload["comparison_rows"][0]["msp_usd_per_kg"] == pytest.approx(recorded_msp)
 
 
 def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_incomplete_process_config(record, dissolution_temp_c=999.0)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record, dissolution_temperature_c=999.0)]))
     assert payload.get("success") is False
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert (payload.get("n_live"), payload.get("n_cache")) == (1, 0)
@@ -4878,40 +3638,36 @@ def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill():
 
 
 def test_omitted_switches_on_a_complete_twelve_keep_production():
-    record = _record_with_energy("C1")
+    record = stored_plant()
 
-    reconstructed = tea._scenario_config(_public_from_record_incomplete_process_config(record))
+    reconstructed = tea._scenario_config(plant_of(record))
     assert reconstructed["sell_leftover_plastic"] is False
     assert reconstructed["burn_leftover_plastic"] is False
     assert reconstructed["irr"] == pytest.approx(0.10)
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_public_from_record_incomplete_process_config(record)],
-        engine_mode="auto",
-    ))
+    payload = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record)]))
     assert payload.get("cache_match_status") == "exact"
 
 
 def test_sensitivity_refuses_the_same_incomplete_nine():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
-    payload = _data(tea.analyze_tea_sensitivity(
+    payload = data_of(tea.analyze_tea_sensitivity(
         {
             "target_polymer": cfg["target_plastic"],
             "solvent": cfg["solvent"],
             "dissolution_temperature_c": cfg["dissolution_temperature_c"],
         },
         parameter="target_mass_percent",
-        engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
 
 
 def test_worker_internal_names_satisfy_the_public_twelve():
-    record = _record_with_energy("C1")
+    record = stored_plant()
     cfg = record["config"]
 
-    payload = _data(tea.evaluate_tea_lca_scenarios(
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
         [{
             "target_plastic": cfg["target_plastic"],
             "solvent": cfg["solvent"],
@@ -4926,7 +3682,6 @@ def test_worker_internal_names_satisfy_the_public_twelve():
             "dissolution_capacity": cfg["dissolution_capacity"],
             "labor_cost": cfg["labor_cost"],
         }],
-        engine_mode="auto",
     ))
     assert payload.get("success") is True
     assert payload.get("cache_match_status") == "exact"
@@ -4947,7 +3702,7 @@ def _d8_overlay_from_record(record: dict) -> dict:
 
 def test_d8_overlay_scenario_config_names_the_remainder(monkeypatch):
     _forbid_pair_record(monkeypatch)
-    record = _record_with_energy("C1")
+    record = stored_plant()
     overlay = _d8_overlay_from_record(record)
     config = tea._scenario_config(overlay)
     assert tea._cache_index().get(tea._config_key(config)) is not None
@@ -4958,11 +3713,8 @@ def test_d8_overlay_scenario_config_names_the_remainder(monkeypatch):
 
 
 def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve():
-    record = _record_with_energy("C1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [_d8_overlay_from_record(record)],
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.evaluate_tea_lca_scenarios([_d8_overlay_from_record(record)]))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea_schema._ROUTE_REMAINDER_PUBLIC_FIELDS)
     assert payload.get("comparison_rows") is None or "comparison_rows" not in payload
@@ -4970,24 +3722,16 @@ def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve():
 
 
 def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve():
-    record = _record_with_energy("C1")
-    payload = _data(tea.analyze_tea_sensitivity(
-        _d8_overlay_from_record(record),
-        parameter="target_mass_percent",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.analyze_tea_sensitivity(_d8_overlay_from_record(record), parameter="target_mass_percent"))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea_schema._ROUTE_REMAINDER_PUBLIC_FIELDS)
 
 
 # --- from test_sensitivity_capacity_labor.py: Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.
 def test_unknown_parameter_lists_capacity_and_labour():
-    record = _route_c1()
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="recovery",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="recovery"))
     assert payload.get("error_code") == "unsupported_parameter"
     supported = list(payload.get("supported_parameters") or [])
     assert supported == sorted(tea._NUMERIC_FIELDS)
@@ -4996,43 +3740,31 @@ def test_unknown_parameter_lists_capacity_and_labour():
 
 
 def test_energy_case_is_still_unsupported():
-    record = _route_c1()
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="energy_case",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="energy_case"))
     assert payload.get("error_code") == "unsupported_parameter"
 
 
 def test_dissolution_capacity_is_no_longer_unsupported(tea_engine):
-    record = _route_c1()
-    discovered = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="dissolution_capacity",
-        engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=_public_from_record(record),
-        parameter="dissolution_capacity",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    discovered = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="dissolution_capacity"))
+    wrapped = ask("sensitivity", process_config=plant_of(record), parameter="dissolution_capacity")
     assert discovered.get("error_code") != "unsupported_parameter"
     assert discovered.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("tool_name") == "evaluate_process"
     tea_engine.run = _no_result()
-    swept = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="dissolution_capacity",
-        values=[
-            float(record["config"]["dissolution_capacity"]),
-            float(record["config"]["dissolution_capacity"]) + 1.0,
-        ],
-        engine_mode="auto",
-        confirm_live_tea=True,
-    ))
+    swept = data_of(
+        tea.analyze_tea_sensitivity(
+            plant_of(record),
+            parameter="dissolution_capacity",
+            values=[
+                float(record["config"]["dissolution_capacity"]),
+                float(record["config"]["dissolution_capacity"]) + 1.0,
+            ],
+            confirm_live_tea=True,
+        )
+    )
     assert swept.get("error_code") != "unsupported_parameter"
     assert swept.get("error_code") == "insufficient_sensitivity_results"
     rows = list(swept.get("sensitivity_rows") or [])
@@ -5042,72 +3774,49 @@ def test_dissolution_capacity_is_no_longer_unsupported(tea_engine):
     failures = [row for row in rows if not row.get("success")]
     assert len(successes) == 1
     assert len(failures) == 1
-    assert successes[0]["dissolution_capacity"] == float(
-        record["config"]["dissolution_capacity"],
-    )
+    assert successes[0]["dissolution_capacity"] == float(record["config"]["dissolution_capacity"])
     for name in tea._PUBLIC_REQUIRED_FIELDS:
         assert name in successes[0]
 
 
 def test_labor_cost_public_alias_is_no_longer_unsupported(tea_engine):
-    record = _route_c1()
-    discovered = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="labor_cost_usd_per_employee_yr",
-        engine_mode="auto",
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="sensitivity",
-        process_config=_public_from_record(record),
-        parameter="labor_cost",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    discovered = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="labor_cost_usd_per_employee_yr"))
+    wrapped = ask("sensitivity", process_config=plant_of(record), parameter="labor_cost")
     assert discovered.get("error_code") != "unsupported_parameter"
     assert discovered.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("tool_name") == "evaluate_process"
     tea_engine.run = _no_result()
-    swept = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="labor_cost",
-        values=[
-            float(record["config"]["labor_cost"]),
-            float(record["config"]["labor_cost"]) + 1000.0,
-        ],
-        engine_mode="auto",
-        confirm_live_tea=True,
-    ))
+    swept = data_of(
+        tea.analyze_tea_sensitivity(
+            plant_of(record),
+            parameter="labor_cost",
+            values=[float(record["config"]["labor_cost"]), float(record["config"]["labor_cost"]) + 1000.0],
+            confirm_live_tea=True,
+        )
+    )
     assert swept.get("error_code") != "unsupported_parameter"
     assert swept.get("error_code") == "insufficient_sensitivity_results"
     rows = list(swept.get("sensitivity_rows") or [])
     assert {row["parameter"] for row in rows} == {"labor_cost"}
     assert any(
-        row.get("labor_cost_usd_per_employee_yr")
-        == float(record["config"]["labor_cost"])
-        and row.get("success")
+        row.get("labor_cost_usd_per_employee_yr") == float(record["config"]["labor_cost"]) and row.get("success")
         for row in rows
     )
 
 
 def test_solvent_price_sweep_still_serves():
-    record = _route_c1()
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="solvent_price"))
     assert payload.get("success") is True
     assert len(payload["sensitivity_rows"]) >= 2
 
 
 # --- from test_sensitivity_handle_inherit.py: Sensitivity inherits its baseline from an economics handle, not a screen.
 def test_sensitivity_rows_carry_the_executed_twelve():
-    record = _route_c1()
-    payload = _data(tea.analyze_tea_sensitivity(
-        _public_from_record(record),
-        parameter="solvent_price",
-        engine_mode="auto",
-    ))
+    record = stored_plant()
+    payload = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="solvent_price"))
     assert payload.get("success") is True
     rows = payload["sensitivity_rows"]
     assert len(rows) >= 2
@@ -5120,39 +3829,35 @@ def test_sensitivity_rows_carry_the_executed_twelve():
 
 
 def test_first_incomplete_sensitivity_still_refuses_without_handle():
-    record = _route_c1()
+    record = stored_plant()
     cfg = record["config"]
-    payload = _data(tea.analyze_tea_sensitivity(
+    payload = data_of(tea.analyze_tea_sensitivity(
         {
             "target_polymer": cfg["target_plastic"],
             "solvent": cfg["solvent"],
             "dissolution_temperature_c": cfg["dissolution_temperature_c"],
         },
         parameter="solvent_price",
-        engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
     assert "sensitivity_rows" not in payload
 
 
-def test_sensitivity_inherits_baseline_from_evaluate_handle():
-    record = _route_c1()
+def test_sensitivity_inherits_baseline_from_evaluate_handle(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.analyze_tea_sensitivity(
-            {
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            },
-            parameter="solvent_price",
-            handle=handle,
-            engine_mode="auto",
-            analysis_mode="tornado",
-        ))
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.analyze_tea_sensitivity(
+        {
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        },
+        parameter="solvent_price",
+        handle=handle,
+        analysis_mode="tornado",
+    ))
     assert payload.get("success") is True
     origin = payload["field_origin"]
     assert origin["target_polymer"] == "supplied"
@@ -5167,17 +3872,10 @@ def test_sensitivity_inherits_baseline_from_evaluate_handle():
     assert len(prices) >= 2
 
 
-def test_handle_only_sensitivity_inherits_the_executed_twelve():
-    record = _route_c1()
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.analyze_tea_sensitivity(
-            parameter="solvent_price",
-            handle=handle,
-            engine_mode="auto",
-            analysis_mode="tornado",
-        ))
+def test_handle_only_sensitivity_inherits_the_executed_twelve(session):
+    record = stored_plant()
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.analyze_tea_sensitivity(parameter="solvent_price", handle=handle, analysis_mode="tornado"))
     assert payload.get("success") is True
     origin = payload["field_origin"]
     for name in tea._PUBLIC_REQUIRED_FIELDS:
@@ -5185,111 +3883,83 @@ def test_handle_only_sensitivity_inherits_the_executed_twelve():
     assert payload["polymer"] == record["config"]["target_plastic"]
 
 
-def test_complete_sensitivity_scenario_wins_over_leftover_handle():
-    record = _route_c1()
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate_handle(session, record)
-        payload = _data(tea.analyze_tea_sensitivity(
-            _public_from_record(record),
-            parameter="solvent_price",
-            handle=handle,
-            engine_mode="auto",
-        ))
+def test_complete_sensitivity_scenario_wins_over_leftover_handle(session):
+    record = stored_plant()
+    handle, _first = _evaluated(session, record)
+    payload = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="solvent_price", handle=handle))
     assert payload.get("success") is True
     assert "field_origin" not in payload
     assert "field_origin" not in payload["sensitivity_rows"][0]
 
 
-def test_screening_handle_cannot_be_sensitivity_baseline():
-    record = _route_c1()
+def test_screening_handle_cannot_be_sensitivity_baseline(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        screen = dispatch(
-            "screen_polymer_separation",
-            feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
-            temperature_max_c=140.0, top_k=20,
-        )
-        payload = _data(tea.analyze_tea_sensitivity(
-            {
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            },
-            parameter="solvent_price",
-            handle=screen["handle"],
-            engine_mode="auto",
-        ))
+    screen = dispatch(
+        "screen_polymer_separation",
+        feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
+        temperature_max_c=140.0, top_k=20,
+    )
+    payload = data_of(tea.analyze_tea_sensitivity(
+        {
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        },
+        parameter="solvent_price",
+        handle=screen["handle"],
+    ))
     assert payload.get("error_code") == "not_economics_handle"
 
 
-def test_evaluate_can_inherit_from_a_sensitivity_row():
-    record = _route_c1()
+def test_evaluate_can_inherit_from_a_sensitivity_row(session):
+    record = stored_plant()
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    session = new_session()
-    with bind_tool_session(session):
-        sweep = _data(tea.analyze_tea_sensitivity(
-            _public_from_record(record),
-            parameter="solvent_price",
-            engine_mode="auto",
-        ))
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=sweep,
-        )
-        missing = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=handle,
-            engine_mode="auto",
-        ))
-        baseline_index = next(
-            index
-            for index, row in enumerate(sweep["sensitivity_rows"], 1)
-            if abs(float(row["value"]) - float(cfg["solvent_price"])) < 1e-9
-        )
-        follow = _data(tea.evaluate_tea_lca_scenarios(
-            [{
-                "target_polymer": cfg["target_plastic"],
-                "solvent": cfg["solvent"],
-                "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            }],
-            handle=handle,
-            row_id=baseline_index,
-            engine_mode="auto",
-        ))
+    sweep = data_of(tea.analyze_tea_sensitivity(
+        plant_of(record),
+        parameter="solvent_price",
+    ))
+    handle = store_rows(session, sweep)
+    missing = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=handle,
+    ))
+    baseline_index = next(
+        index
+        for index, row in enumerate(sweep["sensitivity_rows"], 1)
+        if abs(float(row["value"]) - float(cfg["solvent_price"])) < 1e-9
+    )
+    follow = data_of(tea.evaluate_tea_lca_scenarios(
+        [{
+            "target_polymer": cfg["target_plastic"],
+            "solvent": cfg["solvent"],
+            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
+        }],
+        handle=handle,
+        row_id=baseline_index,
+    ))
     assert missing.get("error_code") == "ambiguous_handle_row"
     row = follow["comparison_rows"][0]
     assert row["msp_usd_per_kg"] == pytest.approx(recorded_msp)
     assert row["field_origin"]["solvent_price_usd_per_kg"] == "inherited"
 
 
-def test_dispatch_tornado_from_evaluate_handle():
-    record = _route_c1()
+def test_dispatch_tornado_from_evaluate_handle(session):
+    record = stored_plant()
     cfg = record["config"]
-    session = new_session()
-    with bind_tool_session(session):
-        evaluated = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_config=_public_from_record(record),
-            engine_mode="auto",
-        )
-        tornado = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            parameter="solvent_price",
-            analysis_mode="tornado",
-            handle=evaluated["handle"],
-            engine_mode="auto",
-        )
+    evaluated = dispatch("evaluate_process", mode="evaluate", process_config=plant_of(record))
+    tornado = dispatch(
+        "evaluate_process",
+        mode="sensitivity",
+        parameter="solvent_price",
+        analysis_mode="tornado",
+        handle=evaluated["handle"],
+    )
     assert tornado["available"] is True
     assert tornado.get("handle")
     assert "sensitivity_rows" in (tornado.get("data") or {})
@@ -5307,7 +3977,7 @@ def test_sensitivity_schema_names_handle_and_optional_scenario():
     assert "row_id" in params
     assert "scenario" in params
     wrap = schemas["evaluate_process"]["parameters"]["properties"]
-    assert _nonnull(wrap["process_config"]) == "object"
+    assert nonnull(wrap["process_config"]) == "object"
 
 
 # --- from test_sheet_standing_preview.py: Sheet standing preview must pass the resolved plastics root.
@@ -5399,13 +4069,9 @@ def test_unrecognised_plastics_root_is_missing_package_not_validated(
 
 
 def test_malformed_package_is_unavailable(tmp_path, monkeypatch):
-    strap = tmp_path / "plastics" / "strap"
-    strap.mkdir(parents=True)
-    (strap / "property_package.py").write_text("def (\n", encoding="utf-8")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
+    _package_with_a_torn_file(tmp_path, monkeypatch, "property_package.py")
     preview = tea.sheet_standing_preview(_pe_toluene_sheet())
-    assert preview["badge"] == "unavailable"
-    assert preview["reason"] == "property_package_unreadable"
+    assert (preview["badge"], preview["reason"]) == ("unavailable", "property_package_unreadable")
     assert preview["can_cite_as_validated_process"] is False
 
 
@@ -5473,35 +4139,11 @@ def test_rank_landscape_does_not_advertise_epsilon():
 
 
 # --- from test_rank_evaluate_handle.py: rank_landscape ranks a tool-1 handle. Not a fingerprint and not a live child.
-def _data_rank_evaluate_handle(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    return envelope["data"]
-
-
-def _store_evaluate(session, scenarios):
-    first = _data_rank_evaluate_handle(tea.evaluate_tea_lca_scenarios(
-        scenarios, engine_mode="auto",
-    ))
-    assert first.get("success") is True
-    return store_handle(
-        session,
-        tool="evaluate_process",
-        source_basis="tea_cache_exact",
-        data=first,
-    ), first
-
-
-def test_evaluate_batch_handle_ranks_without_fingerprint():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, first = _store_evaluate(
-            session,
-            [_public_from_record(c1), _public_from_record(c2)],
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+def test_evaluate_batch_handle_ranks_without_fingerprint(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    handle, first = _evaluated(session, c1, c2)
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("success") is True
     assert payload.get("error_code") is None
     assert payload["analysis_type"] == "process_rows_landscape"
@@ -5528,74 +4170,46 @@ def test_evaluate_batch_handle_ranks_without_fingerprint():
     )
 
 
-def test_evaluate_handle_carries_bound_safety_standing():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        first = _data_rank_evaluate_handle(tea.evaluate_tea_lca_scenarios(
-            [_public_from_record(c1), _public_from_record(c2)],
-            engine_mode="auto",
-        ))
-        assert first.get("success") is True
-        rows = list(first["comparison_rows"])
-        rows[0] = dict(rows[0])
-        rows[0]["safety_standing"] = {
-            "status": "evaluated",
-            "safety_profile": {"ghs_signal_word": "Danger"},
-        }
-        first = dict(first)
-        first["comparison_rows"] = rows
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=first,
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+def test_evaluate_handle_carries_bound_safety_standing(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    first = data_of(tea.evaluate_tea_lca_scenarios([plant_of(c1), plant_of(c2)]))
+    assert first.get("success") is True
+    rows = list(first["comparison_rows"])
+    rows[0] = dict(rows[0])
+    rows[0]["safety_standing"] = {"status": "evaluated", "safety_profile": {"ghs_signal_word": "Danger"}}
+    first = dict(first)
+    first["comparison_rows"] = rows
+    handle = store_rows(session, first)
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("success") is True
     assert payload["n_usable"] == 2
     assert payload["safety_standing_policy"] == "carried_not_filtered"
     points = payload["landscape_points"]
     statuses = {point["safety_standing"]["status"] for point in points}
     assert statuses == {"evaluated", "not_requested"}
-    evaluated = next(
-        point for point in points
-        if point["safety_standing"]["status"] == "evaluated"
-    )
-    skipped = next(
-        point for point in points
-        if point["safety_standing"]["status"] == "not_requested"
-    )
-    assert evaluated["safety_standing"]["safety_profile"] == {
-        "ghs_signal_word": "Danger",
-    }
+    evaluated = next(point for point in points if point["safety_standing"]["status"] == "evaluated")
+    skipped = next(point for point in points if point["safety_standing"]["status"] == "not_requested")
+    assert evaluated["safety_standing"]["safety_profile"] == {"ghs_signal_word": "Danger"}
     assert skipped["safety_standing"] == {"status": "not_requested"}
     assert evaluated["energy_case"] != skipped["energy_case"]
 
 
-def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate(
-            session,
-            [_public_from_record(c1), _public_from_record(c2)],
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    handle, _first = _evaluated(session, c1, c2)
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("success") is True
     assert payload.get("error_code") != "mixed_campaign_basis"
     cases = {point["energy_case"] for point in payload["landscape_points"]}
     assert cases == {"C1", "C2"}
 
 
-def test_one_row_evaluate_handle_is_landscape_too_small():
-    c1 = _record_by_label("ldpe-route-c1")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate(session, [_public_from_record(c1)])
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+def test_one_row_evaluate_handle_is_landscape_too_small(session):
+    c1 = stored_plant()
+    handle, _first = _evaluated(session, c1)
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("error_code") == "landscape_too_small"
     assert payload["n_usable"] == 1
     assert payload["ingested_into_admitted_cache"] is False
@@ -5603,22 +4217,15 @@ def test_one_row_evaluate_handle_is_landscape_too_small():
     assert "frontier_points" not in payload
 
 
-def test_admitted_lookup_handle_ranks_energy_cases():
-    session = new_session()
-    with bind_tool_session(session):
-        lookup = _data_rank_evaluate_handle(tea.lookup_admitted_process_records(
-            target_polymer="LDPE",
-            solvent="Dodecane",
-            energy_cases=["C1", "C2", "C3"],
-        ))
-        assert lookup.get("success") is True
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=lookup,
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+def test_admitted_lookup_handle_ranks_energy_cases(session):
+    lookup = data_of(tea.lookup_admitted_process_records(
+        target_polymer="LDPE",
+        solvent="Dodecane",
+        energy_cases=["C1", "C2", "C3"],
+    ))
+    assert lookup.get("success") is True
+    handle = store_rows(session, lookup)
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("success") is True
     assert payload["n_landscape_points"] == 3
     assert payload["n_landscape_points"] == len(payload["landscape_points"])
@@ -5632,41 +4239,22 @@ def test_admitted_lookup_handle_ranks_energy_cases():
         assert point["safety_standing"]["status"] == "not_requested"
 
 
-def test_evaluate_process_sensitivity_handle_ranks():
-    record = _record_by_label("ldpe-route-c1")
-    session = new_session()
-    with bind_tool_session(session):
-        wrapped = dispatch(
-            "evaluate_process",
-            mode="sensitivity",
-            process_config=_public_from_record(record),
-            parameter="solvent_price",
-            engine_mode="auto",
-        )
-        retired = dispatch(
-            "analyze_tea_sensitivity",
-            scenario=_public_from_record(record),
-            parameter="solvent_price",
-            engine_mode="auto",
-        )
-        assert wrapped.get("available") is True
-        assert retired.get("available") is False
-        assert retired.get("refusal") == "unknown_tool"
-        engine = _data_rank_evaluate_handle(tea.analyze_tea_sensitivity(
-            _public_from_record(record),
-            parameter="solvent_price",
-            engine_mode="auto",
-        ))
-        engine_handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=engine,
-        )
-        wrapped_rank = _data_rank_evaluate_handle(tea.rank_landscape(handle=wrapped["handle"]))
-        engine_rank = _data_rank_evaluate_handle(tea.rank_landscape(handle=engine_handle))
+def test_evaluate_process_sensitivity_handle_ranks(session):
+    record = stored_plant()
+    wrapped = dispatch(
+        "evaluate_process", mode="sensitivity", process_config=plant_of(record), parameter="solvent_price"
+    )
+    retired = dispatch("analyze_tea_sensitivity", scenario=plant_of(record), parameter="solvent_price")
+    assert wrapped.get("available") is True
+    assert retired.get("available") is False
+    assert retired.get("refusal") == "unknown_tool"
+    engine = data_of(tea.analyze_tea_sensitivity(plant_of(record), parameter="solvent_price"))
+    engine_handle = store_rows(session, engine)
+    wrapped_rank = data_of(tea.rank_landscape(handle=wrapped["handle"]))
+    engine_rank = data_of(tea.rank_landscape(handle=engine_handle))
     rows = [
-        row for row in wrapped["data"]["sensitivity_rows"]
+        row
+        for row in wrapped["data"]["sensitivity_rows"]
         if row.get("success") and row.get("msp_usd_per_kg") is not None
     ]
     assert len(rows) >= 2
@@ -5681,13 +4269,8 @@ def test_evaluate_process_sensitivity_handle_ranks():
         assert payload["n_frontier_points"] == len(payload["frontier_points"])
         assert payload["n_usable"] >= 2
         assert payload["ingested_into_admitted_cache"] is False
-        prices = {
-            float(row["solvent_price_usd_per_kg"]) for row in rows
-        }
-        ranked_prices = {
-            float(point["solvent_price_usd_per_kg"])
-            for point in payload["landscape_points"]
-        }
+        prices = {float(row["solvent_price_usd_per_kg"]) for row in rows}
+        ranked_prices = {float(point["solvent_price_usd_per_kg"]) for point in payload["landscape_points"]}
         assert ranked_prices == prices
         pair_ids = [point["pair_id"] for point in payload["landscape_points"]]
         assert len(set(pair_ids)) == len(pair_ids)
@@ -5698,99 +4281,72 @@ def test_evaluate_process_sensitivity_handle_ranks():
             assert point["safety_standing"]["status"] == "not_requested"
 
 
-def test_screening_handle_cannot_be_ranked():
-    session = new_session()
-    with bind_tool_session(session):
-        screen = dispatch(
-            "screen_polymer_separation",
-            feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
-            temperature_max_c=140.0, top_k=20,
-        )
-        assert screen.get("handle")
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=screen["handle"]))
+def test_screening_handle_cannot_be_ranked(session):
+    screen = dispatch(
+        "screen_polymer_separation",
+        feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
+        temperature_max_c=140.0, top_k=20,
+    )
+    assert screen.get("handle")
+    payload = data_of(tea.rank_landscape(handle=screen["handle"]))
     assert payload.get("error_code") == "not_economics_handle"
     assert "landscape_points" not in payload
 
 
-def test_rank_handle_cannot_be_ranked_as_tool1():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, first = _store_evaluate(
-            session,
-            [_public_from_record(c1), _public_from_record(c2)],
-        )
-        ranked = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
-        rank_handle = store_handle(
-            session,
-            tool="rank_landscape",
-            source_basis="tea_cache_exact",
-            data=ranked,
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=rank_handle))
+def test_rank_handle_cannot_be_ranked_as_tool1(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    handle, first = _evaluated(session, c1, c2)
+    ranked = data_of(tea.rank_landscape(handle=handle))
+    rank_handle = store_rows(session, ranked, tool="rank_landscape")
+    payload = data_of(tea.rank_landscape(handle=rank_handle))
     assert first.get("success") is True
     assert payload.get("error_code") == "not_economics_handle"
 
 
-def test_unknown_handle_is_not_a_fingerprint_lookup():
-    session = new_session()
-    with bind_tool_session(session):
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle="no-such-handle"))
-        empty = _data_rank_evaluate_handle(tea.rank_landscape(handle=""))
+def test_unknown_handle_is_not_a_fingerprint_lookup(session):
+    payload = data_of(tea.rank_landscape(handle="no-such-handle"))
+    empty = data_of(tea.rank_landscape(handle=""))
     assert payload.get("error_code") == "unknown_handle"
     assert empty.get("error_code") == "unknown_handle"
     assert payload.get("error_code") != "missing_campaign_fingerprint"
 
 
-def test_extra_fingerprint_does_not_locate_a_campaign():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        handle, _first = _store_evaluate(
-            session,
-            [_public_from_record(c1), _public_from_record(c2)],
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(
-            handle=handle,
-            campaign_fingerprint="ff" * 32,
-        ))
+def test_extra_fingerprint_does_not_locate_a_campaign(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    handle, _first = _evaluated(session, c1, c2)
+    payload = data_of(tea.rank_landscape(handle=handle, campaign_fingerprint="ff" * 32))
     assert payload.get("success") is True
-    assert payload.get("error_code") not in {
-        "campaign_not_registered", "missing_campaign_fingerprint",
-    }
+    assert payload.get("error_code") not in {"campaign_not_registered", "missing_campaign_fingerprint"}
     assert payload["n_landscape_points"] == 2
 
 
-def test_mixed_fingerprints_on_one_handle_refuse():
-    c1 = _record_by_label("ldpe-route-c1")
-    row_a = _public_from_record(c1)
-    row_a.update({
-        "msp_usd_per_kg": 1.0,
-        "gwp_kg_co2e_per_kg": 0.4,
-        "success": True,
-        "engine_mode": "cache",
-        "campaign_fingerprint": "aa" * 32,
-        "label": "row-a",
-    })
+def test_mixed_fingerprints_on_one_handle_refuse(session):
+    c1 = stored_plant()
+    row_a = plant_of(c1)
+    row_a.update(
+        {
+            "msp_usd_per_kg": 1.0,
+            "gwp_kg_co2e_per_kg": 0.4,
+            "success": True,
+            "engine_mode": "cache",
+            "campaign_fingerprint": "aa" * 32,
+            "label": "row-a",
+        }
+    )
     row_b = dict(row_a)
     row_b["msp_usd_per_kg"] = 2.0
     row_b["energy_case"] = "C2"
     row_b["campaign_fingerprint"] = "bb" * 32
     row_b["label"] = "row-b"
-    session = new_session()
-    with bind_tool_session(session):
-        handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data={
-                "success": True,
-                "comparison_rows": [row_a, row_b],
-            },
-        )
-        payload = _data_rank_evaluate_handle(tea.rank_landscape(handle=handle))
+    handle = store_handle(
+        session,
+        tool="evaluate_process",
+        source_basis="tea_cache_exact",
+        data={"success": True, "comparison_rows": [row_a, row_b]},
+    )
+    payload = data_of(tea.rank_landscape(handle=handle))
     assert payload.get("error_code") == "mixed_campaign_basis"
     assert "landscape_points" not in payload
 
@@ -5804,21 +4360,14 @@ def test_handle_is_native_not_a_consumer():
     assert "handle" not in (schemas["rank_landscape"]["parameters"].get("required") or [])
 
 
-def test_dispatch_ranks_the_evaluate_handle():
-    c1 = _record_by_label("ldpe-route-c1")
-    c2 = _record_by_label("ldpe-route-c2")
-    session = new_session()
-    with bind_tool_session(session):
-        evaluated = dispatch(
-            "evaluate_process",
-            mode="evaluate",
-            process_configs=[_public_from_record(c1), _public_from_record(c2)],
-            engine_mode="auto",
-        )
-        assert evaluated.get("available") is True
-        handle = evaluated.get("handle")
-        assert handle
-        ranked = dispatch("rank_landscape", handle=handle)
+def test_dispatch_ranks_the_evaluate_handle(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    evaluated = dispatch("evaluate_process", mode="evaluate", process_configs=[plant_of(c1), plant_of(c2)])
+    assert evaluated.get("available") is True
+    handle = evaluated.get("handle")
+    assert handle
+    ranked = dispatch("rank_landscape", handle=handle)
     assert ranked.get("available") is True
     assert ranked.get("source_basis") == "tea_cache_exact"
     data = ranked["data"]
@@ -5828,44 +4377,23 @@ def test_dispatch_ranks_the_evaluate_handle():
 
 
 # --- rank_landscape source=process_rows: dispatch and argument guards (the residual_route source is gone).
-def test_process_rows_pareto_dominance_serves_through_dispatch():
-    session = new_session()
-    with bind_tool_session(session):
-        c1 = _record_by_label("ldpe-route-c1")
-        c2 = _record_by_label("ldpe-route-c2")
-        batch = _data(tea.evaluate_process(
-            mode="evaluate",
-            process_configs=[
-                _public_from_record(c1),
-                _public_from_record(c2),
-            ],
-            engine_mode="auto",
-        ))
-        assert batch.get("success") is True
-        batch_handle = store_handle(
-            session,
-            tool="evaluate_process",
-            source_basis="tea_cache_exact",
-            data=batch,
-        )
-        process_rows = dispatch(
-            "rank_landscape",
-            source="process_rows",
-            operation="pareto_dominance",
-            handle=batch_handle,
-        )
-        assert process_rows.get("available") is True
-        assert process_rows["data"]["source"] == "process_rows"
-        assert process_rows["data"]["operation"] == "pareto_dominance"
-        assert process_rows["data"].get("n_frontier_points") >= 1
+def test_process_rows_pareto_dominance_serves_through_dispatch(session):
+    c1 = stored_plant()
+    c2 = stored_plant("ldpe-route-c2")
+    batch = ask("evaluate", process_configs=[plant_of(c1), plant_of(c2)])
+    assert batch.get("success") is True
+    batch_handle = store_rows(session, batch)
+    process_rows = dispatch(
+        "rank_landscape", source="process_rows", operation="pareto_dominance", handle=batch_handle
+    )
+    assert process_rows.get("available") is True
+    assert process_rows["data"]["source"] == "process_rows"
+    assert process_rows["data"]["operation"] == "pareto_dominance"
+    assert process_rows["data"].get("n_frontier_points") >= 1
 
 
 def test_objective_on_process_rows_is_not_applicable():
-    payload = _data(tea.rank_landscape(
-        source="process_rows",
-        operation="pareto_dominance",
-        objective="min_cost",
-    ))
+    payload = data_of(tea.rank_landscape(source="process_rows", operation="pareto_dominance", objective="min_cost"))
     assert payload.get("error_code") == "not_applicable_in_source"
     assert payload.get("inapplicable_fields") == ["objective"]
     assert payload.get("source") == "process_rows"
@@ -5873,10 +4401,6 @@ def test_objective_on_process_rows_is_not_applicable():
 
 # --- from test_contaminant_leftovers_cl4.py: CL-4: a wash is visible to TEA and is not silently free.
 _DEHP = "di-(2-ethylhexyl) phthalate (DEHP)"
-
-
-def _data_contaminant_leftovers_cl4(raw: str) -> dict:
-    return parse_tool_result(raw)["data"]
 
 
 def _wash(**kwargs) -> dict:
@@ -5965,10 +4489,6 @@ _WASH_BASIS = ("solvent_charge", "vessel", "residence_time", "waste_mass")
 # Measured on fff5c2c: a leaching wash (at position 0 or later) reaches TEA and refuses
 # incomplete_stage_basis_grid; a STRAP dissolution with contaminants is costed as before. The wash and
 # STRAP tests below exercise each case (the routing table that restated this was a literal in this file).
-
-
-def _data_contaminant_leftovers_cl6(raw: str) -> dict:
-    return parse_tool_result(raw)["data"]
 
 
 def _refuse_fields(payload: dict) -> None:
@@ -6117,12 +4637,7 @@ def test_strap_stamp_is_inert_to_cached_msp(monkeypatch):
 
 # --- Cursor code review, TEA findings (2026-09-26): each test fails on 32a755de.
 
-_REVIEW_BASE = {
-    "target_polymer": "LDPE", "solvent": "Dodecane", "target_mass_percent": 55.0,
-    "processing_capacity_mt_per_yr": 20000.0, "energy_case": "C1", "dissolution_temperature_c": 145.0,
-    "precipitation_temperature_c": 25.0, "solvent_price_usd_per_kg": 4.08, "solvent_loss_pct": 0.01,
-    "feedstock_distance_km": 0.0, "dissolution_capacity": 3.0, "labor_cost_usd_per_employee_yr": 120000.0,
-}
+_REVIEW_BASE = plant_of(stored_plant())
 
 
 def _review_config(**changes):
@@ -6284,7 +4799,7 @@ def test_a_string_switch_in_the_serve_key_means_what_it_says():
 def test_a_sweep_reports_its_base_record_apart_and_grouped_form_says_it_does_not_reshape():
     """B03-R3, B03-R1: the C1 route record came back among the sweep's rows, counted and unflagged; grouped_comparison
     was echoed as if the records had been grouped."""
-    payload = _data(tea.lookup_admitted_process_records(
+    payload = data_of(tea.lookup_admitted_process_records(
         target_polymer="LDPE", solvent="Dodecane", sensitivity_axes=["solvent_price"],
         record_form="grouped_comparison",
     ))
@@ -6309,21 +4824,17 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
 
 
 @pytest.mark.parametrize("energy_case", ["C1", "C2"])
-def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(energy_case):
-    record = _record_with_energy(energy_case)
-    session = new_session()
-    with bind_tool_session(session):
-        sent = _data(tea.evaluate_process(mode="evaluate", process_config=_public_from_record(record)))
-        handle = store_handle(session, tool="evaluate_process", source_basis="tea_cache_exact", data=sent)
-        shortlist = _shortlist(_item_from_record(record))
-        answers = [
-            sent,
-            _data(tea.evaluate_process(mode="evaluate", handle=handle)),
-            _data(tea.evaluate_process(mode="evaluate", handle=handle, screening_shortlist=shortlist)),
-            _data(tea.evaluate_process(
-                mode="evaluate", screening_shortlist=shortlist, held_process_basis=_held_from_record(record),
-            )),
-        ]
+def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(energy_case, session):
+    record = stored_plant(f"ldpe-route-{energy_case.lower()}")
+    sent = ask("evaluate", process_config=plant_of(record))
+    handle = store_rows(session, sent)
+    shortlist = shortlist_of(item_of(record))
+    answers = [
+        sent,
+        ask("evaluate", handle=handle),
+        ask("evaluate", handle=handle, screening_shortlist=shortlist),
+        ask("evaluate", screening_shortlist=shortlist, held_process_basis=held_of(record)),
+    ]
     for payload in answers:
         assert payload["success"] is True and payload["lowest_msp_scenario"]
         assert set(payload["process_basis"]) <= set(payload["field_origin"])
@@ -6338,9 +4849,7 @@ def test_a_stage_with_part_of_its_chem21_scores_is_looked_up():
 
 def test_one_plant_or_a_list_of_plants_not_both():
     """B03-R8: both were run, so the single plant ran twice when it was also in the list."""
-    payload = _data(tea.evaluate_process(
-        mode="evaluate", process_config=dict(_REVIEW_BASE), process_configs=[dict(_REVIEW_BASE)],
-    ))
+    payload = ask("evaluate", process_config=dict(_REVIEW_BASE), process_configs=[dict(_REVIEW_BASE)])
     assert payload["error_code"] == "conflicting_process_config_arguments"
 
 
@@ -6349,7 +4858,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
     reported as the case that ran. They now take the first-run sheet's defaults (the generic-factory 35 C
     precipitation) and come back as defaults."""
     composition, route = _planned_route()
-    record = _record_by_label("ldpe-route-c1")
+    record = stored_plant()
     seen = []
 
     def planted(config, engine_mode, timeout_seconds):
@@ -6374,7 +4883,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
 def test_a_route_stage_without_gwp_is_a_failed_stage_not_a_crash(monkeypatch):
     """B04-R7, B09-R2: the route loop checked MSP, TCI and AOC only, then did float(None) on the GWP."""
     _forbid_pair_record(monkeypatch)
-    _plant_success_with_null_gwp(monkeypatch)
+    _spoil_stored(monkeypatch, {"LDPE": None}, "gwp_kg_co2e_per_kg")
     payload = _cost_route(*_planned_route())
     assert (payload["success"], payload["error_code"]) == (False, "route_stage_failed")
     assert payload["failed_stage"]["error_type"] == "no_finite_gwp"
@@ -6408,8 +4917,8 @@ def test_sensitivity_values_are_discovered_only_from_exact_variants():
     """B04-R5: values came from stored rows matching the twelve fields only; a baseline that burns its leftover
     found price points from plants that do not."""
     scenario = dict(_REVIEW_BASE)
-    found = _data(tea.analyze_tea_sensitivity(scenario=scenario, parameter="solvent_price_usd_per_kg"))
-    burning = _data(tea.analyze_tea_sensitivity(
+    found = data_of(tea.analyze_tea_sensitivity(scenario=scenario, parameter="solvent_price_usd_per_kg"))
+    burning = data_of(tea.analyze_tea_sensitivity(
         scenario={**scenario, "burn_leftover_plastic": True}, parameter="solvent_price_usd_per_kg",
     ))
     assert found.get("success") is True, found
@@ -6418,10 +4927,9 @@ def test_sensitivity_values_are_discovered_only_from_exact_variants():
 
 def test_a_shared_lowest_price_names_every_scenario_that_has_it():
     """B04-R6: the first scenario after a stable sort was named the lowest, and its equal was not marked."""
-    record = _record_by_label("ldpe-route-c1")
-    payload = _data(tea.evaluate_tea_lca_scenarios(
-        [{**_public_from_record(record), "label": "a"}, {**_public_from_record(record), "label": "b"}],
-        engine_mode="auto",
+    record = stored_plant()
+    payload = data_of(tea.evaluate_tea_lca_scenarios(
+        [{**plant_of(record), "label": "a"}, {**plant_of(record), "label": "b"}],
     ))
     assert payload["lowest_msp_tied_scenarios"] == ["a", "b"]
     assert payload["lowest_gwp_tied_scenarios"] == ["a", "b"]
@@ -6531,11 +5039,11 @@ def test_refusals_name_what_the_call_may_contain():
     """Found in the live checks (2026-09-26): the model sent lookup_filter {"polymer": ...} and swept fields inside
     process_config, got refusals that named only the bad key, and after 23 calls concluded wrongly that no
     solvent-price records are stored. Each refusal now names what the call may contain."""
-    lookup = _data(tea.evaluate_process(mode="lookup", lookup_filter={"polymer": "LDPE"}))
+    lookup = ask("lookup", lookup_filter={"polymer": "LDPE"})
     assert lookup["error_code"] == "unknown_process_field"
     assert "target_polymer" in lookup["allowed_keys"] and "sensitivity_axes" in lookup["allowed_keys"]
     assert "a polymer is target_polymer" in lookup["error"]
-    sweep = _data(tea.analyze_tea_sensitivity(scenario=dict(_REVIEW_BASE)))
+    sweep = data_of(tea.analyze_tea_sensitivity(scenario=dict(_REVIEW_BASE)))
     assert sweep["error_code"] == "unsupported_parameter"
     assert "parameter argument, not inside process_config" in sweep["error"]
     with pytest.raises(tea._ScenarioInputError) as error:
@@ -6567,16 +5075,12 @@ def test_the_prompt_does_not_invite_a_claim_that_live_tea_is_missing():
 # Stored results off: the hosted site serves no stored TEA result (owner, 2026-09-30: "nothing should be from cache for
 # now, live tea runs"), so every TEA number is a live run.
 
-def _stored_plant() -> dict:
-    return copy.deepcopy(next(r for r in tea._records() if r["label"] == "ldpe-route-c1")["config"])
-
-
 def test_a_stored_plant_runs_live_where_stored_results_are_off(monkeypatch, tea_engine):
     """auto serves the stored result for a configuration the cache holds; with DISSOLVE_TEA_STORED_RESULTS=off the
     same call runs the live engine, and the panel's check counts it as a live plant."""
     ran = tea_engine.sent
     tea_engine.run = _no_result()
-    config = _stored_plant()
+    config = stored_plant()["config"]
     assert tea._run(config, "auto", 60)["engine_mode"] == "cache" and ran == []
     assert tea._would_start_live_child(config, "auto") is False
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
@@ -6587,9 +5091,9 @@ def test_a_stored_plant_runs_live_where_stored_results_are_off(monkeypatch, tea_
 
 def test_lookups_refuse_where_stored_results_are_off(monkeypatch):
     """A lookup reads stored records only; where they are off it refuses and names the live path instead."""
-    assert _data(tea.evaluate_process(mode="lookup", lookup_filter={"target_polymer": "LDPE"})).get("success") is True
+    assert ask("lookup", lookup_filter={"target_polymer": "LDPE"}).get("success") is True
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
-    data = _data(tea.evaluate_process(mode="lookup", lookup_filter={"target_polymer": "LDPE"}))
+    data = ask("lookup", lookup_filter={"target_polymer": "LDPE"})
     assert data["error_code"] == "stored_results_off" and "live run" in data["error"]
 
 
@@ -6615,13 +5119,11 @@ def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monke
     tea_engine.run = _no_result()
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
     public = dict(tea._DESIGN_POINT_PUBLIC_FIELDS)
-    plant = {public[key]: value for key, value in _stored_plant().items() if key in public}
+    plant = {public[key]: value for key, value in stored_plant()["config"].items() if key in public}
     token = tea.PROCESS_CONFIRMATION.set("confirmed_on_sheet")
     try:
-        pure = _data(tea.evaluate_process(mode="evaluate", process_config={**plant, "target_mass_percent": 100},
-                                          confirm_live_tea=True))
-        almost = _data(tea.evaluate_process(mode="evaluate", process_config={**plant, "target_mass_percent": 99},
-                                            confirm_live_tea=True))
+        pure = ask("evaluate", process_config={**plant, "target_mass_percent": 100}, confirm_live_tea=True)
+        almost = ask("evaluate", process_config={**plant, "target_mass_percent": 99}, confirm_live_tea=True)
     finally:
         tea.PROCESS_CONFIRMATION.reset(token)
     reasons = json.dumps(pure)
@@ -6637,22 +5139,6 @@ def test_a_route_stage_on_a_feed_of_only_its_polymer_is_refused_with_the_reason(
     _feed, route = _planned_route()
     payload = _cost_route({"LDPE": 1.0}, {**route, "final_residue": None}, engine_mode="live", confirm_live_tea=True)
     assert payload["success"] is False and "below 100" in json.dumps(payload)
-
-
-def _nonnull(prop):
-    """An optional argument's schema also admits null since Exploratory 4 (null means not given): its type is
-    [T, "null"] and an enum ends with None. Pins compare the non-null part."""
-    if "enum" in prop and not isinstance(prop.get("type"), (str, list)):
-        return prop
-    t = prop.get("type")
-    if isinstance(t, list):
-        rest = [x for x in t if x != "null"]
-        t = rest[0] if len(rest) == 1 else rest
-    return t
-
-
-def _enum(prop):
-    return [x for x in prop.get("enum") or [] if x is not None]
 
 
 # --- what every refusal says: the call and its error code ---
@@ -6725,13 +5211,13 @@ def test_a_route_stage_in_a_solvent_without_a_price_is_not_costed_and_names_the_
     ("unknown_solvent", "evaluate", {"solvent": "unobtainium"}),
 ])
 def test_a_question_that_cannot_be_answered_says_why(tea_engine, code, mode, args):
-    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
+    plant = plant_of(stored_plant())
     call = {
         "sensitivity": lambda: {"process_config": plant, "parameter": "solvent_price", **args},
         "lookup": lambda: {"lookup_filter": {"target_polymer": "LDPE", **args}},
         "evaluate": lambda: {"process_config": {**plant, **args}},
     }[mode]()
-    payload = _data(tea.evaluate_process(mode=mode, **call))
+    payload = ask(mode, **call)
     assert (payload["success"], payload["error_code"]) == (False, code)
     assert tea_engine.sent == []
 
@@ -6748,12 +5234,11 @@ def test_a_question_that_cannot_be_answered_says_why(tea_engine, code, mode, arg
     ("solvent_loss_pct", -0.01),
 ])
 def test_a_swept_value_that_evaluate_refuses_is_refused_before_any_run(tea_engine, parameter, value, confirmed):
-    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
-    evaluated = _data(tea.evaluate_process(mode="evaluate", process_config={**plant, parameter: value}))
-    swept = _data(tea.evaluate_process(
-        mode="sensitivity", process_config=plant, parameter=parameter,
+    plant = plant_of(stored_plant())
+    evaluated = ask("evaluate", process_config={**plant, parameter: value})
+    swept = ask("sensitivity", process_config=plant, parameter=parameter,
         values=[plant[parameter] * 1.01, value], confirm_live_tea=confirmed,
-    ))
+    )
     assert (evaluated["error_code"], swept["error_code"]) == ("invalid_scenario", "invalid_sensitivity_basis")
     assert swept["error"] == evaluated["error"]
     assert tea_engine.sent == []
@@ -6761,18 +5246,17 @@ def test_a_swept_value_that_evaluate_refuses_is_refused_before_any_run(tea_engin
 
 def test_of_several_bad_numbers_the_first_in_field_order_is_named():
     """Whatever the hash seed of the process and the order the caller sent them in."""
-    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
+    plant = plant_of(stored_plant())
     numbers = [names for names in tea._DESIGN_POINT_PUBLIC_FIELDS if names[0] in tea._NUMERIC_FIELDS]
     for index, (first, _public) in enumerate(numbers):
         bad = {public: "x" for _internal, public in reversed(numbers[index:])}
-        payload = _data(tea.evaluate_process(mode="evaluate", process_config={**bad, **plant, **bad}))
+        payload = ask("evaluate", process_config={**bad, **plant, **bad})
         assert (payload["error_code"], payload["error"]) == ("invalid_scenario", f"{first} must be a finite number")
 
 
 def test_field_origin_lists_the_supplied_fields_in_field_order():
-    plant = _public_from_record(_record_by_label("ldpe-route-c1"), irr=0.10)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate", process_config={"label": "mine", **dict(reversed(plant.items()))}))
+    plant = plant_of(stored_plant(), irr=0.10)
+    payload = ask("evaluate", process_config={"label": "mine", **dict(reversed(plant.items()))})
     origin = payload["field_origin"]
     supplied = [name for name, source in origin.items() if source == "supplied"]
     assert supplied == [*tea._PUBLIC_REQUIRED_FIELDS, "irr", "label"]
@@ -6808,8 +5292,7 @@ def _break_model_pin(engine, monkeypatch):
 ])
 def test_an_engine_that_is_not_ready_says_why_and_serves_nothing(monkeypatch, tea_engine, reason, break_it):
     break_it(tea_engine, monkeypatch)
-    payload = _data(tea.evaluate_process(
-        mode="evaluate", process_config=_public_from_record(_record_by_label("ldpe-route-c1"))))
+    payload = ask("evaluate", process_config=plant_of(stored_plant()))
     assert (payload["error_code"], payload["live_tea_reason"]) == ("live_tea_unavailable", reason)
     assert "comparison_rows" not in payload
     assert tea_engine.sent == []
@@ -6830,16 +5313,14 @@ def _another_worker_answered(config, timeout):
 ])
 def test_a_live_run_that_cannot_be_trusted_is_a_failure_not_a_result(tea_engine, error_type, run):
     tea_engine.run = run
-    payload = _data(_start_a_live_run("evaluate"))
+    payload = data_of(_start_a_live_run("evaluate"))
     assert (payload["success"], payload["error_code"]) == (False, "no_simulation_result")
     assert [row["error_type"] for row in payload["failures"]] == [error_type]
 
 
 def test_a_live_run_that_reports_success_without_a_selling_price_is_refused(tea_engine):
-    tea_engine.run = lambda config, timeout: {
-        "success": True, "tea": {"msp_usd_per_kg": None, "tci_usd": 2.0e7, "aoc_usd_per_yr": 3.0e6},
-        "lca": {"gwp_kg_co2e_per_kg": 0.5}}
-    payload = _data(_start_a_live_run("evaluate"))
+    tea_engine.run = _live_result(msp=None)
+    payload = data_of(_start_a_live_run("evaluate"))
     assert (payload["success"], payload["error_code"]) == (False, "no_finite_msp")
     assert [row["error_type"] for row in payload["failures"]] == ["no_finite_msp"]
 
