@@ -29,6 +29,11 @@ dependencies = [
     "langchain-openai>=1.0",
 ]
 
+[project.optional-dependencies]
+# DISSOLVE_BGE_ONNX_INT8 runs on ONNX Runtime; its file was made with this version. Not in the plain install, because
+# Docling reads scanned pages with ONNX Runtime wherever it finds it.
+rag90 = ["onnxruntime==1.23.2"]
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

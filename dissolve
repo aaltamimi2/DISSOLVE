@@ -25,7 +25,8 @@ if [ -z "$UV" ]; then
 fi
 
 [ -d "$ROOT/.venv" ] || say "first run: building the agent environment (.venv)"
-"$UV" sync --project "$ROOT" --locked --quiet
+# The int8 query encoder needs the extra "rag90"; a sync without it would take it out again.
+"$UV" sync --project "$ROOT" --locked --quiet ${DISSOLVE_BGE_ONNX_INT8:+--extra rag90}
 
 # The environment keeps a copy of the pins it was installed from: no copy, or another one, means install.
 if ! cmp -s "$ROOT/requirements-tea.txt" "$ROOT/.venv-tea/.dissolve-pins"; then

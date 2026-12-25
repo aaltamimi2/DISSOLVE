@@ -37,7 +37,8 @@ def launch(tmp_path):
                               env={name: value for name, value in env.items() if value is not None})
         assert done.returncode in (0, 1 if "UV_FAILS" in env else 0), done.stderr
         shown = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
-        did = [line.split()[0] for line in log.read_text().splitlines()]
+        run.uv = log.read_text().splitlines()
+        did = [line.split()[0] for line in run.uv]
         run.settings = {key: shown.get(key) for key in SETTINGS}
         return did, {key: shown[key] for key in KEYS if key in shown}, done.stderr
     run.clone, run.credentials = clone, tmp_path / "home" / ".dissolve" / "credentials.env"
@@ -56,6 +57,12 @@ def test_the_tea_environment_follows_its_pins(launch):
     assert launch()[0] == ["sync"]
     shutil.rmtree(tea)
     assert launch()[0] == ["sync", "venv", "pip"]
+
+
+def test_the_int8_encoder_brings_its_runtime(launch):
+    for encoder, extra in (({}, ""), ({"DISSOLVE_BGE_ONNX_INT8": "/models/a b.onnx"}, " --extra rag90")):
+        launch(**encoder)
+        assert launch.uv[0] == f"sync --project {launch.clone} --locked --quiet{extra}"
 
 
 def test_the_credentials_file_fills_in_what_is_not_exported(launch):
