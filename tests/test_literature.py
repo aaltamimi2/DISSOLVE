@@ -9,16 +9,19 @@ import importlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import statistics
 import struct
 import threading
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy
 import pytest
 
 from dissolve import corpus, research
@@ -197,6 +200,45 @@ def test_a2a4_idf_is_ident_bm25_formula():
     terms = research._PassageTerms(["zxqalpha zxqalpha methods", "other words"])
     assert terms.idf("zxqalpha") == math.log(1.0 + (2 - 1 + 0.5) / (1 + 0.5))
     assert terms.idf("zxqabsent") == math.log(1.0 + (2 + 0.5) / 0.5)
+
+
+def _added_in_order(terms) -> float:
+    total = 0.0
+    for term in terms:
+        total += term
+    return total
+
+
+def test_scores_keep_every_digit_of_a_plain_sum_in_the_same_order(monkeypatch):
+    """The order in which a score's terms are added decides its last digit, and so which passages tie. Another order, or
+    numpy's own sum, must not slip in unseen."""
+    rng = random.Random(3)
+    words = [f"word{number}" for number in range(40)]
+    texts = [" ".join(rng.choices(words, k=rng.randint(20, 90))) for _ in range(300)]
+    query = rng.sample(words, 30)
+    counts = [Counter(text.split()) for text in texts]
+    average = statistics.fmean(count.total() for count in counts)
+    idf = {word: math.log(1.0 + (300 - n + 0.5) / (n + 0.5)) for word in query for n in [sum(word in c for c in counts)]}
+
+    def parts(count, order):
+        length = count.total()
+        return [idf[word] * count[word] * 2.2 / (count[word] + 1.2 * (0.25 + 0.75 * length / average))
+                for word in order if word in count]
+
+    order = list(set(query))
+    scores = research._bm25(query, research._PassageTerms(texts))
+    assert scores == [_added_in_order(parts(count, order)) for count in counts]
+    assert scores != [_added_in_order(parts(count, order[::-1])) for count in counts]
+    assert scores != [_added_in_order(parts(count, sorted(order))) for count in counts]
+    assert scores != [float(numpy.sum(parts(count, order))) for count in counts]
+
+    asked, *stored = [[rng.gauss(0.0, 0.04) for _ in range(research._BGE_DIM)] for _ in range(51)]
+    chunks = [{"chunk_id": f"c{number}"} for number in range(50)]
+    monkeypatch.setattr(research, "_query_vector", lambda dense, query: asked)
+    cosines, _ = research._dense_query_scores(
+        {"dense": {"chunk_ids": [chunk["chunk_id"] for chunk in chunks], "vectors": stored}}, chunks, "query")
+    assert cosines == [max(0.0, _added_in_order(x * y for x, y in zip(row, asked))) for row in stored]
+    assert cosines != [max(0.0, float(numpy.dot(row, asked))) for row in stored]
 
 
 def test_a_corpus_changed_in_memory_is_counted_again_and_two_are_held():
@@ -2044,7 +2086,6 @@ def test_an_int8_model_that_is_not_the_pinned_one_is_refused(monkeypatch, tmp_pa
 def test_queries_are_encoded_one_at_a_time(monkeypatch, tmp_path):
     """ONNX Runtime keeps the peak working memory of the runs it served together, so searches that arrive together on
     the hosted site are encoded one after another."""
-    import numpy
 
     model = _onnx_host(monkeypatch, tmp_path)
     running, most = [], []
