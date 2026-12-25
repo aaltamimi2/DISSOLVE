@@ -405,17 +405,49 @@ def _workbook_solvent_rows() -> tuple[tuple[str, str, str], ...]:
     )
 
 
-def _solvent_where(tokens: Sequence[str]) -> tuple[str, list[str]]:
-    """Match any of the three workbook solvent identity columns."""
-    if not tokens:
-        return "FALSE", []
-    placeholders = ",".join("?" for _ in tokens)
-    sql = (
-        f"(solvent_key IN ({placeholders}) OR "
-        f"solvent_normalized IN ({placeholders}) OR "
-        f"lower(trim(CAST(solvent_raw AS VARCHAR))) IN ({placeholders}))"
-    )
-    return sql, list(tokens) * 3
+@dataclass(frozen=True)
+class _Workbook:
+    """The logD and miscibility tables in memory: rows by contaminant, then by each of the three labels a row gives its
+    solvent. Every row carries its position in the table, because where a solvent has several rows the first one counts."""
+
+    logd: dict[str, dict[str, tuple[int, Optional[float]]]]
+    miscibility: dict[str, dict[str, list[tuple[int, tuple]]]]
+    t_higher_c: dict[str, float]
+    solvent_labels: frozenset[str]
+
+
+def _load_workbook(connection: duckdb.DuckDBPyConnection) -> _Workbook:
+    labels = "solvent_key, solvent_normalized, lower(trim(CAST(solvent_raw AS VARCHAR)))"
+    logd: dict[str, dict[str, tuple[int, Optional[float]]]] = {}
+    miscibility: dict[str, dict[str, list[tuple[int, tuple]]]] = {}
+    t_higher_c: dict[str, float] = {}
+    solvents: set[str] = set()
+    for position, (contaminant, *names, value) in enumerate(connection.execute(
+        f"SELECT contaminant_key, {labels}, logd FROM logd ORDER BY rowid"
+    ).fetchall()):
+        for label in set(names):
+            solvents.add(label)
+            logd.setdefault(contaminant, {}).setdefault(label, (position, value))
+    for position, (contaminant, *names, regime, temperature, boiling, higher, miscible) in enumerate(connection.execute(
+        f"""SELECT contaminant_key, {labels}, temperature_regime, temperature_c, boiling_point_c, t_higher_c, miscible
+            FROM miscibility ORDER BY rowid"""
+    ).fetchall()):
+        for label in set(names):
+            solvents.add(label)
+            miscibility.setdefault(contaminant, {}).setdefault(label, []).append(
+                (position, (regime, temperature, boiling, higher, miscible)))
+            if higher is not None:
+                t_higher_c[label] = max(higher, t_higher_c.get(label, higher))
+    return _Workbook(logd, miscibility, t_higher_c, frozenset(solvents - {None}))
+
+
+def _workbook() -> _Workbook:
+    """The tables behind this thread's connection, read once per connection."""
+    connection = _connection()
+    held = getattr(_LOCAL, "workbook", None)
+    if held is None or held[0] is not connection:
+        held = _LOCAL.workbook = (connection, _load_workbook(connection))
+    return held[1]
 
 
 def _solvent_keys(name: str) -> tuple[str, ...]:
@@ -427,7 +459,11 @@ def _solvent_keys(name: str) -> tuple[str, ...]:
     ``aceticacid`` must reach ``acetic acid``. ``o-xylene`` must not become
     catalog ``xylene`` (p-xylene).
     """
-    raw = _key(name)
+    return _cached_solvent_keys(_key(name), str(name))
+
+
+@lru_cache(maxsize=4096)
+def _cached_solvent_keys(raw: str, name: str) -> tuple[str, ...]:
     resolved = thermo.resolve_solvent(name)
     tokens: list[str] = []
     if raw:
@@ -460,22 +496,17 @@ def _solvent_keys(name: str) -> tuple[str, ...]:
     return tuple(item for item in token_set if item)
 
 
+def _miscibility_rows(solvent: str, contaminant: str) -> dict[int, tuple]:
+    by_label = _workbook().miscibility.get(_key(contaminant), {})
+    return {position: row for label in _solvent_keys(solvent) for position, row in by_label.get(label, ())}
+
+
 def _miscibility(solvent: str, contaminant: str, regime: str) -> dict[str, Any] | None:
-    solvent_keys = _solvent_keys(solvent)
-    if not solvent_keys:
-        return None
-    where, params = _solvent_where(solvent_keys)
-    rows = _connection().execute(
-        f"""SELECT temperature_regime, temperature_c, boiling_point_c,
-                   t_higher_c, miscible
-            FROM miscibility
-            WHERE contaminant_key=? AND {where}
-            ORDER BY CASE WHEN temperature_regime=? THEN 0 ELSE 1 END, rowid""",
-        [_key(contaminant), *params, regime],
-    ).fetchall()
+    """The first row of the pair in this regime, else its first row in any regime."""
+    rows = _miscibility_rows(solvent, contaminant)
     if not rows:
         return None
-    row = rows[0]
+    row = rows[min(rows, key=lambda position: (rows[position][0] != regime, position))]
     return {
         "temperature_regime": row[0], "temperature_c": row[1],
         "boiling_point_c": row[2], "t_higher_c": row[3], "miscible": row[4],
@@ -484,16 +515,7 @@ def _miscibility(solvent: str, contaminant: str, regime: str) -> dict[str, Any] 
 
 def _miscibility_regimes(solvent: str, contaminant: str) -> tuple[str, ...]:
     """Every workbook regime for this pair. Does not require the asked _regime."""
-    solvent_keys = _solvent_keys(solvent)
-    if not solvent_keys:
-        return ()
-    where, params = _solvent_where(solvent_keys)
-    rows = _connection().execute(
-        f"""SELECT DISTINCT temperature_regime FROM miscibility
-            WHERE contaminant_key=? AND {where}""",
-        [_key(contaminant), *params],
-    ).fetchall()
-    return tuple(str(row[0]) for row in rows if row and row[0])
+    return tuple({str(row[0]) for row in _miscibility_rows(solvent, contaminant).values() if row[0]})
 
 
 def _unspecified_only_basis(solvent: str, contaminants: Sequence[str]) -> bool:
@@ -522,46 +544,22 @@ def _leaching_basis(contaminants: Sequence[str]) -> tuple[bool, list[str]]:
 
 
 def _logd(solvent: str, contaminant: str) -> Optional[float]:
-    solvent_keys = _solvent_keys(solvent)
-    if not solvent_keys:
-        return None
-    where, params = _solvent_where(solvent_keys)
-    row = _connection().execute(
-        f"""SELECT logd FROM logd WHERE contaminant_key=? AND {where}
-            ORDER BY rowid LIMIT 1""",
-        [_key(contaminant), *params],
-    ).fetchone()
-    return float(row[0]) if row and row[0] is not None else None
+    by_label = _workbook().logd.get(_key(contaminant), {})
+    rows = [by_label[label] for label in _solvent_keys(solvent) if label in by_label]
+    value = min(rows)[1] if rows else None
+    return float(value) if value is not None else None
 
 
 def _regime(solvent: str, temperature: Optional[float]) -> str:
-    solvent_keys = _solvent_keys(solvent)
-    if temperature is None or not solvent_keys:
+    if temperature is None:
         return "rt"
-    where, params = _solvent_where(solvent_keys)
-    rows = _connection().execute(
-        f"""SELECT t_higher_c FROM miscibility
-            WHERE {where} AND t_higher_c IS NOT NULL""",
-        params,
-    ).fetchall()
-    higher = [float(row[0]) for row in rows if row[0] is not None]
+    by_label = _workbook().t_higher_c
+    higher = [by_label[label] for label in _solvent_keys(solvent) if label in by_label]
     return "t_higher" if higher and temperature >= (25.0 + max(higher)) / 2.0 else "rt"
 
 
 def _solvent_in_workbook(name: str) -> bool:
-    tokens = _solvent_keys(name)
-    if not tokens:
-        return False
-    where, params = _solvent_where(tokens)
-    row = _connection().execute(
-        f"""SELECT 1 FROM (
-              SELECT 1 FROM logd WHERE {where}
-              UNION ALL
-              SELECT 1 FROM miscibility WHERE {where}
-            ) LIMIT 1""",
-        [*params, *params],
-    ).fetchone()
-    return row is not None
+    return not _workbook().solvent_labels.isdisjoint(_solvent_keys(name))
 
 
 def _upper(solvent: str, maximum: Optional[float]) -> float:
