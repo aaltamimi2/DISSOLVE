@@ -916,8 +916,8 @@ def _with_solvent_scope(fn: Callable[..., str]) -> Callable[..., str]:
     @wraps(fn)
     def wrapped(*args: Any, solvent_scope: Any = None, **kwargs: Any) -> str:
         try:
-            bound = bind_query_solvent_scope(solvent_scope)
-            bound.__enter__()
+            if solvent_scope is not None:
+                parse_solvent_scope_token(solvent_scope)
         except ValueError:
             return tool_error(
                 fn.__name__,
@@ -925,10 +925,8 @@ def _with_solvent_scope(fn: Callable[..., str]) -> Callable[..., str]:
                 error_code="invalid_solvent_scope",
                 requested=solvent_scope,
             )
-        try:
+        with bind_query_solvent_scope(solvent_scope):
             return fn(*args, **kwargs)
-        finally:
-            bound.__exit__(None, None, None)
 
     signature = inspect.signature(fn)
     if "solvent_scope" not in signature.parameters:
@@ -2519,9 +2517,8 @@ def screen_target(request: ScreenRequest, target: str) -> TargetScreen:
             else "selectivity_pct"
         )
         attach_lower_hazard_disclosure(
-            shortlist[0], every_solvent, top_k=request.shortlist_limit,
-            decision_metric=value_key, decision_value_key=value_key,
-            decision_unit="wt_pct_solution_concentration" if absolute else "percentage_points",
+            shortlist[0], every_solvent, top_k=request.shortlist_limit, value_key=value_key,
+            unit="wt_pct_solution_concentration" if absolute else "percentage_points",
         )
     return TargetScreen(
         target, retained, shortlist, every_solvent, grid.screened_conditions, grid.exclusions, common_temperature,

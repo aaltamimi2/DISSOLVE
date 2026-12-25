@@ -101,12 +101,10 @@ def eu_ghs(fields: dict[str, Any], eu: dict[str, Any], phrases: dict[str, str]) 
     classification does not is surfaced, not served."""
     codes = list(eu.get("codes") or [])
     statements = [phrases.get(code, code) for code in codes]
-    signals = {match.group(1) for text in statements for match in [re.search(r"\[(Danger|Warning)\b", text)]
-               if match}
     composition = fields["ghs_composition"]
     pubchem_codes = {code for line in composition["provenance"] for code in line["codes"]}
     return {
-        "signal_word": "Danger" if "Danger" in signals else "Warning" if "Warning" in signals else None,
+        "signal_word": safety._signal_word(statements),
         "pictograms": safety._pictograms_for(set(codes)),
         "hazard_statements": statements,
         "basis": eu.get("basis") or "no EU data",
@@ -333,9 +331,9 @@ def check(path: Path) -> list[str]:
             "SELECT count(*) FROM pubchem_safety WHERE ghs_hazard_statements LIKE '%reaction mass%'").fetchone()[0]
         if skipped:
             failures.append(f"{skipped} solvents still carry statements from another substance's EU entry")
-        missing_chem21 = connection.execute("SELECT count(*) FROM chem21_scores").fetchone()[0]
-        if missing_chem21 != len(rows):
-            failures.append(f"CHEM21 scores for {missing_chem21} of {len(rows)} solvents")
+        scored = connection.execute("SELECT count(*) FROM chem21_scores").fetchone()[0]
+        if scored != len(rows):
+            failures.append(f"CHEM21 scores for {scored} of {len(rows)} solvents")
     finally:
         connection.close()
     agreement = guide_agreement(path)

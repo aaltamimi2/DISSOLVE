@@ -1014,14 +1014,8 @@ def _recommended_order(
         else:
             recommended = below_flash
     return attach_lower_hazard_disclosure(
-        recommended,
-        matching,
-        top_k=limit,
-        decision_metric="ordering_window_c",
-        decision_value_key="ordering_window_c",
-        decision_unit="C",
-        legacy_value_key="ordering_window_c",
-        legacy_cost_key="ordering_window_cost_c",
+        recommended, matching, top_k=limit, value_key="ordering_window_c", unit="C",
+        named_cost_key="ordering_window_cost_c",
     )
 
 

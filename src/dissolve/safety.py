@@ -445,6 +445,7 @@ _NONFLAMMABLE_TEXT = re.compile(
 _FLAMMABLE_GAS_TEXT = re.compile(r"\bflammable gas\b|\bNA \(Gas\)", re.I)
 _EXPLODES_TEXT = re.compile(r"\bexplodes?\b", re.I)
 _BOUND = re.compile(r"\b(?:below|above|less than|greater than|under|over)\b|[<>≤≥]", re.I)
+_CLASS_DEFINITION = re.compile(r"\bclass\s+I[ABC]?\b|\bcategory\b", re.I)
 # Closed-cup values from these sources may lower a flash point without a second source (standard, curated values).
 _CLOSED_CUP_TRUSTED = ("International Chemical Safety Cards", "National Institute for Occupational Safety and Health")
 
@@ -467,7 +468,6 @@ def _cup_label(cleaned: str, found: list[dict[str, Any]], index: int) -> str:
         return after[0][1] if after else before[-1][1]
     kinds = {kind for _, kind in labels(cleaned)}
     return kinds.pop() if len(kinds) == 1 else "unspecified"
-_CLASS_DEFINITION = re.compile(r"\bclass\s+I[ABC]?\b|\bcategory\b", re.I)
 
 
 def _flash_point_reading(pairs: list[tuple[str, str]], tolerance_c: float = 3.0) -> dict[str, Any]:
@@ -680,6 +680,12 @@ def _is_echa_notified(source: str) -> bool:
     return "European Chemicals Agency" in source
 
 
+def _signal_word(statements: Sequence[str]) -> Optional[str]:
+    """The strongest signal word in brackets after these hazard statements."""
+    words = {match.group(1) for text in statements for match in [re.search(r"\[(Danger|Warning)\b", text)] if match}
+    return "Danger" if "Danger" in words else "Warning" if "Warning" in words else None
+
+
 def _pictograms_for(codes: set[str]) -> list[str]:
     """The CLP pictograms the kept statements carry, with the precedence rules: no exclamation mark beside a skull,
     nor for irritation beside a corrosion pictogram or respiratory sensitisation."""
@@ -754,10 +760,9 @@ def _compose_ghs(payload: Any) -> dict[str, Any]:
         return next((text for source, text, codes, _ in lines if source in basis_sources and code in codes), None)
 
     statements = list(dict.fromkeys(text for text in (text_for(code) for code in sorted(basis_codes)) if text))
-    signals = {match.group(1) for text in statements for match in [re.search(r"\[(Danger|Warning)\b", text)] if match}
     all_codes = {code for _, _, codes, _ in lines for code in codes}
     return {
-        "signal_word": "Danger" if "Danger" in signals else "Warning" if "Warning" in signals else None,
+        "signal_word": _signal_word(statements),
         "pictograms": _pictograms_for(set(basis_codes)),
         "hazard_statements": statements,
         "basis": basis if lines else "none",
@@ -1010,10 +1015,34 @@ def _volatility(value: Optional[float]) -> str:
     return "very high" if value >= 50 else "high" if value >= 10 else "moderate" if value >= 1 else "low"
 
 
-def _assessment(
-    operating: Optional[float], boiling: Optional[float], flash: Optional[float],
-    autoignition: Optional[float], vapor: Optional[float], vapor_temp: Optional[float],
-) -> dict[str, Any]:
+def _physical_properties(local: Mapping[str, Any], pubchem: Mapping[str, Any]) -> dict[str, Any]:
+    vapor = _number(pubchem.get("vapor_pressure_kpa"))
+    return {
+        "boiling_point_c": _number(local.get("boiling_point_c")),
+        "flash_point_c": _number(pubchem.get("flash_point_c")),
+        "autoignition_c": _number(pubchem.get("autoignition_c")),
+        "vapor_pressure_kpa": vapor,
+        "vapor_pressure_temp_c": _number(pubchem.get("vapor_pressure_temp_c")),
+        "volatility_class": _volatility(vapor),
+        "logp": _number(local.get("logp")),
+    }
+
+
+def _toxicity(pubchem: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "ld50_values": pubchem.get("ld50_values") or [],
+        "lc50_values": pubchem.get("lc50_values") or [],
+        "biodegradation": pubchem.get("biodegradation") or [],
+    }
+
+
+def _assessment(operating: Optional[float], physical: Mapping[str, Any]) -> dict[str, Any]:
+    """What heating the solvent to the operating temperature means, against its boiling point, flash point,
+    autoignition temperature and vapor pressure."""
+    boiling, flash, autoignition = (
+        physical[key] for key in ("boiling_point_c", "flash_point_c", "autoignition_c")
+    )
+    vapor, vapor_temp = physical["vapor_pressure_kpa"], physical["vapor_pressure_temp_c"]
     flags: list[str] = []
     boiling_margin = None if operating is None or boiling is None else boiling - operating
     auto_margin = None if operating is None or autoignition is None else autoignition - operating
@@ -1031,7 +1060,7 @@ def _assessment(
             flags.append("low_autoignition_margin")
     if autoignition is not None and boiling is not None and autoignition - boiling <= 75:
         flags.append("autoignition_close_to_boiling_point")
-    volatility = _volatility(vapor)
+    volatility = physical["volatility_class"]
     vapor_matches_operating = (
         operating is not None and vapor is not None and vapor_temp is not None
         and abs(operating - vapor_temp) <= 10.0
@@ -1061,7 +1090,6 @@ def _assessment(
 
 
 _CHEM21_RECIPE = "Prat2016_CHEM21_GreenChem_18_288"
-_CHEM21_H_TOKEN = re.compile(r"\bH[2-4]\d{2}")
 _CHEM21_RESISTIVITY_THRESHOLD_OHM_M = 1.0e8
 _CHEM21_LABELS = {"chem21_safety": "CHEM21 Safety", "chem21_worst": "CHEM21 worst of S/H/E"}
 
@@ -1107,7 +1135,7 @@ def _chem21_parse_codes(statements: Sequence[Any]) -> list[str]:
     found: set[str] = set()
     for item in statements or []:
         text = str(item)
-        found.update(_CHEM21_H_TOKEN.findall(text))
+        found.update(_GHS_CODE.findall(text))
         for token in ("EUH070", "EUH066", "EUH019"):
             if token in text:
                 found.add(token)
@@ -1195,6 +1223,10 @@ def _chem21_metric_value(payload: Mapping[str, Any], metric: str) -> Optional[in
     return payload.get("chem21_safety_score") if metric == "chem21_safety" else _chem21_worst(payload)
 
 
+def _signal_words_agree(admission: Optional[str], snapshot: Optional[str]) -> Optional[bool]:
+    return None if admission is None or snapshot is None else admission.casefold() == snapshot.casefold()
+
+
 def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[str, Any]:
     statements = list(inputs.get("statements") or [])
     codes = set(_chem21_parse_codes(statements))
@@ -1229,74 +1261,38 @@ def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[s
     if unavailable is None and flash is None and not nonflammable:
         unavailable = "flash_point_missing"
 
-    if flash is None and not nonflammable:
-        safety_score = None
-        ait_applied = False
-        euh019_applied = False
-        resistivity_applied = False
-        clamped = False
-    else:
-        safety_score = 1 if nonflammable else _chem21_safety_basic(flash)
+    safety_score = None
+    ait_applied = euh019_applied = resistivity_applied = False
+    if flash is not None or nonflammable:
         ait_applied = ait is not None and ait < 200.0
         euh019_applied = euh019
-        resistivity_applied = (
-            resistivity is not None
-            and resistivity > _CHEM21_RESISTIVITY_THRESHOLD_OHM_M
-        )
-        if ait_applied:
-            safety_score += 1
-        if euh019_applied:
-            safety_score += 1
-        if resistivity_applied:
-            safety_score += 1
-        clamped = safety_score > 10
-        if clamped:
-            safety_score = 10
+        resistivity_applied = resistivity is not None and resistivity > _CHEM21_RESISTIVITY_THRESHOLD_OHM_M
+        safety_score = min(10, (
+            (1 if nonflammable else _chem21_safety_basic(flash)) + ait_applied + euh019_applied + resistivity_applied
+        ))
 
+    no_statement_score = 1 if registered else 5
+    health_bp_applied = not water and bp is not None and bp < 85.0
+    environment_codes = codes & {"H400", "H410", "H411", "H412", "H413", "H420"}
+    env_default = not water and not registered and not environment_codes
+    env_bp_applied = not water and bp is not None
     if water:
-        health = 1
-        health_bp_applied = False
+        health = environment = 1
     else:
-        base = _chem21_health_base(codes)
-        bp_below = bp is not None and bp < 85.0
-        if base is None:
-            health = (1 if registered else 5) + (1 if bp_below else 0)
-            health_bp_applied = bp_below
-        else:
-            health = base + (1 if bp_below else 0)
-            health_bp_applied = bp_below
-            if health > 10:
-                health = 10
-
-    env_default = False
-    env_bp_applied = False
-    if water:
-        environment = 1
-    else:
-        figures: list[int] = []
-        if h420:
-            figures.append(10)
-        if codes & {"H400", "H410", "H411"}:
-            figures.append(7)
-        if codes & {"H412", "H413"}:
-            figures.append(5)
-        if bp is not None:
-            figures.append(_chem21_environment_bp(bp))
-            env_bp_applied = True
-        if not registered and not (codes & {"H400", "H410", "H411", "H412", "H413", "H420"}):
-            figures.append(5)
-            env_default = True
-        environment = max(figures) if figures else 5
+        health = min(10, (_chem21_health_base(codes) or no_statement_score) + health_bp_applied)
+        environment = max(
+            10 if h420 else 0,
+            7 if environment_codes & {"H400", "H410", "H411"} else 0,
+            5 if environment_codes & {"H412", "H413"} else 0,
+            _chem21_environment_bp(bp) if env_bp_applied else 0,
+            5 if env_default else 0,
+        ) or 5
 
     ranking, ranking_reason = _chem21_ranking(safety_score, health, environment)
     if ranking_reason and unavailable is None:
         unavailable = ranking_reason
     admission_signal = str(inputs.get("admission_signal_word") or "").strip() or None
     snapshot_signal = str(inputs.get("snapshot_signal_word") or "").strip() or None
-    if admission_signal is None or snapshot_signal is None:
-        agreement: Optional[bool] = None
-    else:
-        agreement = admission_signal.casefold() == snapshot_signal.casefold()
     return {
         "chem21_safety_score": safety_score,
         "chem21_health_score": health,
@@ -1323,16 +1319,14 @@ def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[s
             "nonbasis_severe": list(inputs.get("ghs_nonbasis_severe") or []),
         },
         "chem21_adjustments": {
-            "ait_adjustment_applied": bool(safety_score is not None and ait_applied),
-            "euh019_adjustment_applied": bool(safety_score is not None and euh019_applied),
+            "ait_adjustment_applied": ait_applied,
+            "euh019_adjustment_applied": euh019_applied,
             "peroxide_point": (
-                "applied (EU EUH019)" if safety_score is not None and euh019_applied
+                "applied (EU EUH019)" if euh019_applied
                 else "not assessed (listed as a peroxide former, no EU classification)"
                 if str(inputs.get("peroxide_class") or "") in {"A", "B", "C", "D", "disputed"} else "none"
             ),
-            "resistivity_adjustment_applied": bool(
-                safety_score is not None and resistivity_applied
-            ),
+            "resistivity_adjustment_applied": resistivity_applied,
             "decomposition_override": "not_assessed",
             "health_bp_below_85_applied": health_bp_applied,
             "environment_default_for_unknown_reach": env_default,
@@ -1342,17 +1336,15 @@ def _chem21_score_from_inputs(solvent: str, inputs: Mapping[str, Any]) -> dict[s
         "chem21_ghs_source": "pubchem_safety_snapshot",
         "chem21_admission_signal_word": admission_signal,
         "chem21_snapshot_signal_word": snapshot_signal,
-        "chem21_signal_word_agreement": agreement,
+        "chem21_signal_word_agreement": _signal_words_agree(admission_signal, snapshot_signal),
     }
 
 
 def _with_admission_signal(scores: dict[str, Any], solvent: str) -> dict[str, Any]:
     """Stored scores plus whether the solvent table's signal word agrees with the snapshot's."""
     admission = str(thermo.get_solvent_admission_record(solvent).get("ghs_signal_word") or "").strip() or None
-    snapshot = scores.get("chem21_snapshot_signal_word")
     return {**scores, "chem21_admission_signal_word": admission,
-            "chem21_signal_word_agreement": None if admission is None or snapshot is None
-            else admission.casefold() == str(snapshot).casefold()}
+            "chem21_signal_word_agreement": _signal_words_agree(admission, scores.get("chem21_snapshot_signal_word"))}
 
 
 def score_chem21_she(
@@ -1424,32 +1416,12 @@ def build_safety_profile(
     # A grid solvent the card's name misses (H2S is published as Hydrogen Sulfide) gets what the screen finds.
     gscore = _gscore(name, cas) or (_grid_gscore(resolved) if resolved else {})
     curated = _curated(name, cas)
-    vapor = _number(pubchem.get("vapor_pressure_kpa"))
-    vapor_temp = _number(pubchem.get("vapor_pressure_temp_c"))
-    reported_volatility = _volatility(vapor)
     operating = _number(operating_temp_c)
-    volatility = reported_volatility
-    if operating is not None and vapor is not None and (
-        vapor_temp is None or abs(operating - vapor_temp) > 10.0
-    ):
-        volatility = f"{reported_volatility} at reported temperature; unknown at operating temperature"
-    physical = {
-        "boiling_point_c": _number(local.get("boiling_point_c")),
-        "flash_point_c": _number(pubchem.get("flash_point_c")),
-        "autoignition_c": _number(pubchem.get("autoignition_c")),
-        "vapor_pressure_kpa": vapor,
-        "vapor_pressure_temp_c": vapor_temp,
-        "volatility_class": volatility,
-        "logp": _number(local.get("logp")),
-    }
-    assessment = _assessment(
-        operating, physical["boiling_point_c"], physical["flash_point_c"],
-        physical["autoignition_c"], physical["vapor_pressure_kpa"], vapor_temp,
-    )
+    physical = _physical_properties(local, pubchem)
+    assessment = _assessment(operating, physical)
     gaps = [field for field in ("flash_point_c", "autoignition_c", "vapor_pressure_kpa") if physical[field] is None]
-    if operating is not None and vapor is not None and (
-        vapor_temp is None or abs(operating - vapor_temp) > 10.0
-    ):
+    if "vapor_pressure_not_at_operating_temperature" in assessment["flags"]:
+        physical["volatility_class"] += " at reported temperature; unknown at operating temperature"
         gaps.append("vapor_pressure_at_operating_temp")
     if not gscore:
         gaps.append("g_score")
@@ -1486,11 +1458,7 @@ def build_safety_profile(
         "physical_properties": physical,
         "gscore": gscore,
         "ghs": pubchem.get("ghs") or {},
-        "toxicity": {
-            "ld50_values": pubchem.get("ld50_values") or [],
-            "lc50_values": pubchem.get("lc50_values") or [],
-            "biodegradation": pubchem.get("biodegradation") or [],
-        },
+        "toxicity": _toxicity(pubchem),
         "occupational_exposure_limits": pubchem.get("occupational_exposure_limits") or [],
         "peroxide_risk": {
             "peroxide_former_class": peroxide_class,
@@ -1710,11 +1678,9 @@ def attach_lower_hazard_disclosure(
     qualifying_candidates: list[dict[str, Any]],
     *,
     top_k: int,
-    decision_metric: str,
-    decision_value_key: str,
-    decision_unit: str,
-    legacy_value_key: Optional[str] = None,
-    legacy_cost_key: Optional[str] = None,
+    value_key: str,
+    unit: str,
+    named_cost_key: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Attach one common, ranking-neutral Danger-choice disclosure.
 
@@ -1722,6 +1688,8 @@ def attach_lower_hazard_disclosure(
     imply that PubChem was queried during this tool call.  Warning choices are
     searched in the complete qualifying decision set before the public
     shortlist is sliced; unknown signals are never treated as lower hazard.
+    ``value_key`` is the field the screen ranks by. With ``named_cost_key`` an
+    alternative also carries its value and cost under the screen's own names.
     """
     if not recommendation:
         return recommendation
@@ -1733,17 +1701,17 @@ def attach_lower_hazard_disclosure(
         ghs_signal_word=recommendation.get("ghs_signal_word"),
         ghs_source=str(recommendation.get("safety_source") or "local"),
     )
-    recommendation_value = recommendation.get(decision_value_key)
+    recommendation_value = recommendation.get(value_key)
     if not isinstance(recommendation_value, (int, float)):
         raise ValueError(
-            f"Danger recommendation lacks numeric {decision_value_key!r}."
+            f"Danger recommendation lacks numeric {value_key!r}."
         )
 
     alternatives: list[dict[str, Any]] = []
     for rank, candidate in enumerate(qualifying_candidates):
         if str(candidate.get("ghs_signal_word") or "").casefold() != "warning":
             continue
-        candidate_value = candidate.get(decision_value_key)
+        candidate_value = candidate.get(value_key)
         if not isinstance(candidate_value, (int, float)):
             continue
         value = float(candidate_value)
@@ -1755,16 +1723,15 @@ def attach_lower_hazard_disclosure(
                 "local NIH PubChem-derived admission snapshot"
             ),
             "qualifying_rank": rank,
-            "decision_metric": decision_metric,
+            "decision_metric": value_key,
             "decision_value": value,
             "decision_cost": cost,
-            "decision_unit": decision_unit,
+            "decision_unit": unit,
             "outside_top_k": rank >= top_k,
         }
-        if legacy_value_key:
-            alternative[legacy_value_key] = value
-        if legacy_cost_key:
-            alternative[legacy_cost_key] = cost
+        if named_cost_key:
+            alternative[value_key] = value
+            alternative[named_cost_key] = cost
         alternatives.append(alternative)
 
     disclosed = alternatives[:_LOWER_HAZARD_DISCLOSURE_LIMIT]
@@ -2124,21 +2091,7 @@ def fetch_solvent_safety_by_cid(cid: Any = None) -> str:
     fetched_at = datetime.now(timezone.utc).isoformat()
     pubchem = dict(_pubchem(cid_int))
     pubchem["_origin"] = {"source": "live", "fetched_at": fetched_at}
-    vapor = _number(pubchem.get("vapor_pressure_kpa"))
-    vapor_temp = _number(pubchem.get("vapor_pressure_temp_c"))
-    physical = {
-        "boiling_point_c": None,
-        "flash_point_c": _number(pubchem.get("flash_point_c")),
-        "autoignition_c": _number(pubchem.get("autoignition_c")),
-        "vapor_pressure_kpa": vapor,
-        "vapor_pressure_temp_c": vapor_temp,
-        "volatility_class": _volatility(vapor),
-        "logp": None,
-    }
-    assessment = _assessment(
-        None, None, physical["flash_point_c"],
-        physical["autoignition_c"], physical["vapor_pressure_kpa"], vapor_temp,
-    )
+    physical = _physical_properties({}, pubchem)
     profile = {
         "identity": {
             "name": f"CID {cid_int}",
@@ -2148,11 +2101,7 @@ def fetch_solvent_safety_by_cid(cid: Any = None) -> str:
         "physical_properties": physical,
         "gscore": {},
         "ghs": pubchem.get("ghs") or {},
-        "toxicity": {
-            "ld50_values": pubchem.get("ld50_values") or [],
-            "lc50_values": pubchem.get("lc50_values") or [],
-            "biodegradation": pubchem.get("biodegradation") or [],
-        },
+        "toxicity": _toxicity(pubchem),
         "occupational_exposure_limits": pubchem.get("occupational_exposure_limits") or [],
         "peroxide_risk": {
             "peroxide_former_class": "unknown",
@@ -2160,7 +2109,7 @@ def fetch_solvent_safety_by_cid(cid: Any = None) -> str:
             "peroxide_notes": None,
             "sds_storage_category": None,
         },
-        "process_temperature_assessment": assessment,
+        "process_temperature_assessment": _assessment(None, physical),
         "data_gaps": [
             field for field in ("flash_point_c", "autoignition_c", "vapor_pressure_kpa")
             if physical[field] is None
