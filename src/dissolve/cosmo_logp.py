@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -633,6 +634,22 @@ def _parse_worker_payload(stdout: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _run_ln_gamma_worker(request: Mapping[str, Any]) -> subprocess.CompletedProcess[str]:
+    """One request to the isolated COSMO interpreter, JSON on stdin. argv list, shell=False."""
+    env = os.environ.copy()
+    env[COSMO_IN_WORKER_ENV] = "1"
+    return subprocess.run(
+        [str(_cosmo_python()), str(LN_GAMMA_WORKER)],
+        input=json.dumps(request),
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+        env=env,
+        timeout=_cosmo_timeout_s(),
+    )
+
+
 def _ln_gamma_via_subprocess(
     solute_orcacosmo: str | Path,
     solvent_orcacosmo: str | Path,
@@ -642,7 +659,7 @@ def _ln_gamma_via_subprocess(
     parameterization: str,
     import_error: ImportError,
 ) -> float:
-    """Run ln(γ^∞) in the isolated COSMO interpreter. argv list, shell=False."""
+    """Run ln(γ^∞) in the isolated COSMO interpreter."""
     python = _cosmo_python()
     worker = LN_GAMMA_WORKER
     if not python.is_file():
@@ -665,19 +682,8 @@ def _ln_gamma_via_subprocess(
         "solute_fraction": float(solute_fraction),
         "parameterization": str(parameterization),
     }
-    env = os.environ.copy()
-    env[COSMO_IN_WORKER_ENV] = "1"
     try:
-        completed = subprocess.run(
-            [str(python), str(worker)],
-            input=json.dumps(request),
-            capture_output=True,
-            text=True,
-            check=False,
-            shell=False,
-            env=env,
-            timeout=_cosmo_timeout_s(),
-        )
+        completed = _run_ln_gamma_worker(request)
     except subprocess.TimeoutExpired as exc:
         raise CosmoDependencyError(
             "opencosmorspy is required for ln(γ^∞) and is not importable in "
@@ -760,6 +766,49 @@ def ln_gamma_infinite_dilution(
         T=temperature, refst="pure_component",
     )
     return float(engine.calculate()["tot"]["lng"][0][0])
+
+
+def _ln_gamma_key(solute: str | Path, solvent: str | Path, temperature: float) -> tuple:
+    """The two surfaces as they are on disk now, so one replaced meanwhile is computed again."""
+    stats = [Path(path).stat() for path in (solute, solvent)]
+    return (str(solute), str(solvent), temperature, *((stat.st_mtime_ns, stat.st_size) for stat in stats))
+
+
+def _ln_gamma_in_one_run(pairs: Sequence[tuple[Path, Path]], *, temperature: float) -> dict[tuple, float]:
+    """ln(γ^∞) for several (solute, solvent) surfaces from one start of the isolated interpreter, by _ln_gamma_key.
+
+    Only saves the start-up of one process per pair. A pair without a value here, for whatever reason, is computed on
+    its own by the caller, which reports the failure of that pair as it always did.
+    """
+    if (
+        len(pairs) < 2 or importlib.util.find_spec("opencosmorspy") is not None
+        or not _cosmo_python().is_file() or not LN_GAMMA_WORKER.is_file()
+    ):
+        return {}
+    keys = [_ln_gamma_key(solute, solvent, temperature) for solute, solvent in pairs]
+    try:
+        completed = _run_ln_gamma_worker({
+            "pairs": [[str(solute.resolve()), str(solvent.resolve())] for solute, solvent in pairs],
+            "temperature": temperature,
+        })
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if completed.returncode != 0:
+        return {}
+    values = (_parse_worker_payload(completed.stdout) or {}).get("ln_gammas")
+    if not isinstance(values, list) or len(values) != len(keys):
+        return {}
+    return {key: value for key, value in zip(keys, values) if isinstance(value, float)}
+
+
+def _once_per_pair(ln_gamma: Callable[..., float], known: dict[tuple, float]) -> Callable[..., float]:
+    """``ln_gamma`` that computes each pair once. A failure is not kept: the pair is tried again and fails by itself."""
+    def lookup(solute: str | Path, solvent: str | Path, *, temperature: float) -> float:
+        key = _ln_gamma_key(solute, solvent, temperature)
+        if key not in known:
+            known[key] = ln_gamma(solute, solvent, temperature=temperature)
+        return known[key]
+    return lookup
 
 
 def boltzmann_weights(relative_energies_kcal: Sequence[float], *, temperature: float = STANDARD_T) -> list[float]:
@@ -1233,6 +1282,26 @@ def _validation_status(
         "anchor_evaluation": scored,
         "n_anchor_predicted": len(predicted),
     }
+
+
+def _surface_pairs(
+    inchikey: str,
+    solvent_keys: Sequence[str],
+    reference_key: str,
+    *,
+    artifacts_dir: str | Path | None,
+    solvents_dir: str | Path | None,
+) -> list[tuple[Path, Path]]:
+    """Every distinct (solute, solvent) surface pair that the anchors and these solvents need."""
+    anchors = [(solvent_a, solvent_b) for solvent_a, solvent_b, _ours in _anchor_pairs_for_inchikey(inchikey) or ()]
+    pairs: dict[tuple[Path, Path], None] = {}
+    for solvent_key, against in [*anchors, *((key, reference_key) for key in solvent_keys)]:
+        files = _pair_route_files(
+            solvent_key, against, inchikey, artifacts_dir=artifacts_dir, solvents_dir=solvents_dir,
+        )
+        if files is not None:
+            pairs[files["solute"], files["solvent"]] = pairs[files["solute"], files["reference"]] = None
+    return list(pairs)
 
 
 # ======================================================================
@@ -2098,7 +2167,6 @@ def compute_delta_logd(
     Existing .orcacosmo / .cosmo surfaces are reused; 1-octanol DFT is not started.
     """
     ingested = ingest_smiles(smiles)
-    gamma_fn = ln_gamma if ln_gamma is not None else ln_gamma_infinite_dilution
     base = {
         "dft_ran": False,
         "reference": None if reference is None else str(reference).strip() or None,
@@ -2142,6 +2210,14 @@ def compute_delta_logd(
         payload["validation_status"] = VALIDATION_NO_BASIS
         payload["validated_ok"] = False
         return payload
+    solvent_rows = [resolve_solvent(name, solvents_dir=solvents_dir) for name in solvents]
+    known: dict[tuple, float] = {}
+    if ln_gamma is None:
+        served = [row["solvent_key"] for row in solvent_rows if row["success"]]
+        known = _ln_gamma_in_one_run(_surface_pairs(
+            inchikey, served, payload["reference"], artifacts_dir=artifacts_dir, solvents_dir=solvents_dir,
+        ), temperature=STANDARD_T)
+    gamma_fn = _once_per_pair(ln_gamma if ln_gamma is not None else ln_gamma_infinite_dilution, known)
     validation = _validation_status(
         inchikey,
         artifacts_dir=artifacts_dir,
@@ -2153,8 +2229,7 @@ def compute_delta_logd(
     if "anchor_evaluation" in validation:
         payload["anchor_evaluation"] = validation["anchor_evaluation"]
 
-    for name in solvents:
-        solvent_row = resolve_solvent(name, solvents_dir=solvents_dir)
+    for solvent_row in solvent_rows:
         row: dict[str, Any] = {
             "query": solvent_row["query"],
             "solvent_key": solvent_row["solvent_key"],

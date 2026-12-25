@@ -2,6 +2,7 @@
 """JSON stdin → ln(γ^∞) on stdout. File-path loads cosmo_logp (no dissolve import).
 
 P-4b engine bridge. Request is JSON. No shell. User SMILES is not argv.
+``{"solute", "solvent"}`` asks for one value, ``{"pairs": [[solute, solvent], ...]}`` for a list, null where one failed.
 """
 from __future__ import annotations
 
@@ -23,6 +24,28 @@ sys.modules["dissolve_cosmo_logp"] = cl
 _spec.loader.exec_module(cl)
 
 
+def _ln_gamma(solute: str, solvent: str, request: dict) -> float:
+    return cl.ln_gamma_infinite_dilution(
+        solute,
+        solvent,
+        temperature=float(request.get("temperature") or cl.STANDARD_T),
+        solute_fraction=float(request.get("solute_fraction") or 1e-5),
+        parameterization=str(
+            request.get("parameterization") or "openCOSMORS24a"
+        ),
+    )
+
+
+def _ln_gammas(request: dict) -> list[float | None]:
+    values: list[float | None] = []
+    for solute, solvent in request["pairs"]:
+        try:
+            values.append(float(_ln_gamma(solute, solvent, request)))
+        except Exception:  # the caller asks for this pair again on its own, and that run names the error
+            values.append(None)
+    return values
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -35,16 +58,12 @@ def main() -> int:
         json.dump({"ok": False, "error": "request must be a JSON object"}, sys.stdout)
         sys.stdout.write("\n")
         return 2
+    if "pairs" in request:
+        json.dump({"ok": True, "ln_gammas": _ln_gammas(request)}, sys.stdout)
+        sys.stdout.write("\n")
+        return 0
     try:
-        value = cl.ln_gamma_infinite_dilution(
-            request["solute"],
-            request["solvent"],
-            temperature=float(request.get("temperature") or cl.STANDARD_T),
-            solute_fraction=float(request.get("solute_fraction") or 1e-5),
-            parameterization=str(
-                request.get("parameterization") or "openCOSMORS24a"
-            ),
-        )
+        value = _ln_gamma(request["solute"], request["solvent"], request)
     except Exception as exc:
         json.dump(
             {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
