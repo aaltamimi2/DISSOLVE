@@ -905,7 +905,8 @@ def literature_gate_on() -> bool:
 
 
 #: DISSOLVE_LITERATURE_ENGINE=rag90 serves the 89-paper Sol design (rag90-final-v1-r03-sol) for hybrid, non-strict
-#: searches of the corpus it was built on. Unset, the served hybrid ranking is unchanged.
+#: searches of the corpus it was built on; the user's own libraries keep the served ranking. Unset, the served hybrid
+#: ranking is unchanged.
 _ENV_LITERATURE_ENGINE = "DISSOLVE_LITERATURE_ENGINE"
 RAG90_ENGINE_ID = "rag90-final-v1-r03-sol"
 #: The RAG-90 design fills a budget of text, not a number of passages: 1,400 characters per passage asked for.
@@ -1026,7 +1027,9 @@ def search_literature_corpus(
             knowledgebase=_slug(knowledgebase),
             reason="empty_corpus",
         )
-    engine = "rag90" if mode == "hybrid" and strict_verifier is None and literature_engine() == "rag90" else "served"
+    engine = literature_engine()
+    if mode != "hybrid" or strict_verifier is not None or not _is_product_knowledgebase(knowledgebase):
+        engine = "served"
     gate = strict_verifier is None and literature_gate_on() and engine == "served"
     extra: dict[str, Any] = {}
     if engine == "rag90":

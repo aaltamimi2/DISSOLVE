@@ -34,9 +34,9 @@ def _index(ids: list[str]) -> dict:
 
 
 def _search(monkeypatch, index: dict, *, top_k: int = 5, mode: str = "hybrid",
-            query: str = "solvents for polystyrene") -> dict:
+            query: str = "solvents for polystyrene", library: str = research._PRODUCT_KNOWLEDGEBASE) -> dict:
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
-    return parse_tool_result(research.search_literature_corpus(query, top_k=top_k, retrieval_mode=mode))
+    return parse_tool_result(research.search_literature_corpus(query, library, top_k=top_k, retrieval_mode=mode))
 
 
 def test_the_served_ranking_stays_unless_the_rag90_engine_is_selected(monkeypatch):
@@ -67,6 +67,19 @@ def test_rag90_refuses_a_corpus_it_was_not_built_on(monkeypatch):
     result = _search(monkeypatch, _index(["T5-a", "T5-b", "T5-extra"]))
     assert result["data"]["error_code"] == "retrieval_failed"
     assert "rag90_corpus_mismatch" in result["data"]["error"]
+
+
+def test_a_library_of_the_user_keeps_the_served_ranking(monkeypatch):
+    index = {**_index(["a", "b"]), "knowledgebase": "user-library"}
+    index["dense"] = {**research._BGE_RECIPE, "chunk_ids": ["a", "b"], "vectors": [[1.0] + [0.0] * 767] * 2}
+    monkeypatch.setattr(research, "_query_vector", lambda dense, query: [1.0] + [0.0] * 767)
+    monkeypatch.setenv("DISSOLVE_PAIR_RERANK", "off")
+    monkeypatch.delenv("DISSOLVE_LITERATURE_ENGINE", raising=False)
+    served = _search(monkeypatch, index, query="passage", library="user-library")
+    monkeypatch.setenv("DISSOLVE_LITERATURE_ENGINE", "rag90")
+    monkeypatch.setattr(rag90_search, "search", lambda query, budget: pytest.fail("ranked a library of the user"))
+    assert _search(monkeypatch, index, query="passage", library="user-library") == served
+    assert [row["chunk_id"] for row in served["data"]["results"]] == ["a", "b"]
 
 
 def test_without_onnxruntime_the_search_tool_answers_with_its_own_error(monkeypatch, tmp_path):
