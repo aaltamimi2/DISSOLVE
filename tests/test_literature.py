@@ -89,6 +89,17 @@ def _fake_encoder():
     return fake
 
 
+def _forbid_encoder(monkeypatch):
+    """Fail on any use of the encoder. A search that needs it is made first: it has to end at the stand-in, or the
+    stand-in guards nothing."""
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("the encoder was loaded")
+
+    monkeypatch.setattr(research, "_dense_vectors", forbidden)
+    with pytest.raises(AssertionError, match="the encoder was loaded"):
+        research._search_index(_index([_chunk("c-a", "alpha methods solvent")]), "alpha", 5, "hybrid")
+
+
 def _projection(rows: list[dict]) -> list[dict]:
     return [{key: row[key] for key in IDENT_FIELDS} for row in rows]
 
@@ -151,10 +162,7 @@ def test_a1l_live_rows_ident_search_index(monkeypatch, tmp_path):
 
 
 def test_a1l_sparse_mode_ident_and_refuse_skips_encoder(monkeypatch, tmp_path):
-    def boom(*_args, **_kwargs):
-        raise AssertionError("A-1L sparse refuse must not load the encoder")
-
-    monkeypatch.setattr(research, "_dense_vectors", boom)
+    _forbid_encoder(monkeypatch)
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
     index = _index([_chunk("c-a", "alpha methods solvent")])
     research._save_index(index)
@@ -204,10 +212,7 @@ def test_a2a4_coverage_star_is_max_over_sparse_gated():
 
 def test_a2a4_floor_refuses_before_encoder_in_all_three_modes(monkeypatch):
     monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")  # the gate as the paper's served R3 applied it
-    def boom(*_args, **_kwargs):
-        raise AssertionError("A-2A4 floor must refuse before the encoder")
-
-    monkeypatch.setattr(research, "_dense_vectors", boom)
+    _forbid_encoder(monkeypatch)
     index = _index([
         _chunk("c-neural", "neural network solvent screening"),
         _chunk("c-other", "polymer solubility methods"),
@@ -223,10 +228,7 @@ def test_a2a4_floor_refuses_before_encoder_in_all_three_modes(monkeypatch):
 
 
 def test_a2a4_no_floor_skips_encoder_on_invented_tokens(monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise AssertionError("invented tokens must not load the encoder")
-
-    monkeypatch.setattr(research, "_dense_vectors", boom)
+    _forbid_encoder(monkeypatch)
     index = _index([_chunk("c-a", "alpha methods solvent")])
     assert research._search_index(index, "xylophone quokka zzzyx", 5, "hybrid") == []
     assert research.coverage_star(index, "xylophone quokka zzzyx") == 0.0
@@ -1225,10 +1227,7 @@ def test_d1_served_components_sum_to_final(monkeypatch):
 
 
 def test_d1_constructed_refuse_does_not_load_minilm(monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise AssertionError("refuse path must not load MiniLM")
-
-    monkeypatch.setattr(research, "_dense_vectors", boom)
+    _forbid_encoder(monkeypatch)
     index = _index_dense_retrieval_d1()
     assert research._search_index(index, NONSENSE_QUERY, 5, "hybrid") == []
     assert research._search_index(index, ABSENT_SUBJECT, 5, "hybrid") == []

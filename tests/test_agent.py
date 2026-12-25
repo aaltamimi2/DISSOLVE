@@ -5559,11 +5559,7 @@ def test_compact_keeps_ranked_path_index_on_triple():
 
 
 def test_m1_rerank_refuses_and_m5_keeps_original_thermo_rank(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         parent = dispatch("plan_multistage_separation", feed_polymers=_PAIR)
@@ -5615,11 +5611,7 @@ def test_m1_rerank_refuses_and_m5_keeps_original_thermo_rank(monkeypatch):
 
 
 def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         branched = dispatch(
@@ -5722,11 +5714,7 @@ def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
 
 
 def test_planner_routes_process_rows_locators_are_not_applicable(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     locators = (
         {"target_polymer": "LDPE"},
@@ -5768,11 +5756,7 @@ def test_planner_routes_process_rows_locators_are_not_applicable(monkeypatch):
 
 
 def test_planner_routes_residual_kwargs_are_unknown_extras(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     residual_kwargs = (
         {"scenario": "B"},
@@ -5813,11 +5797,7 @@ def test_planner_routes_residual_kwargs_are_unknown_extras(monkeypatch):
 
 
 def test_planner_routes_objective_on_pareto_is_not_applicable(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         branched = dispatch(
@@ -5857,11 +5837,7 @@ def test_planner_routes_objective_on_pareto_is_not_applicable(monkeypatch):
 
 
 def test_planner_routes_axes_on_sort_are_not_applicable(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     axis_kwargs = (
         {"x_metric": "bottleneck_selectivity_pct"},
@@ -5916,11 +5892,7 @@ def test_planner_routes_axes_on_sort_are_not_applicable(monkeypatch):
 
 
 def test_planner_routes_mixed_polymer_grouping_is_not_applicable(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("planner_routes must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         branched = dispatch(
@@ -6168,10 +6140,15 @@ def _public_from_record(record: dict, **overrides) -> dict:
 
 
 def _forbid_live(monkeypatch):
+    """Fail on any live run. A confirmed one is asked for first: it has to end at the stand-in, or the stand-in guards
+    nothing."""
     def forbidden(*args, **kwargs):
-        raise AssertionError("evaluate must not start BioSTEAM for this refuse")
+        raise AssertionError("this call must not start BioSTEAM")
 
     monkeypatch.setattr(tea, "_live", forbidden)
+    with pytest.raises(AssertionError, match="must not start BioSTEAM"):
+        tea.evaluate_process(mode="evaluate", process_config=_public_from_record(_record_by_label("ldpe-route-c1")),
+                             engine_mode="live", confirm_live_tea=True)
     monkeypatch.setattr(tea, "_record_for_pair", forbidden)
     monkeypatch.setattr(tea.tea_worker, "run", forbidden)
 
