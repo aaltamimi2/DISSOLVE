@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Iterator, Literal, Mapping, Optional, Sequence
 
 from . import tea_polymer_parameters, tea_sweep_store, tea_worker
 from . import thermodynamics as thermo
@@ -1941,6 +1941,17 @@ def confirmation_sheet_format_row(
     return "\n".join(rendered)
 
 
+def _refuse_unknown_keys(supplied: Mapping[str, Any], allowed: Collection[str], **where: Any) -> None:
+    unknown = sorted(str(key) for key in supplied if str(key) not in allowed)
+    if unknown:
+        raise _ScenarioInputError(
+            "unknown extra process field: " + ", ".join(unknown),
+            error_code="unknown_process_field",
+            extra_keys=unknown,
+            **where,
+        )
+
+
 def _canonical_screening_shortlist_item(
     item: Any, index: int,
 ) -> dict[str, Any]:
@@ -1951,16 +1962,7 @@ def _canonical_screening_shortlist_item(
             item_index=index,
             missing=["target_polymer", "solvent", "dissolution_temperature_c"],
         )
-    unknown = sorted(
-        str(key) for key in item if str(key) not in _SCREENING_ITEM_KEYS
-    )
-    if unknown:
-        raise _ScenarioInputError(
-            "unknown extra process field: " + ", ".join(unknown),
-            error_code="unknown_process_field",
-            extra_keys=unknown,
-            item_index=index,
-        )
+    _refuse_unknown_keys(item, _SCREENING_ITEM_KEYS, item_index=index)
     mapped = dict(item)
     has_dissolution = any(
         key in mapped and _scenario_value_present(mapped.get(key))
@@ -2006,33 +2008,17 @@ def _canonical_screening_shortlist_item(
 def _canonical_thermo_rank(value: Any, index: int) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool):
+    whole = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value) and value == int(value))
+    is_number = whole and not isinstance(value, bool)
+    if not is_number or value < 1:
         raise _ScenarioInputError(
             "thermo_rank must be a positive integer",
             error_code="screening_shortlist_incomplete",
             item_index=index,
             field="thermo_rank",
+            **({"supplied": value} if is_number else {}),
         )
-    if isinstance(value, int):
-        number = value
-    elif isinstance(value, float) and math.isfinite(value) and value == int(value):
-        number = int(value)
-    else:
-        raise _ScenarioInputError(
-            "thermo_rank must be a positive integer",
-            error_code="screening_shortlist_incomplete",
-            item_index=index,
-            field="thermo_rank",
-        )
-    if number < 1:
-        raise _ScenarioInputError(
-            "thermo_rank must be a positive integer",
-            error_code="screening_shortlist_incomplete",
-            item_index=index,
-            field="thermo_rank",
-            supplied=value,
-        )
-    return number
+    return int(value)
 
 
 _WASH_BASIS_FIELDS = (
@@ -2216,14 +2202,13 @@ def _plan_later_stage_identities(
 
 
 def _refuse_residue_or_later_stage_shortlist(
-    items: list[tuple[dict[str, Any], int]],
-    exact: dict[str, Any],
+    items: list[dict[str, Any]], exact: dict[str, Any],
 ) -> None:
     residue = _designated_residue_polymer(exact)
     residue_key = _key(residue) if residue else ""
     first = _plan_first_stage_identities(exact)
     later = _plan_later_stage_identities(exact)
-    for three, index in items:
+    for index, three in enumerate(items):
         polymer = three.get("target_polymer")
         ident = _stage_identity(
             polymer,
@@ -2254,31 +2239,16 @@ def _refuse_residue_or_later_stage_shortlist(
             )
 
 
-def _expand_screening_evaluate_handoff(
-    shortlist: Any,
-    held: Any,
-    *,
-    nine_origin: str = "supplied",
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Compose 3 from_screen + 9 supplied or inherited. Not a cache-pair fill."""
+def _check_screening_shortlist(shortlist: Any) -> None:
+    """Refuse a shortlist whose own fields cannot be used. Its items are checked one by one later."""
     if not isinstance(shortlist, dict):
         raise _ScenarioInputError(
             "screening_shortlist must be an object",
             error_code="screening_shortlist_incomplete",
             missing=["source", "items"],
         )
-    unknown = sorted(
-        str(key) for key in shortlist
-        if str(key) not in _SCREENING_SHORTLIST_KEYS
-    )
-    if unknown:
-        raise _ScenarioInputError(
-            "unknown extra process field: " + ", ".join(unknown),
-            error_code="unknown_process_field",
-            extra_keys=unknown,
-        )
-    source = str(shortlist.get("source") or "").strip()
-    if source not in _SCREENING_SHORTLIST_SOURCES:
+    _refuse_unknown_keys(shortlist, _SCREENING_SHORTLIST_KEYS)
+    if str(shortlist.get("source") or "").strip() not in _SCREENING_SHORTLIST_SOURCES:
         raise _ScenarioInputError(
             "screening_shortlist.source must be "
             "plan_multistage_separation, screen_polymer_separation, "
@@ -2301,21 +2271,17 @@ def _expand_screening_evaluate_handoff(
             error_code="screening_shortlist_incomplete",
             missing=["items"],
         )
-    if held is None or not isinstance(held, dict):
+
+
+def _check_held_process_basis(held: Any) -> None:
+    """Refuse a held basis that does not give the nine fields a shortlist leaves open."""
+    if not isinstance(held, dict):
         raise _ScenarioInputError(
             "held_process_basis is required with screening_shortlist",
             error_code="screening_basis_incomplete",
             missing=list(_NINE_HELD_PUBLIC_FIELDS),
         )
-    unknown_held = sorted(
-        str(key) for key in held if str(key) not in _HELD_PROCESS_BASIS_KEYS
-    )
-    if unknown_held:
-        raise _ScenarioInputError(
-            "unknown extra process field: " + ", ".join(unknown_held),
-            error_code="unknown_process_field",
-            extra_keys=unknown_held,
-        )
+    _refuse_unknown_keys(held, _HELD_PROCESS_BASIS_KEYS)
     _refuse_process_config_collisions(held, label="held_process_basis")
     missing_held = _missing_public_fields(held, _NINE_HELD_PUBLIC_FIELDS)
     if missing_held:
@@ -2325,31 +2291,32 @@ def _expand_screening_evaluate_handoff(
             error_code="screening_basis_incomplete",
             missing=missing_held,
         )
+
+
+def _expand_screening_evaluate_handoff(
+    shortlist: Any,
+    held: Any,
+    *,
+    nine_origin: str = "supplied",
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Compose 3 from_screen + 9 supplied or inherited. Not a cache-pair fill."""
+    _check_screening_shortlist(shortlist)
+    _check_held_process_basis(held)
+    items = shortlist["items"]
     if len(items) > 20:
-        raise _ScenarioInputError(
-            "At most 20 scenarios may run per call",
-            error_code="too_many_scenarios",
-        )
+        raise _ScenarioInputError("At most 20 scenarios may run per call", error_code="too_many_scenarios")
     canonical_held = _canonical_held_process_basis(held)
-    canonical_items: list[tuple[dict[str, Any], int, int | None]] = []
+    from_screen: list[dict[str, Any]] = []
+    ranks: list[int | None] = []
     for index, item in enumerate(items):
-        three = _canonical_screening_shortlist_item(item, index)
-        rank = _canonical_thermo_rank(
-            item.get("thermo_rank") if isinstance(item, dict) else None,
-            index,
-        )
-        canonical_items.append((three, index, rank))
-    plan_exact = _plan_exact_from_shortlist_handle(handle)
+        from_screen.append(_canonical_screening_shortlist_item(item, index))
+        ranks.append(_canonical_thermo_rank(item.get("thermo_rank"), index))
+    plan_exact = _plan_exact_from_shortlist_handle(shortlist.get("handle"))
     if plan_exact is not None:
-        _refuse_residue_or_later_stage_shortlist(
-            [(three, index) for three, index, _rank in canonical_items],
-            plan_exact,
-        )
-    scenarios = []
-    for three, _index, rank in canonical_items:
-        scenario = {**canonical_held, **three}
-        scenario[_ORIGINAL_THERMO_RANK_KEY] = rank
-        scenarios.append(scenario)
+        _refuse_residue_or_later_stage_shortlist(from_screen, plan_exact)
+    scenarios = [
+        {**canonical_held, **three, _ORIGINAL_THERMO_RANK_KEY: rank} for three, rank in zip(from_screen, ranks)
+    ]
     return scenarios, _handoff_field_origin(held, nine_origin=nine_origin)
 
 
@@ -3224,6 +3191,57 @@ LIVE_TEA_EXECUTION_PATH = (
 )
 
 
+def _inspect_plastics_package(
+    root: Optional[Path], layout: Optional[dict[str, Any]],
+) -> tuple[Optional[frozenset[str]], Optional[tea_polymer_parameters.PackageInspectionError]]:
+    """The chemicals the plastics package defines, and what stopped the inspection, if anything did."""
+    if root is None:
+        return None, None
+    package_ids = None
+    try:
+        package_ids = tea_polymer_parameters.package_chemical_ids(root)
+        tea_polymer_parameters.inspect_ready_claim_sources(root)
+    except tea_polymer_parameters.PackageInspectionError as error:
+        return package_ids, error
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
+        source = (layout or {}).get("property_package_path")
+        return package_ids, tea_polymer_parameters.PackageInspectionError(Path(str(source)) if source else root, error)
+    return package_ids, None
+
+
+def _live_environment_problems(
+    configured_python: str,
+    plastics: str,
+    layout: Optional[dict[str, Any]],
+    inspection_error: Optional[Exception],
+    status: dict[str, Any],
+) -> list[str]:
+    """Why live plants cannot run here, in the words the doctor prints."""
+    why: list[str] = []
+    if sys.version_info < (3, 12) and not configured_python:
+        why.append(
+            f"this process is Python {platform.python_version()}, "
+            "which is below 3.12, there is no .venv-tea (./dissolve builds it), "
+            "and DISSOLVE_TEA_PYTHON is unset"
+        )
+    elif configured_python and shutil.which(os.path.expanduser(configured_python)) is None:
+        why.append(f"DISSOLVE_TEA_PYTHON={configured_python} is not an executable")
+    if not plastics:
+        why.append("the plastics model is not in vendor/plastics and DISSOLVE_PLASTICS_PATH is unset")
+    elif layout is None or layout.get("layout") == "unrecognised":
+        why.append(f"the plastics package is missing under {plastics}")
+    elif layout.get("layout") == "inner_package_dir":
+        why.append(
+            "DISSOLVE_PLASTICS_PATH points at the inner package directory; "
+            "set it to the parent so `import plastics.strap` works"
+        )
+    if inspection_error is not None:
+        why.append(str(inspection_error))
+    if not why and not status.get("available") and status.get("detail"):
+        why.append(str(status["detail"]))
+    return why
+
+
 def live_environment_report() -> dict[str, Any]:
     """Diagnose the two-environment live TEA path without importing BioSTEAM.
 
@@ -3239,57 +3257,8 @@ def live_environment_report() -> dict[str, Any]:
         tea_polymer_parameters.plastics_layout_diagnosis(root)
         if root is not None else None
     )
-    package_ids: Optional[frozenset[str]] = None
-    inspection_error: Optional[tea_polymer_parameters.PackageInspectionError] = None
-    if root is not None:
-        try:
-            package_ids = tea_polymer_parameters.package_chemical_ids(root)
-            tea_polymer_parameters.inspect_ready_claim_sources(root)
-        except tea_polymer_parameters.PackageInspectionError as error:
-            inspection_error = error
-        except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
-            source = None
-            if layout is not None and layout.get("property_package_path"):
-                source = Path(str(layout["property_package_path"]))
-            inspection_error = tea_polymer_parameters.PackageInspectionError(
-                source or root, error,
-            )
-    refused = tuple(sorted(
-        name for name, row in tea_polymer_parameters.POLYMERS.items()
-        if row.admission != tea_polymer_parameters.ADMISSION_LIVE
-    ))
-    why: list[str] = []
-    if sys.version_info < (3, 12) and not configured_python:
-        why.append(
-            f"this process is Python {platform.python_version()}, "
-            "which is below 3.12, there is no .venv-tea (./dissolve builds it), "
-            "and DISSOLVE_TEA_PYTHON is unset"
-        )
-    elif configured_python and shutil.which(
-        os.path.expanduser(configured_python)
-    ) is None:
-        why.append(
-            f"DISSOLVE_TEA_PYTHON={configured_python} is not an executable"
-        )
-    if not plastics:
-        why.append("the plastics model is not in vendor/plastics and DISSOLVE_PLASTICS_PATH is unset")
-    elif layout is None or layout.get("layout") == "unrecognised":
-        why.append(
-            f"the plastics package is missing under {plastics}"
-        )
-    elif layout.get("layout") == "inner_package_dir":
-        why.append(
-            "DISSOLVE_PLASTICS_PATH points at the inner package directory; "
-            "set it to the parent so `import plastics.strap` works"
-        )
-    if inspection_error is not None:
-        why.append(str(inspection_error))
-    if (
-        not why
-        and not status.get("available")
-        and status.get("detail")
-    ):
-        why.append(str(status["detail"]))
+    package_ids, inspection_error = _inspect_plastics_package(root, layout)
+    why = _live_environment_problems(configured_python, plastics, layout, inspection_error, status)
     reason = status.get("reason")
     available = bool(status.get("available")) and inspection_error is None
     if inspection_error is not None:
@@ -3299,6 +3268,7 @@ def live_environment_report() -> dict[str, Any]:
         and layout is not None and layout.get("layout") == "inner_package_dir"
     ):
         reason = "plastics_path_inner_package_dir"
+    provenance = status.get("live_provenance") or {}
     return {
         "check_status": "pass" if available else "fail",
         "available": available,
@@ -3312,23 +3282,16 @@ def live_environment_report() -> dict[str, Any]:
         "DISSOLVE_TEA_PYTHON": configured_python or None,
         "DISSOLVE_PLASTICS_PATH": plastics or None,
         "plastics_layout": layout,
-        "package_chemical_id_count": (
-            len(package_ids) if package_ids is not None else None
+        "package_chemical_id_count": None if package_ids is None else len(package_ids),
+        "admitted_live_targets": list(tea_polymer_parameters.live_grid_targets()),
+        "refused_grid_targets": sorted(
+            name for name, row in tea_polymer_parameters.POLYMERS.items()
+            if row.admission != tea_polymer_parameters.ADMISSION_LIVE
         ),
-        "admitted_live_targets": list(
-            tea_polymer_parameters.live_grid_targets()
-        ),
-        "refused_grid_targets": list(refused),
         "parameter_surface": "src/dissolve/tea_polymer_parameters.py",
         "execution_path": LIVE_TEA_EXECUTION_PATH,
-        "child_handshake_ok": (
-            (status.get("live_provenance") or {}).get("child_handshake_ok")
-        ),
-        "child_handshake_error_type": (
-            (status.get("live_provenance") or {}).get(
-                "child_handshake_error_type"
-            )
-        ),
+        "child_handshake_ok": provenance.get("child_handshake_ok"),
+        "child_handshake_error_type": provenance.get("child_handshake_error_type"),
         "live_engine": {
             key: status[key]
             for key in ("available", "reason", "detail")
@@ -3938,6 +3901,44 @@ def _one_field_variants(records: list[dict[str, Any]], field: str) -> list[list[
     return [[other for other, other_key in zip(records, keys) if other_key == key] for key in keys]
 
 
+def _nearest_analog(
+    config: dict[str, Any], analogs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[list[dict[str, Any]]]]:
+    """The stored plant an estimate starts from, and its variants in capacity, solvent price and temperature.
+
+    The plant with the most stored variants wins; among those, the one nearest to the request.
+    """
+    variants = [
+        _one_field_variants(analogs, field)
+        for field in ("processing_capacity", "solvent_price", "dissolution_temperature_c")
+    ]
+
+    def distance(position: int) -> tuple[float, ...]:
+        plant = analogs[position]["config"]
+        return (
+            -sum(len(rows[position]) for rows in variants),
+            abs(float(plant["target_plastic_percent"]) - config["target_plastic_percent"]),
+            abs(float(plant["dissolution_temperature_c"]) - config["dissolution_temperature_c"]),
+            abs(math.log(float(plant["processing_capacity"]) / config["processing_capacity"])),
+        )
+
+    chosen = min(range(len(analogs)), key=distance)
+    return analogs[chosen], [rows[chosen] for rows in variants]
+
+
+def _estimated_metric(
+    config: dict[str, Any], base_config: dict[str, Any], variants: list[list[dict[str, Any]]],
+    section: str, field: str,
+) -> tuple[float, float]:
+    """One metric at the requested plant, and the exponent it was scaled with."""
+    scale_rows, price_rows, temperature_rows = variants
+    estimate, exponent = _power_estimate(scale_rows, config["processing_capacity"], section, field)
+    if section == "tea":
+        for name, rows in (("solvent_price", price_rows), ("dissolution_temperature_c", temperature_rows)):
+            estimate += _linear_slope(rows, name, section, field) * (config[name] - float(base_config[name]))
+    return estimate, exponent
+
+
 def _screening_estimate(
     config: dict[str, Any], failed_evaluation: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -3951,43 +3952,14 @@ def _screening_estimate(
             "success": False, "error": "No cached polymer analog is available.",
             "error_type": "surrogate_unavailable", "config": config,
         }
-    variants = {
-        field: _one_field_variants(analogs, field)
-        for field in ("processing_capacity", "solvent_price", "dissolution_temperature_c")
-    }
-
-    def distance(position: int) -> tuple[float, ...]:
-        plant = analogs[position]["config"]
-        return (
-            -sum(len(rows[position]) for rows in variants.values()),
-            abs(float(plant["target_plastic_percent"]) - config["target_plastic_percent"]),
-            abs(float(plant["dissolution_temperature_c"]) - config["dissolution_temperature_c"]),
-            abs(math.log(float(plant["processing_capacity"]) / config["processing_capacity"])),
-        )
-
-    chosen = min(range(len(analogs)), key=distance)
-    base = analogs[chosen]
+    base, variants = _nearest_analog(config, analogs)
     base_config = base["config"]
-    scale_rows, price_rows, temperature_rows = (rows[chosen] for rows in variants.values())
+    scale_rows, price_rows, temperature_rows = variants
     estimates: dict[str, float] = {}
     exponents: dict[str, float] = {}
     try:
         for name, (section, field, _unit) in _METRICS.items():
-            estimate, exponent = _power_estimate(
-                scale_rows, config["processing_capacity"], section, field,
-            )
-            if section == "tea":
-                estimate += _linear_slope(price_rows, "solvent_price", section, field) * (
-                    config["solvent_price"] - float(base_config["solvent_price"])
-                )
-                estimate += _linear_slope(
-                    temperature_rows, "dissolution_temperature_c", section, field,
-                ) * (
-                    config["dissolution_temperature_c"]
-                    - float(base_config["dissolution_temperature_c"])
-                )
-            estimates[name] = estimate
-            exponents[name] = exponent
+            estimates[name], exponents[name] = _estimated_metric(config, base_config, variants, section, field)
     except (KeyError, ValueError) as error:
         return {
             "success": False, "error": str(error),
@@ -4009,13 +3981,7 @@ def _screening_estimate(
         }
     capacities = sorted(float(row["config"]["processing_capacity"]) for row in scale_rows)
     requested_capacity = float(config["processing_capacity"])
-    nearest_capacity_ratio = (
-        requested_capacity / capacities[0]
-        if requested_capacity < capacities[0]
-        else requested_capacity / capacities[-1]
-        if requested_capacity > capacities[-1]
-        else 1.0
-    )
+    nearest_cached_capacity = min(max(requested_capacity, capacities[0]), capacities[-1])
     price_values = {float(row["config"]["solvent_price"]) for row in price_rows}
     temperature_values = {
         float(row["config"]["dissolution_temperature_c"])
@@ -4042,7 +4008,7 @@ def _screening_estimate(
             "scale_record_labels": [row["label"] for row in scale_rows],
             "cached_capacity_range_mt_per_yr": capacities,
             "capacity_extrapolated": not capacities[0] <= requested_capacity <= capacities[-1],
-            "capacity_ratio_to_nearest_cached_bound": nearest_capacity_ratio,
+            "capacity_ratio_to_nearest_cached_bound": requested_capacity / nearest_cached_capacity,
             "metric_scale_exponents": exponents,
             "solvent_price_usd_per_kg": config["solvent_price"],
             "solvent_price_adjustment_available": len(price_values) > 1,
@@ -4541,6 +4507,343 @@ def _lookup_campaign_process_records(
     )
 
 
+@dataclass(frozen=True)
+class _AdmittedQuery:
+    """One question to the stored grid, checked and in canonical names. An empty filter is None or empty."""
+
+    polymers: list[str]
+    solvent: Optional[str]
+    temperature_c: Optional[float]
+    capacity_mt_per_yr: Optional[float]
+    metrics: list[str]
+    energy_cases: list[str]
+    axes: set[str]
+    labels: set[str]
+    supplied_labels: list[str]
+    sensitivity_requested: bool
+    level_selector: Optional[str]
+    record_form: str
+
+
+def _admitted_query(
+    target_polymer: str | list[str] | None,
+    solvent: Optional[str],
+    *,
+    energy_cases: Optional[Sequence[str]],
+    sensitivity_labels: Optional[list[str]],
+    sensitivity_axes: Optional[Sequence[str]],
+    sensitivity_level_selector: Optional[str],
+    record_form: str,
+    dissolution_temperature_c: Optional[float],
+    processing_capacity_mt_per_yr: Optional[float],
+    requested_metrics: Optional[Sequence[str]],
+) -> _AdmittedQuery:
+    """Check the arguments of a stored-grid lookup. The first one that cannot be used raises."""
+    supplied_polymers = target_polymer if isinstance(target_polymer, list) else [target_polymer]
+    if not any(str(item or "").strip() for item in supplied_polymers):
+        raise _ScenarioInputError(
+            "Admitted-cache lookup requires target_polymer.", error_code="missing_target_polymer",
+        )
+    try:
+        polymers = _expand_polymers(supplied_polymers, "target polymer")
+        resolved_solvent = _resolve_solvent(solvent) if solvent else None
+        temperature = (
+            None if dissolution_temperature_c is None
+            else _finite(dissolution_temperature_c, "dissolution_temperature_c")
+        )
+        capacity = (
+            None if processing_capacity_mt_per_yr is None
+            else _finite(processing_capacity_mt_per_yr, "processing_capacity_mt_per_yr")
+        )
+        if capacity is not None and capacity <= 0:
+            raise ValueError("processing_capacity_mt_per_yr must be positive")
+    except ValueError as error:
+        raise _ScenarioInputError(str(error), error_code="invalid_admitted_record_query") from error
+    metrics = _admitted_metrics(requested_metrics)
+    cases = _admitted_energy_cases(energy_cases)
+    axes, labels = _admitted_sensitivity_labels(sensitivity_labels, sensitivity_axes)
+    return _AdmittedQuery(
+        polymers=polymers,
+        solvent=resolved_solvent,
+        temperature_c=temperature,
+        capacity_mt_per_yr=capacity,
+        metrics=metrics,
+        energy_cases=cases,
+        axes=axes,
+        labels=labels,
+        supplied_labels=list(sensitivity_labels or []),
+        sensitivity_requested=bool(sensitivity_labels or sensitivity_axes),
+        level_selector=_admitted_level_selector(sensitivity_level_selector),
+        record_form=_admitted_record_form(record_form),
+    )
+
+
+def _admitted_metrics(requested: Optional[Sequence[str]]) -> list[str]:
+    tokens = [normalize_tea_vocabulary(value) for value in requested or list(_ADMITTED_RECORD_METRICS)]
+    metrics = list(dict.fromkeys(_ADMITTED_RECORD_METRIC_ALIASES.get(token, token) for token in tokens if token))
+    invalid = sorted(set(metrics) - set(_ADMITTED_RECORD_METRICS))
+    if invalid:
+        raise _ScenarioInputError(
+            "Unsupported admitted-record metrics: " + ", ".join(invalid) + ".",
+            error_code="invalid_admitted_record_metrics",
+            available_metrics=list(_ADMITTED_RECORD_METRICS),
+        )
+    return metrics
+
+
+def _admitted_energy_cases(requested: Optional[Sequence[str]]) -> list[str]:
+    cases = list(dict.fromkeys(
+        _canonical_name(value, _ENERGY_CASE_BY_SPELLING) for value in requested or [] if str(value or "").strip()
+    ))
+    invalid = sorted(set(cases) - set(_ENERGY_CASES))
+    if invalid:
+        raise _ScenarioInputError(
+            "energy_cases must contain only C1, C2, or C3.",
+            error_code="invalid_admitted_energy_case",
+            invalid_energy_cases=invalid,
+        )
+    return cases
+
+
+def _admitted_sensitivity_labels(
+    supplied_labels: Optional[Sequence[str]], supplied_axes: Optional[Sequence[str]],
+) -> tuple[set[str], set[str]]:
+    """The sensitivity axes and the exact record labels asked for."""
+    axes, labels, unknown = _normalize_sensitivity_labels(supplied_labels, supplied_axes)
+    if unknown:
+        stored = [str(record.get("label") or "") for record in _records()]
+        raise _ScenarioInputError(
+            "Unknown sensitivity labels: " + ", ".join(unknown) + ".",
+            error_code="unknown_admitted_sensitivity_label",
+            available_sensitivity_axes=list(_SENSITIVITY_AXIS_ALIASES),
+            available_sensitivity_labels=sorted(label for label in stored if _sensitivity_axis_for_record(label)),
+        )
+    return axes, labels
+
+
+def _admitted_level_selector(supplied: Optional[str]) -> Optional[str]:
+    if supplied is None:
+        return None
+    selector = _canonical_name(supplied, _LEVEL_SELECTOR_BY_SPELLING)
+    if selector is not None and selector not in _LEVELS_BY_SELECTOR:
+        raise _ScenarioInputError(
+            "Unknown sensitivity level selector.",
+            error_code="unknown_sensitivity_level_selector",
+            available_sensitivity_level_selectors=list(_LEVELS_BY_SELECTOR),
+        )
+    return selector
+
+
+def _admitted_record_form(supplied: str) -> str:
+    form = _canonical_name(supplied, _RECORD_FORM_BY_SPELLING)
+    if form not in _RECORD_FORM_ALIASES:
+        raise _ScenarioInputError(
+            "Unknown admitted-record output form.",
+            error_code="unknown_admitted_record_form",
+            available_record_forms=list(_RECORD_FORM_ALIASES),
+        )
+    return form
+
+
+def _select_admitted_records(query: _AdmittedQuery) -> list[dict[str, Any]]:
+    """The stored records that answer a query. Raises when there is none."""
+    polymers = {_key(polymer) for polymer in query.polymers}
+    pair_records = [
+        record for record in _records()
+        if _key((record.get("config") or {}).get("target_plastic")) in polymers
+        and (query.solvent is None or _key((record.get("config") or {}).get("solvent")) == _key(query.solvent))
+    ]
+    if query.sensitivity_requested:
+        selected = _sensitivity_records(query, pair_records)
+    else:
+        endings = tuple(f"-route-{case.casefold()}" for case in query.energy_cases or _ENERGY_CASES)
+        selected = [record for record in pair_records if str(record.get("label") or "").casefold().endswith(endings)]
+    for field, wanted in (
+        ("dissolution_temperature_c", query.temperature_c),
+        ("processing_capacity", query.capacity_mt_per_yr),
+    ):
+        if wanted is not None:
+            selected = [
+                record for record in selected
+                if math.isclose(float(record["config"][field]), wanted, rel_tol=0.0, abs_tol=1e-9)
+            ]
+    if not selected:
+        raise _no_admitted_record(query, pair_records)
+    return selected
+
+
+def _sensitivity_records(query: _AdmittedQuery, pair_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records of the axes and labels asked for, with the C1 route record they are changed from."""
+    selected = [
+        record for record in pair_records
+        if str(record.get("label") or "") in query.labels
+        or _sensitivity_axis_for_record(str(record.get("label") or "")) in query.axes
+    ]
+    baseline = next((
+        record for record in pair_records if str(record.get("label") or "").casefold().endswith("-route-c1")
+    ), None)
+    if baseline is not None and baseline not in selected:
+        selected.insert(0, baseline)
+    levels = _LEVELS_BY_SELECTOR.get(query.level_selector, ())
+    return _axis_endpoints(selected, levels) if levels else selected
+
+
+def _axis_endpoints(records: list[dict[str, Any]], levels: Sequence[str]) -> list[dict[str, Any]]:
+    """The two outer records of each axis, after the records that belong to no axis."""
+    by_axis: dict[Optional[str], list[dict[str, Any]]] = {}
+    for record in records:
+        by_axis.setdefault(_sensitivity_axis_for_record(str(record.get("label") or "")), []).append(record)
+    selected = list(by_axis.get(None, []))
+    for axis in _SENSITIVITY_AXIS_ALIASES:
+        on_axis = by_axis.get(axis, [])
+        endpoints = [
+            record for record in on_axis
+            if str(record.get("label") or "").casefold().rsplit("-", 1)[-1] in levels
+        ]
+        # Some axes store their lower end under the label "mid". Those give their first and last record.
+        if len(endpoints) < 2:
+            endpoints = on_axis if len(on_axis) <= 2 else [on_axis[0], on_axis[-1]]
+        selected.extend(endpoints)
+    return selected
+
+
+def _no_admitted_record(query: _AdmittedQuery, pair_records: list[dict[str, Any]]) -> _ScenarioInputError:
+    """The refusal of a lookup that found nothing, with what is stored for the same polymer and solvent."""
+    available = [{
+        "record_id": str(record.get("label") or ""),
+        "solvent": config.get("solvent"),
+        "energy_case": config.get("energy_case"),
+        "processing_capacity_mt_per_yr": config.get("processing_capacity"),
+        "dissolution_temperature_c": config.get("dissolution_temperature_c"),
+    } for record in pair_records[:24] for config in [record.get("config") or {}]]
+    return _ScenarioInputError(
+        "No admitted process record matches the requested configuration.",
+        error_code="admitted_process_record_gap",
+        analysis_type="admitted_process_record_gap",
+        target_polymer=query.polymers[0] if len(query.polymers) == 1 else None,
+        target_polymers=query.polymers,
+        solvent=query.solvent,
+        requested_energy_cases=query.energy_cases,
+        requested_sensitivity_labels=query.supplied_labels,
+        dissolution_temperature_c=query.temperature_c,
+        processing_capacity_mt_per_yr=query.capacity_mt_per_yr,
+        requested_metrics=query.metrics,
+        can_estimate_msp=False,
+        can_estimate_gwp=False,
+        exact_cache_basis_available=False,
+        available_pair_configurations=available,
+        cached_target_polymers=_cached_target_polymers(),
+        missing_basis_codes=["admitted_configuration"],
+        process_data_gaps=[
+            "The admitted cache contains no record for this exact "
+            "polymer, solvent, condition, and requested record group.",
+        ],
+        **_stored_campaign_hint(query.polymers),
+        provenance=_provenance(["cache"]),
+    )
+
+
+def _admitted_records_answer(tool: str, query: _AdmittedQuery, selected: list[dict[str, Any]]) -> str:
+    """The answer of a stored-grid lookup: every selected record in full, and one comparison row each."""
+    normalized_records = [
+        _normalized_admitted_record(record) for record in selected
+    ]
+    comparison_rows = [
+        _admitted_record_summary(record) for record in normalized_records
+    ]
+    baseline = next((
+        row for row in normalized_records
+        if str(row["record_id"]).casefold().endswith("-route-c1")
+    ), None)
+    sensitivity_extra: dict[str, Any] = {}
+    if query.sensitivity_requested:
+        # The C1 route record is each axis's base level (price 4.08 between 2.04 and 6.12). It comes back with the
+        # swept records, flagged, so a sweep is never read as having one more level than it has.
+        for row, summary in zip(normalized_records, comparison_rows):
+            is_base = baseline is not None and row is baseline
+            row["is_baseline"] = is_base
+            summary["is_baseline"] = is_base
+        sensitivity_extra["sensitivity_record_count"] = sum(
+            1 for row in normalized_records if not row.get("is_baseline")
+        )
+    if query.record_form == "grouped_comparison":
+        sensitivity_extra["record_form_note"] = (
+            "grouped_comparison does not reshape the records: records and comparison_rows list every stored record, "
+            "one row each, for the answer to compare side by side."
+        )
+    assumptions = [{
+        "record_id": row["record_id"],
+        **row["config"],
+    } for row in normalized_records]
+    stored_basis_statuses = [
+        str((row.get("cache_stored_basis") or {}).get("status") or "")
+        for row in normalized_records
+    ]
+    incomplete_stored = sum(
+        status == "incomplete_stored_basis" for status in stored_basis_statuses
+    )
+    return tool_success(
+        tool,
+        analysis_type=(
+            "admitted_process_sensitivity_records"
+            if query.sensitivity_requested
+            else "admitted_process_energy_case_records"
+        ),
+        engine_mode="cache",
+        cache_match_status="exact",
+        target_polymer=query.polymers[0] if len(query.polymers) == 1 else None,
+        target_polymers=query.polymers,
+        solvent=query.solvent,
+        requested_metrics=query.metrics,
+        requested_energy_cases=query.energy_cases or list(_ENERGY_CASES),
+        selected_sensitivity_labels=[axis for axis in _SENSITIVITY_AXIS_ALIASES if axis in query.axes],
+        sensitivity_level_selector=query.level_selector,
+        record_form=query.record_form,
+        record_count=len(normalized_records),
+        baseline_record_id=(
+            baseline["record_id"] if baseline is not None else None
+        ),
+        records=normalized_records,
+        comparison_rows=comparison_rows,
+        **sensitivity_extra,
+        metric_units={metric: _ADMITTED_RECORD_METRICS[metric][2] for metric in query.metrics},
+        record_assumptions=assumptions,
+        record_basis=(
+            "exact admitted BioSTEAM cache records; no interpolation, "
+            "surrogate, or live execution"
+        ),
+        **_stored_campaign_hint(query.polymers, pointer=True),
+        energy_normalization_status="corrected_legacy_annual_hour_basis",
+        energy_case_descriptions=dict(_ENERGY_CASES),
+        exact_cache_basis_available=True,
+        cache_stored_basis_status=(
+            "incomplete_stored_basis"
+            if incomplete_stored
+            else "complete_stored_basis"
+        ),
+        records_with_incomplete_stored_basis=incomplete_stored,
+        provenance=_provenance(["cache"]),
+        process_data_gaps=[
+            "These are admitted single-process records, not a newly integrated "
+            "multistage route or experimental recovery/purity result.",
+            *_lca_coverage_gaps(normalized_records),
+        ],
+        warnings=[
+            "Energy intensities apply the recorded legacy annual-hour "
+            "normalization correction at the cache boundary.",
+            "Every metric uses the product basis and configuration stored with "
+            "its record; records are not interpolated across conditions.",
+            *(
+                [(
+                    "Each cache record stores the D-8 twelve. The serve key is "
+                    "44/46 fields; missing switch and coefficient fields are "
+                    "filled from defaults and are not stored on the record."
+                )]
+                if incomplete_stored else []
+            ),
+        ],
+    )
+
 @_requires_live_tea
 def lookup_admitted_process_records(
     target_polymer: str | list[str] | None = None,
@@ -4612,347 +4915,21 @@ def lookup_admitted_process_records(
             process_config=process_config,
             allow_partial_campaign=allow_partial_campaign,
         )
-    supplied_polymers = (
-        target_polymer
-        if isinstance(target_polymer, list)
-        else [target_polymer]
-    )
-    if not any(str(item or "").strip() for item in supplied_polymers):
-        return tool_error(
-            tool,
-            "Admitted-cache lookup requires target_polymer.",
-            error_code="missing_target_polymer",
-        )
     try:
-        polymers = _expand_polymers(supplied_polymers, "target polymer")
-        resolved_solvent = _resolve_solvent(solvent) if solvent else None
-        temperature = (
-            _finite(dissolution_temperature_c, "dissolution_temperature_c")
-            if dissolution_temperature_c is not None else None
+        query = _admitted_query(
+            target_polymer, solvent,
+            energy_cases=energy_cases,
+            sensitivity_labels=sensitivity_labels,
+            sensitivity_axes=sensitivity_axes,
+            sensitivity_level_selector=sensitivity_level_selector,
+            record_form=record_form,
+            dissolution_temperature_c=dissolution_temperature_c,
+            processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
+            requested_metrics=requested_metrics,
         )
-        capacity = (
-            _finite(
-                processing_capacity_mt_per_yr,
-                "processing_capacity_mt_per_yr",
-            )
-            if processing_capacity_mt_per_yr is not None else None
-        )
-        if capacity is not None and capacity <= 0:
-            raise ValueError("processing_capacity_mt_per_yr must be positive")
-    except ValueError as error:
-        return tool_error(
-            tool, str(error), error_code="invalid_admitted_record_query",
-        )
-
-    metrics = list(dict.fromkeys(
-        _ADMITTED_RECORD_METRIC_ALIASES.get(token, token)
-        for value in requested_metrics or list(_ADMITTED_RECORD_METRICS)
-        if (
-            token := normalize_tea_vocabulary(value)
-        )
-    ))
-    invalid_metrics = sorted(
-        set(metrics) - set(_ADMITTED_RECORD_METRICS),
-    )
-    if invalid_metrics:
-        return tool_error(
-            tool,
-            "Unsupported admitted-record metrics: "
-            + ", ".join(invalid_metrics) + ".",
-            error_code="invalid_admitted_record_metrics",
-            available_metrics=list(_ADMITTED_RECORD_METRICS),
-        )
-    requested_cases = list(dict.fromkeys(
-        _canonical_name(value, _ENERGY_CASE_BY_SPELLING)
-        for value in energy_cases or []
-        if str(value or "").strip()
-    ))
-    invalid_cases = sorted(set(requested_cases) - set(_ENERGY_CASES))
-    if invalid_cases:
-        return tool_error(
-            tool,
-            "energy_cases must contain only C1, C2, or C3.",
-            error_code="invalid_admitted_energy_case",
-            invalid_energy_cases=invalid_cases,
-        )
-    axes, exact_labels, unknown_labels = _normalize_sensitivity_labels(
-        sensitivity_labels, sensitivity_axes,
-    )
-    if unknown_labels:
-        return tool_error(
-            tool,
-            "Unknown sensitivity labels: " + ", ".join(unknown_labels) + ".",
-            error_code="unknown_admitted_sensitivity_label",
-            available_sensitivity_axes=list(_SENSITIVITY_AXIS_ALIASES),
-            available_sensitivity_labels=sorted(
-                str(item.get("label") or "")
-                for item in _records()
-                if _sensitivity_axis_for_record(
-                    str(item.get("label") or ""),
-                )
-            ),
-        )
-    level_selector = (
-        _canonical_name(sensitivity_level_selector, _LEVEL_SELECTOR_BY_SPELLING)
-        if sensitivity_level_selector is not None else None
-    )
-    if level_selector is not None and level_selector not in _LEVELS_BY_SELECTOR:
-        return tool_error(
-            tool,
-            "Unknown sensitivity level selector.",
-            error_code="unknown_sensitivity_level_selector",
-            available_sensitivity_level_selectors=list(_LEVELS_BY_SELECTOR),
-        )
-    canonical_record_form = _canonical_name(record_form, _RECORD_FORM_BY_SPELLING)
-    if canonical_record_form not in _RECORD_FORM_ALIASES:
-        return tool_error(
-            tool,
-            "Unknown admitted-record output form.",
-            error_code="unknown_admitted_record_form",
-            available_record_forms=list(_RECORD_FORM_ALIASES),
-        )
-
-    pair_records = [
-        record for record in _records()
-        if any(
-            _key((record.get("config") or {}).get("target_plastic"))
-            == _key(polymer)
-            for polymer in polymers
-        )
-        and (
-            resolved_solvent is None
-            or _key((record.get("config") or {}).get("solvent"))
-            == _key(resolved_solvent)
-        )
-    ]
-    sensitivity_requested = bool(sensitivity_labels or sensitivity_axes)
-    if sensitivity_requested:
-        selected = [
-            record for record in pair_records
-            if (
-                str(record.get("label") or "") in exact_labels
-                or _sensitivity_axis_for_record(
-                    str(record.get("label") or ""),
-                ) in axes
-            )
-        ]
-        baseline = next((
-            record for record in pair_records
-            if str(record.get("label") or "").casefold().endswith(
-                "-route-c1",
-            )
-        ), None)
-        if baseline is not None and baseline not in selected:
-            selected.insert(0, baseline)
-    else:
-        cases = requested_cases or list(_ENERGY_CASES)
-        selected = [
-            record for record in pair_records
-            if str(record.get("label") or "").casefold().endswith(tuple(
-                f"-route-{case.casefold()}" for case in cases
-            ))
-        ]
-    selected_levels = _LEVELS_BY_SELECTOR.get(level_selector, ())
-    if sensitivity_requested and selected_levels:
-        by_axis: dict[str, list[dict[str, Any]]] = {}
-        ungrouped: list[dict[str, Any]] = []
-        for record in selected:
-            axis = _sensitivity_axis_for_record(
-                str(record.get("label") or ""),
-            )
-            if axis is None:
-                ungrouped.append(record)
-            else:
-                by_axis.setdefault(axis, []).append(record)
-        selected = list(ungrouped)
-        for axis in _SENSITIVITY_AXIS_ALIASES:
-            records = by_axis.get(axis, [])
-            endpoint_records = [
-                record for record in records
-                if str(record.get("label") or "").casefold().rsplit(
-                    "-", 1,
-                )[-1] in selected_levels
-            ]
-            # Some admitted axes use ``mid`` for the lower measured endpoint.
-            # Select the stored endpoint pair without relabeling source data.
-            selected.extend(
-                endpoint_records
-                if len(endpoint_records) >= 2
-                else (
-                    records
-                    if len(records) <= 2
-                    else [records[0], records[-1]]
-                )
-            )
-    if temperature is not None:
-        selected = [
-            record for record in selected
-            if math.isclose(
-                float(record["config"]["dissolution_temperature_c"]),
-                temperature,
-                rel_tol=0.0,
-                abs_tol=1e-9,
-            )
-        ]
-    if capacity is not None:
-        selected = [
-            record for record in selected
-            if math.isclose(
-                float(record["config"]["processing_capacity"]),
-                capacity,
-                rel_tol=0.0,
-                abs_tol=1e-9,
-            )
-        ]
-    if not selected:
-        available_pair_configs = [{
-            "record_id": str(record.get("label") or ""),
-            "solvent": (record.get("config") or {}).get("solvent"),
-            "energy_case": (record.get("config") or {}).get("energy_case"),
-            "processing_capacity_mt_per_yr": (
-                record.get("config") or {}
-            ).get("processing_capacity"),
-            "dissolution_temperature_c": (
-                record.get("config") or {}
-            ).get("dissolution_temperature_c"),
-        } for record in pair_records[:24]]
-        return tool_error(
-            tool,
-            "No admitted process record matches the requested configuration.",
-            error_code="admitted_process_record_gap",
-            analysis_type="admitted_process_record_gap",
-            target_polymer=(
-                polymers[0] if len(polymers) == 1 else None
-            ),
-            target_polymers=polymers,
-            solvent=resolved_solvent,
-            requested_energy_cases=requested_cases,
-            requested_sensitivity_labels=list(sensitivity_labels or []),
-            dissolution_temperature_c=temperature,
-            processing_capacity_mt_per_yr=capacity,
-            requested_metrics=metrics,
-            can_estimate_msp=False,
-            can_estimate_gwp=False,
-            exact_cache_basis_available=False,
-            available_pair_configurations=available_pair_configs,
-            cached_target_polymers=_cached_target_polymers(),
-            missing_basis_codes=["admitted_configuration"],
-            process_data_gaps=[
-                "The admitted cache contains no record for this exact "
-                "polymer, solvent, condition, and requested record group.",
-            ],
-            **_stored_campaign_hint(polymers),
-            provenance=_provenance(["cache"]),
-        )
-
-    normalized_records = [
-        _normalized_admitted_record(record) for record in selected
-    ]
-    comparison_rows = [
-        _admitted_record_summary(record) for record in normalized_records
-    ]
-    units = {
-        metric: _ADMITTED_RECORD_METRICS[metric][2]
-        for metric in metrics
-    }
-    baseline = next((
-        row for row in normalized_records
-        if str(row["record_id"]).casefold().endswith("-route-c1")
-    ), None)
-    sensitivity_extra: dict[str, Any] = {}
-    if sensitivity_requested:
-        # The C1 route record is each axis's base level (price 4.08 between 2.04 and 6.12). It comes back with the
-        # swept records, flagged, so a sweep is never read as having one more level than it has.
-        for row, summary in zip(normalized_records, comparison_rows):
-            is_base = baseline is not None and row is baseline
-            row["is_baseline"] = is_base
-            summary["is_baseline"] = is_base
-        sensitivity_extra["sensitivity_record_count"] = sum(
-            1 for row in normalized_records if not row.get("is_baseline")
-        )
-    if canonical_record_form == "grouped_comparison":
-        sensitivity_extra["record_form_note"] = (
-            "grouped_comparison does not reshape the records: records and comparison_rows list every stored record, "
-            "one row each, for the answer to compare side by side."
-        )
-    assumptions = [{
-        "record_id": row["record_id"],
-        **row["config"],
-    } for row in normalized_records]
-    stored_basis_statuses = [
-        str((row.get("cache_stored_basis") or {}).get("status") or "")
-        for row in normalized_records
-    ]
-    incomplete_stored = sum(
-        status == "incomplete_stored_basis" for status in stored_basis_statuses
-    )
-    return tool_success(
-        tool,
-        analysis_type=(
-            "admitted_process_sensitivity_records"
-            if sensitivity_requested
-            else "admitted_process_energy_case_records"
-        ),
-        engine_mode="cache",
-        cache_match_status="exact",
-        target_polymer=(
-            polymers[0] if len(polymers) == 1 else None
-        ),
-        target_polymers=polymers,
-        solvent=resolved_solvent,
-        requested_metrics=metrics,
-        requested_energy_cases=requested_cases or list(_ENERGY_CASES),
-        selected_sensitivity_labels=[
-            axis
-            for axis in _SENSITIVITY_AXIS_ALIASES
-            if axis in axes
-        ],
-        sensitivity_level_selector=level_selector,
-        record_form=canonical_record_form,
-        record_count=len(normalized_records),
-        baseline_record_id=(
-            baseline["record_id"] if baseline is not None else None
-        ),
-        records=normalized_records,
-        comparison_rows=comparison_rows,
-        **sensitivity_extra,
-        metric_units=units,
-        record_assumptions=assumptions,
-        record_basis=(
-            "exact admitted BioSTEAM cache records; no interpolation, "
-            "surrogate, or live execution"
-        ),
-        **_stored_campaign_hint(polymers, pointer=True),
-        energy_normalization_status="corrected_legacy_annual_hour_basis",
-        energy_case_descriptions=dict(_ENERGY_CASES),
-        exact_cache_basis_available=True,
-        cache_stored_basis_status=(
-            "incomplete_stored_basis"
-            if incomplete_stored
-            else "complete_stored_basis"
-        ),
-        records_with_incomplete_stored_basis=incomplete_stored,
-        provenance=_provenance(["cache"]),
-        process_data_gaps=[
-            "These are admitted single-process records, not a newly integrated "
-            "multistage route or experimental recovery/purity result.",
-            *_lca_coverage_gaps(normalized_records),
-        ],
-        warnings=[
-            "Energy intensities apply the recorded legacy annual-hour "
-            "normalization correction at the cache boundary.",
-            "Every metric uses the product basis and configuration stored with "
-            "its record; records are not interpolated across conditions.",
-            *(
-                [(
-                    "Each cache record stores the D-8 twelve. The serve key is "
-                    "44/46 fields; missing switch and coefficient fields are "
-                    "filled from defaults and are not stored on the record."
-                )]
-                if incomplete_stored else []
-            ),
-        ],
-    )
+        return _admitted_records_answer(tool, query, _select_admitted_records(query))
+    except _ScenarioInputError as error:
+        return _refusal(tool, error)
 
 
 _EVALUATE_PROCESS_MODES = ("lookup", "evaluate", "sensitivity", "route")
@@ -6356,6 +6333,38 @@ def rank_landscape(
     return tool_success(tool, **answer, screen_to_economics_order=order)
 
 
+def _no_scenario_evaluated(
+    tool: str, engine_mode: str, failures: list[dict[str, Any]], results: list[dict[str, Any]],
+) -> str:
+    """The answer when every scenario failed: the distinct reasons, and the solvent gap when there was one plant."""
+    reasons = list(dict.fromkeys(
+        str(row["error"]).strip()[:500] for row in failures if str(row.get("error") or "").strip()
+    ))
+    summary = "No scenario could be evaluated."
+    if reasons:
+        summary += " Failure reasons: " + " | ".join(reasons[:3])
+    if len(reasons) > 3:
+        summary += f" | {len(reasons) - 3} additional distinct reason(s) omitted."
+    primary = failures[0] if len(failures) == 1 else {}
+    return tool_error(
+        tool,
+        summary,
+        error_code=_all_fail_error_code(failures),
+        engine_mode=engine_mode, cache_match_status="miss",
+        failures=failures, live_engine=live_engine_status(),
+        provenance=_provenance([str(result.get("engine_mode")) for result in results]),
+        **{
+            key: primary[key]
+            for key in (
+                "requested_solvent", "canonical_solvent",
+                "engine_solvent", "solvent_support_status",
+                "solvent_model_gap",
+            )
+            if primary.get(key) is not None
+        },
+    )
+
+
 @_requires_live_tea
 def evaluate_tea_lca_scenarios(
     scenarios: Optional[list[dict[str, Any]]] = None,
@@ -6421,37 +6430,7 @@ def evaluate_tea_lca_scenarios(
     successes = [row for row in rows if _evaluate_row_usable(row)]
     failures = [row for row in rows if not _evaluate_row_usable(row)]
     if not successes:
-        failure_reasons = list(dict.fromkeys(
-            str(row.get("error") or "").strip()[:500]
-            for row in failures if str(row.get("error") or "").strip()
-        ))
-        failure_summary = "No scenario could be evaluated."
-        if failure_reasons:
-            shown = failure_reasons[:3]
-            failure_summary += " Failure reasons: " + " | ".join(shown)
-            if len(failure_reasons) > len(shown):
-                failure_summary += (
-                    f" | {len(failure_reasons) - len(shown)} additional "
-                    "distinct reason(s) omitted."
-                )
-        primary = failures[0] if len(failures) == 1 else {}
-        return tool_error(
-            tool,
-            failure_summary,
-            error_code=_all_fail_error_code(failures),
-            engine_mode=engine_mode, cache_match_status="miss",
-            failures=failures, live_engine=live_engine_status(),
-            provenance=_provenance([str(result.get("engine_mode")) for result in results]),
-            **{
-                key: primary[key]
-                for key in (
-                    "requested_solvent", "canonical_solvent",
-                    "engine_solvent", "solvent_support_status",
-                    "solvent_model_gap",
-                )
-                if primary.get(key) is not None
-            },
-        )
+        return _no_scenario_evaluated(tool, engine_mode, failures, results)
     by_msp = sorted(successes, key=lambda row: float(row["msp_usd_per_kg"]))
     by_gwp = sorted(successes, key=lambda row: float(row["gwp_kg_co2e_per_kg"]))
     modes = [str(row["engine_mode"]) for row in successes]
@@ -7699,6 +7678,29 @@ _INAPPLICABLE_ON_SENSITIVITY = {
 }
 
 
+def _sensitivity_row(
+    field: str, metric: str, config: dict[str, Any], result: dict[str, Any], field_origin: Optional[dict[str, str]],
+) -> dict[str, Any]:
+    """One plant of a sweep: the value it was run at, the metric read from it, and its other fields."""
+    success = bool(result.get("success"))
+    row = {
+        "parameter": field, "value": config[field], "metric": metric,
+        "metric_value": _metric(result, metric) if success else None, "success": success,
+        "engine_mode": result.get("engine_mode"),
+        "cache_record_label": result.get("cache_record_label"),
+        **_sensitivity_row_process_fields(dict(result.get("config") or config), result),
+    }
+    if not success:
+        row.update({
+            key: result[key]
+            for key in ("error", "error_type", "nonfinite_served_metrics", "underlying_errors")
+            if result.get(key) is not None
+        })
+    if field_origin is not None:
+        row["field_origin"] = dict(field_origin)
+    return row
+
+
 @_requires_live_tea
 def analyze_tea_sensitivity(
     scenario: Optional[dict[str, Any]] = None,
@@ -7782,31 +7784,10 @@ def analyze_tea_sensitivity(
         return _refusal(tool, error)
     timeout = max(1, min(int(timeout_seconds), 600))
     results = [_run(config, engine_mode, timeout) for config in sweep_configs]
-    rows = []
-    for value, config, result in zip(requested_values, sweep_configs, results):
-        measured = _metric(result, metric) if result.get("success") else None
-        run_config = dict(result.get("config") or config)
-        row = {
-            "parameter": field, "value": value, "metric": metric,
-            "metric_value": measured, "success": bool(result.get("success")),
-            "engine_mode": result.get("engine_mode"),
-            "cache_record_label": result.get("cache_record_label"),
-            **_sensitivity_row_process_fields(run_config, result),
-            **(
-                {
-                    key: result[key]
-                    for key in (
-                        "error", "error_type",
-                        "nonfinite_served_metrics", "underlying_errors",
-                    )
-                    if result.get(key) is not None
-                }
-                if not result.get("success") else {}
-            ),
-        }
-        if field_origin is not None:
-            row["field_origin"] = dict(field_origin)
-        rows.append(row)
+    rows = [
+        _sensitivity_row(field, metric, config, result, field_origin)
+        for config, result in zip(sweep_configs, results)
+    ]
     successes = [row for row in rows if row["success"] and row["metric_value"] is not None]
     if len(successes) < 2:
         return tool_error(tool, "Fewer than two sensitivity scenarios completed.", error_code="insufficient_sensitivity_results", sensitivity_rows=rows, live_engine=live_engine_status())
