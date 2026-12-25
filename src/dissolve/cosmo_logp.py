@@ -869,7 +869,7 @@ def linear_fit(x: Sequence[float], y: Sequence[float]) -> LinearFit:
     ss_tot = sum((yi - mean_y) ** 2 for yi in y)
     r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
     resid_sd = math.sqrt(ss_res / n)
-    slope_stderr = math.sqrt(ss_res / (n - 2) / sxx) if n > 2 else float("nan")
+    slope_stderr = math.sqrt(ss_res / (n - 2) / sxx)
     return LinearFit(slope, intercept, r_squared, resid_sd, n, slope_stderr)
 
 
@@ -1945,7 +1945,7 @@ def submit_solvent_dft_job(
     disposition = _solvent_library_disposition(key)
 
     def _failed(error_code: str, error: str, *, ingested: dict[str, Any] | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             **(ingested or {}),
             "success": False,
             "status": "failed",
@@ -1959,9 +1959,6 @@ def submit_solvent_dft_job(
             "dft_ran": False,
             "result": None,
         }
-        if error_code == "solvent_not_available":
-            payload["error"] = error
-        return payload
 
     if not query:
         return _failed("solvent_not_available", "solvent name is empty")
@@ -2206,18 +2203,6 @@ def compute_delta_logd(
             row["error"] = str(exc)
             payload["results"].append(row)
             continue
-        if computed["parameterisation"] == ORCA_PARAMETERISATION:
-            if computed["route"] != ORCA_ROUTE:
-                row["success"] = False
-                row["error_code"] = "route_label_conflict"
-                payload["results"].append(row)
-                continue
-        if computed["route"] == COSMOBASE_ROUTE:
-            if computed["parameterisation"] == ORCA_PARAMETERISATION:
-                row["success"] = False
-                row["error_code"] = "route_label_conflict"
-                payload["results"].append(row)
-                continue
         row["success"] = True
         row["error_code"] = None
         row.update(computed)

@@ -295,14 +295,6 @@ def _served_threshold_fields(
         published_sources.get(key) == "default"
         for key in _UNSOURCED_SWELL_DISSOLVE_KEYS
     )
-    if unsourced:
-        citation_status = "unsourced"
-    elif "user" in published_sources.values():
-        citation_status = "user_requested"
-    elif published_sources.get("precipitation_threshold_wt_pct") == "paper":
-        citation_status = "paper_sourced"
-    else:
-        citation_status = "user_requested"
     citations = {
         key: (
             "zhou_green_chem_2026" if source == "paper"
@@ -318,7 +310,7 @@ def _served_threshold_fields(
         "threshold_basis": inputs["threshold_basis"],
         "threshold_sources": published_sources,
         "threshold_citations": citations,
-        "threshold_citation_status": citation_status,
+        "threshold_citation_status": "unsourced" if unsourced else "user_requested",
     }
     if include_precipitation and "precipitation_threshold_wt_pct" in inputs:
         fields["precipitation_threshold_wt_pct"] = inputs[
@@ -832,8 +824,6 @@ def _contaminant_rows(
         if overlay is not None and overlay.get("delta_logd") is not None:
             computed_value = float(overlay["delta_logd"])
             computed_origin = overlay.get("field_origin") or _FIELD_ORIGIN_COMPUTED
-            if computed_origin == _FIELD_ORIGIN_TABULATED:
-                computed_origin = _FIELD_ORIGIN_COMPUTED
             computed_reference = overlay.get("reference")
             serves_logd = bool(overlay.get("_serves_logd"))
         if table_logd is not None:
@@ -1256,15 +1246,7 @@ def _precipitation_window(
             "other_polymer_status": other_status,
             "contains_extrapolated_evidence": False,
         }
-        candidate_priority = (
-            not candidate["contains_extrapolated_evidence"],
-            value,
-        )
-        best_priority = (
-            not best["contains_extrapolated_evidence"],
-            best["target_polymer_solubility_wt_pct"],
-        ) if best is not None else None
-        if best_priority is None or candidate_priority > best_priority:
+        if best is None or value > best["target_polymer_solubility_wt_pct"]:
             best = candidate
     return best
 
