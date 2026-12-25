@@ -828,6 +828,21 @@ def test_one_usable_row_is_landscape_too_small(monkeypatch, tmp_path):
     assert data["ingested_into_admitted_cache"] is False
 
 
+def test_one_usable_row_for_each_polymer_names_the_grouping_that_ranks_them_together(monkeypatch, tmp_path):
+    definition = _minimal_definition()
+    canonical = tea_campaigns.canonical_json_digest(definition)
+    canonical, entry = _mini(tmp_path, [
+        _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
+        _success_row_rank_landscape(canonical, "p2", "EVOH", "Toluene", 2.0, 0.8),
+    ], definition=definition)
+    registry = _write_registry_rank_landscape(tmp_path, {canonical: entry})
+    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+    assert data["error_code"] == "landscape_too_small" and data["n_usable"] == 2
+    assert data["error"].startswith("2 usable rows") and 'polymer_grouping="mixed_polymer"' in data["error"]
+    together = _rank(monkeypatch, registry, campaign_fingerprint=canonical, polymer_grouping="mixed_polymer")
+    assert together["success"] is True and together["n_landscape_points"] == 2
+
+
 def test_two_point_total_order_serves_sparse_frontier(monkeypatch, tmp_path):
     definition = _minimal_definition()
     canonical = tea_campaigns.canonical_json_digest(definition)

@@ -563,7 +563,8 @@ def _rank_usable_population(
             })
         if len(grouped) < 1:
             raise CampaignConsumeError(
-                "fewer than two usable rows after the projection",
+                f"{len(usable)} usable rows after the projection but only one for each polymer, and every polymer is ranked "
+                'on its own; polymer_grouping="mixed_polymer" ranks them together',
                 error_code="landscape_too_small",
                 **census,
             )
