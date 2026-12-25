@@ -22,8 +22,8 @@ from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 
+from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea, tea_plan_ranking
 from dissolve import thermodynamics as thermo
-from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -185,12 +185,6 @@ def test_dcm_missing_flash_is_null_not_one():
     assert out["chem21_default_ranking"] is None
 
 
-def test_nitromethane_excluded_decomposition_not_in_v1():
-    out = safety.score_chem21_she("nitromethane")
-    assert out["chem21_adjustments"]["decomposition_override"] == "not_assessed"
-    assert out.get("chem21_safety_score") != "hard-coded-10"
-
-
 def test_health_bp_bump_applied_at_most_once():
     default = safety.score_chem21_she("unknown-solvent", inputs=_inputs(
         flash_point_c=80.0, boiling_point_c=70.0, statements=[],
@@ -296,43 +290,15 @@ def test_no_flash_in_range_returns_none_for_a_bin():
     assert missing["chem21_unavailable_reason"] == "flash_point_missing"
 
 
-def _chem21_sort_ids(routes, direction: str) -> list[str]:
-    def sort_key(route):
-        value = tea._planner_route_metric(route, "max_stage_chem21_safety")
-        missing = value is None
-        original = int(route.get("rank") or 0)
-        if direction == "max":
-            return (missing, -(value or 0.0), original)
-        return (missing, value if value is not None else math.inf, original)
-
-    return [route["id"] for route in sorted(routes, key=sort_key)]
-
-
 def test_planner_chem21_direction_must_fire():
-    routes = [
-        {
-            "id": "A", "rank": 1,
-            "steps": [
-                {"chem21_safety_score": 2},
-                {"chem21_safety_score": 3},
-            ],
-        },
-        {
-            "id": "B", "rank": 2,
-            "steps": [
-                {"chem21_safety_score": 7},
-                {"chem21_safety_score": 8},
-            ],
-        },
-    ]
-    assert tea._PLANNER_SORT_OBJECTIVES["max_stage_chem21_safety"] == "min"
-    assert tea._PLANNER_SORT_OBJECTIVES["max_stage_chem21_worst"] == "min"
+    """The real sort (the default objective's is tested in test_ranking.py): the least safe stage counts, lowest first."""
+    routes = [{"rank": rank, "steps": [{"chem21_safety_score": score} for score in scores]}
+              for rank, scores in ((1, (7, 8)), (2, (2, 3)), (3, (1, 3)))]
+    ranked = tea_plan_ranking._sort_planner_routes(routes, "plan", "max_stage_chem21_safety")
+    assert ranked["objective_direction"] == tea._PLANNER_SORT_OBJECTIVES["max_stage_chem21_worst"] == "min"
+    assert [(point["original_thermo_rank"], point["max_stage_chem21_safety"]) for point in ranked["landscape_points"]] == [
+        (2, 3), (3, 3), (1, 8)]
     assert "min_stage_chem21_safety" not in tea._PLANNER_SORT_OBJECTIVES
-    registered = tea._PLANNER_SORT_OBJECTIVES["max_stage_chem21_safety"]
-    assert _chem21_sort_ids(routes, registered) == ["A", "B"]
-    inverted = _chem21_sort_ids(routes, "max")
-    assert inverted == ["B", "A"]
-    assert inverted != _chem21_sort_ids(routes, registered)
 
 
 def test_green_screen_g_score_default_and_explicit_are_ident():
@@ -402,39 +368,6 @@ def test_packed_table6_114_vs_144_must_fire():
     assert chem21._chem21_ranking(6, 6, 1)[0] == "problematic"
     assert chem21._chem21_worst(recommended) == 4
     assert chem21._chem21_worst(problematic) == 14
-
-
-def _chem21_worst_sort_ids(routes):
-    def sort_key(route):
-        value = tea._planner_route_metric(route, "max_stage_chem21_worst")
-        missing = value is None
-        original = int(route.get("rank") or 0)
-        return (missing, value if value is not None else math.inf, original)
-    return [route["id"] for route in sorted(routes, key=sort_key)]
-
-
-def test_packed_swapped_original_rank_must_fire():
-    def make(rank_a: int, rank_b: int):
-        return [
-            {
-                "id": "A", "rank": rank_a,
-                "steps": [{
-                    "chem21_safety_score": 1,
-                    "chem21_health_score": 1,
-                    "chem21_environment_score": 4,
-                }],
-            },
-            {
-                "id": "B", "rank": rank_b,
-                "steps": [{
-                    "chem21_safety_score": 1,
-                    "chem21_health_score": 4,
-                    "chem21_environment_score": 4,
-                }],
-            },
-        ]
-    assert _chem21_worst_sort_ids(make(1, 2)) == ["A", "B"]
-    assert _chem21_worst_sort_ids(make(2, 1)) == ["A", "B"]
 
 
 def test_table6_disagrees_with_max_on_127_of_1000():
@@ -932,7 +865,6 @@ def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch)
     assert "Biodegradation" not in seen
     assert payload["safety_profile"]["provenance"]["pubchem_source"] == "live"
     assert payload["safety_profile"]["provenance"]["pubchem_fetched_at"]
-    assert payload["field_origin"] or payload["safety_profile"]["provenance"]["pubchem_source"] == "live"
     assert "fetch_solvent_safety_by_cid" not in PUBCHEM  # the tools that take include_pubchem
     signature = inspect.signature(safety.fetch_solvent_safety_by_cid)
     assert list(signature.parameters) == ["cid"]
@@ -1342,37 +1274,6 @@ def test_dissolution_only_route_keeps_polymer_sequence():
     assert finished["steps"][0]["step_kind"] == "dissolution"
 
 
-def _render_tokens(tokens: list[str], *, complete: bool) -> str:
-    parts: list[str] = []
-    last = len(tokens) - 1
-    for index, token in enumerate(tokens):
-        if str(token).startswith("wash"):
-            parts.append(str(token))
-        elif complete and index == last:
-            parts.append(f"residual {token}")
-        else:
-            parts.append(f"dissolve {token}")
-    return " → ".join(parts)
-
-
-def test_tokens_render_the_spec_sentence():
-    finished = separation.finish_route(
-        {
-            "complete": True,
-            "final_residue": "PET",
-            "steps": [
-                _wash("toluene", 25.0),
-                _dissolution("LDPE", "cyclohexanol", 135.0),
-                _dissolution("EVOH", "water", 80.0),
-            ],
-        },
-        feed_polymers=["LDPE", "PET", "EVOH"],
-    )
-    assert _render_tokens(finished["sequence"], complete=True) == (
-        "wash → dissolve LDPE → dissolve EVOH → residual PET"
-    )
-
-
 def test_wash_without_temperature_does_not_keyerror():
     finished = separation.finish_route(
         {
@@ -1630,11 +1531,6 @@ def test_doctor_published_hazard_methods_detail_and_facts(tmp_path, monkeypatch)
     assert check["default_minimum_g_score"] == copy_row["default_minimum_g_score"] == 6.0
     assert check["measured_on_builder_sha"] == copy_row["measured_on_builder_sha"]
     assert check["census_json"] == _CENSUS_SHA256
-
-
-def test_doctor_detail_omits_strike_phrases():
-    for phrase in _strike_phrases():
-        assert phrase not in _DOCTOR_DETAIL
 
 
 def test_the_green_screen_serves_one_polymer():

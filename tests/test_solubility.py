@@ -381,22 +381,16 @@ def test_omit_solvents_common_shrinks_axis_not_fitted_count():
 
 
 def test_under_coverage_denominator_is_scope_n():
-    from dissolve.polymer_screens import screen_polymer_separation
+    def provenance(*feed):
+        payload = _data(polymer_screens.screen_polymer_separation(
+            feed_polymers=list(feed), temperature_min_c=80.0, temperature_max_c=80.0, solvent_scope="common"))
+        assert payload["success"] is True
+        assert (payload["solvent_scope"], payload["solvent_scope_n"]) == ("common", 69)
+        assert payload["solvent_catalog_provenance"]["fitted_solvent_count"] == 990
+        return payload["solvent_catalog_provenance"]
 
-    payload = _data(screen_polymer_separation(
-        feed_polymers=["LDPE", "PP"],
-        temperature_min_c=80.0,
-        temperature_max_c=80.0,
-        solvent_scope="common",
-    ))
-    assert payload["success"] is True
-    assert payload["solvent_scope"] == "common"
-    assert payload["solvent_scope_n"] == 69
-    provenance = payload["solvent_catalog_provenance"]
-    assert provenance["fitted_solvent_count"] == 990
-    under = provenance.get("under_covered_polymers") or {}
-    for count in under.values():
-        assert count < 0.90 * 69
+    assert "under_covered_polymers" not in provenance("LDPE", "PP")  # values in all 69, which is few of the 990
+    assert provenance("PU", "PP")["under_covered_polymers"] == {"PU": 25}
 
 
 def _app(monkeypatch, **options) -> tuple[CliApp, io.StringIO]:
@@ -415,8 +409,10 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
+    assert app.handle_command("/solvents all") is False
+    assert app.session["solvent_scope"] == {"scope": "all"}
     assert app.handle_command("/solvents common") is False
-    assert app.session.get("solvent_scope") == {"scope": "common"}
+    assert app.session["solvent_scope"] == {"scope": "common"}
     session = dict(app.session)
     with bind_tool_session(session):
         payload = _data(solubility_query(polymers=["LDPE"], temperatures=[80.0]))
@@ -464,8 +460,10 @@ def test_a_session_can_live_in_a_store_the_caller_supplies(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("stdin_tty, stdout_tty", [(False, True), (True, False)])
 def test_bare_solvents_prints_the_scope_when_no_one_can_pick(stdin_tty, stdout_tty, tmp_path, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm")  # so that only the pipe keeps the picker shut
     monkeypatch.setattr("sys.stdin.isatty", lambda: stdin_tty)
     monkeypatch.setattr("sys.stdout.isatty", lambda: stdout_tty)
+    monkeypatch.setattr("dissolve.cli._run_arrow_picker", lambda *_a, **_k: pytest.fail("the picker opened"))
     app, buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-status")
     assert app.handle_command("/solvents") is False
     assert app.session["solvent_scope"] == {"scope": "common"}
@@ -489,7 +487,7 @@ def test_bare_solvents_dumb_term_prints_status(tmp_path, monkeypatch):
     assert opened == ["picker"]  # the same command does open it on a terminal that can draw it
 
 
-def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
+def test_bare_solvents_picker_sets_the_scope(tmp_path, monkeypatch):
     options, selected = _solvents_picker_options("all")
     assert selected == 1
     labels = " ".join(label for _value, label in options)
@@ -499,12 +497,9 @@ def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
     assert "(current)" in options[1][1]
 
     app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-pick")
-    app._handle_solvents_command(
-        [], picker_fn=lambda **_k: "common",
-    )
-    assert app.session.get("solvent_scope") == {"scope": "common"}
-    app._handle_solvents_command([], picker_fn=lambda **_k: None)
-    assert app.session.get("solvent_scope") == {"scope": "common"}
+    for picked, scope in (("all", "all"), (None, "all"), ("common", "common")):  # None: left without a choice
+        app._handle_solvents_command([], picker_fn=lambda **_k: picked)
+        assert app.session["solvent_scope"] == {"scope": scope}
 
 
 def test_bare_solvents_picker_rejects_unknown(tmp_path, monkeypatch):

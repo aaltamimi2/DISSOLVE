@@ -456,7 +456,6 @@ def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
     text = buf.getvalue()
     assert "absolute_logp_refused" in text
     assert "delta_logd=" not in text.lower()
-    assert "dft=not_run" in buf.getvalue() or "dft=not_run" in text or "absolute_logp_refused" in text
 
 
 def test_logp_prints_delta_against_named_water_when_gamma_is_mocked(
@@ -547,7 +546,6 @@ def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
     missing = tmp_path / "missing.smi"
     assert app.handle_command(f"/contaminant logp --file {missing} --solvents toluene") is False
     assert "batch_file_unavailable" in buf.getvalue()
-    assert "banana" not in buf.getvalue()
 
 
 def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
@@ -567,7 +565,6 @@ def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/contaminant logp --job missing-handle") is False
     assert "job_not_found" in buf.getvalue()
-    assert "banana" not in buf.getvalue()
     assert not (tmp_path / "cosmo-jobs").exists()
 
 
@@ -1638,15 +1635,11 @@ def test_no_dft_override_knobs_on_the_parameterised_level():
 
 
 def test_dependency_errors_name_what_is_missing_and_how_to_get_it(monkeypatch):
-    """A missing 17 GB licensed program should say so, not fail obscurely."""
+    """A missing engine should say so, not fail obscurely."""
     monkeypatch.setenv(cl.COSMO_PYTHON_ENV, "/no/such/dissolve-cosmo-python")
-    try:
-        import opencosmorspy  # noqa: F401
-    except ImportError:
-        with pytest.raises(cl.CosmoDependencyError) as exc:
-            cl.ln_gamma_infinite_dilution("a.orcacosmo", "b.orcacosmo")
-        assert "opencosmorspy" in str(exc.value)
-        assert "github" in str(exc.value).lower()
+    monkeypatch.setitem(sys.modules, "opencosmorspy", None)  # as if it were not installed, where it is
+    with pytest.raises(cl.CosmoDependencyError, match=r"opencosmorspy.*github\.com"):
+        cl.ln_gamma_infinite_dilution("a.orcacosmo", "b.orcacosmo")
 
 
 # ------------------------------------------------------------- P-3 Δ vs named reference
@@ -2019,7 +2012,6 @@ def test_p4b_missing_interpreter_refuses_cosmo_rs_and_does_not_serve_2002(held_s
     assert row["error_code"] == "cosmo_rs_unavailable"
     assert "opencosmorspy" in row["error"]
     assert row.get("delta_logd") is None
-    assert "delta_logd" not in row or row["delta_logd"] is None
     assert row.get("parameterisation") != "2002"
     assert row.get("route") != cl.COSMOBASE_ROUTE
     assert payload["dft_ran"] is False
@@ -2160,8 +2152,6 @@ def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
     assert hexane["success"] is True
     assert dcm["delta_logd"] == pytest.approx(5.311936866031463, abs=1e-12)
     assert hexane["delta_logd"] == pytest.approx(3.3643418255389044, abs=1e-12)
-    assert round(dcm["delta_logd"], 2) == 5.31
-    assert round(hexane["delta_logd"], 2) == 3.36
     for row in (dcm, hexane):
         assert row["route"] == cl.ORCA_ROUTE
         assert row["parameterisation"] == "24a"
@@ -3152,10 +3142,6 @@ def test_public_solvent_identity_matches_aliases(lookup, tmp_path):
     data = lookup(mini, solvent="acetylacetone")
     assert data["success"] is True
     assert data["matching_row_count"] == 1
-    lowercase_only = (
-        "acetylacetone".casefold() == "2,4-Pentanedione".casefold()
-    )
-    assert lowercase_only is False
 
 
 def test_results_jsonl_is_not_consumed(lookup, tmp_path):
