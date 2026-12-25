@@ -1,6 +1,7 @@
 """Contaminants tests."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -3020,6 +3021,51 @@ def test_p4c_identity_changed_refuses_delta(tmp_path, obabel):
     if second.get("result"):
         for row in second["result"].get("results") or []:
             assert row.get("delta_logd") is None
+
+
+@pytest.mark.parametrize("ending", ["leaves", "is killed"])
+def test_a_job_whose_process_has_ended_reads_as_interrupted(ending):
+    pytest.importorskip("rdkit")
+    program = (
+        "import sys, threading\n"
+        "from dissolve import cosmo_logp\n"
+        "running = threading.Event()\n"
+        "def never_ends(ctx):\n"
+        "    running.set()\n"
+        "    threading.Event().wait()\n"
+        "job = cosmo_logp.submit_solute_dft_job('CCO', runner=never_ends)\n"
+        "running.wait()\n"
+        "print(job['handle'], cosmo_logp.solute_dft_job_status(job['handle'])['status'], flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    session = subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                               env={**os.environ, "PYTHONPATH": str(Path(cl.__file__).parents[1])})
+    try:
+        handle, own_view = session.stdout.readline().split()
+        assert own_view == "running"
+        alive = cl.solute_dft_job_status(handle)
+        assert (alive["status"], alive["success"], alive["error_code"]) == ("running", True, None)
+        if ending == "leaves":
+            session.communicate("\n", timeout=_FOREVER_S)
+    finally:
+        session.kill()
+        session.wait()
+    stored = cl._job_path(handle).read_bytes()
+    ended = cl.solute_dft_job_status(handle)
+    assert (ended["status"], ended["success"], ended["error_code"]) == ("failed", False, "job_interrupted")
+    assert "submit it again" in ended["error"]
+    assert cl._job_path(handle).read_bytes() == stored
+    (cl._job_path(handle).parent / "job.lock").unlink()  # as a job from before there was a lock: nothing is known
+    assert cl.solute_dft_job_status(handle)["status"] == "running"
+
+
+def test_a_file_system_without_locks_leaves_a_job_without_one(monkeypatch, tmp_path):
+    def no_locks(*_args):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(cl.fcntl, "flock", no_locks)
+    cl._hold_job("solute_x", tmp_path).close()
+    assert not list(tmp_path.rglob("job.lock")) and not cl._job_is_abandoned("solute_x", tmp_path)
 
 
 @pytest.mark.parametrize("kind", ["solute", "solvent"])

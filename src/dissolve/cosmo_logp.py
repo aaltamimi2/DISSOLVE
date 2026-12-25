@@ -57,7 +57,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TextIO
 
 # --- physical constants -------------------------------------------------
 BOHR_TO_ANGSTROM = 0.529177210903
@@ -1383,6 +1383,29 @@ def _read_job(handle: str, *, jobs_dir: str | Path | None = None) -> dict[str, A
     return loaded if isinstance(loaded, dict) else None
 
 
+def _hold_job(handle: str, jobs_dir: str | Path | None) -> TextIO:
+    """The lock that shows a job's process is alive: whatever ends the process also lets the lock go. On a file system
+    without locks there is no lock file, and the job reads as one from before there was a lock."""
+    folder = _job_dir(handle, jobs_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = open(folder / "job.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        (folder / "job.lock").unlink()
+    return lock
+
+
+def _job_is_abandoned(handle: str, jobs_dir: str | Path | None) -> bool:
+    """Whether a job's lock is free. A job from before jobs had one may still be running somewhere, so False."""
+    try:
+        with open(_job_dir(handle, jobs_dir) / "job.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:  # no lock file, a held lock, or no locks here
+        return False
+    return True
+
+
 def _species(job: Mapping[str, Any]) -> str:
     """A job that names a ``solvent_key`` makes that library solvent's surface, any other job a solute's."""
     return "solvent" if job.get("solvent_key") else "solute"
@@ -1593,14 +1616,18 @@ def _start_dft_job(
 ) -> dict[str, Any]:
     """Queue a job, run it in a daemon thread or here and now, and return its record."""
     handle = record["handle"]
+    lock = _hold_job(handle, jobs_dir)
     _write_job(record, jobs_dir=jobs_dir)
     worker.update(jobs_dir=jobs_dir, runner=runner if runner is not None else run_dft_orca)
+
+    def run() -> None:
+        with lock:
+            _run_dft_worker(handle, **worker)
+
     if background:
-        threading.Thread(
-            target=_run_dft_worker, args=(handle,), kwargs=worker, daemon=True, name=f"{_species(record)}-dft-{handle}",
-        ).start()
+        threading.Thread(target=run, daemon=True, name=f"{_species(record)}-dft-{handle}").start()
         return record
-    _run_dft_worker(handle, **worker)
+    run()
     return _read_job(handle, jobs_dir=jobs_dir) or record
 
 
@@ -1742,6 +1769,14 @@ def solute_dft_job_status(
             "error": f"no job {token}",
             "dft_ran": False,
         }
+    unfinished = {"queued", "running"}
+    if loaded.get("status") in unfinished and _job_is_abandoned(token, jobs_dir):
+        loaded = _read_job(token, jobs_dir=jobs_dir) or loaded  # it may have ended since the first read
+        if loaded.get("status") in unfinished:
+            loaded.update(
+                status="failed", success=False, error_code="job_interrupted",
+                error="the DISSOLVE session that ran this job ended before the job did; submit it again",
+            )
     loaded.setdefault("success", loaded.get("status") in {"queued", "running", "done"})
     return loaded
 
