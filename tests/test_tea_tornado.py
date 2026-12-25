@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from dissolve import agent, figure_support, tea_tornado as tt, tea_tornado_plot as plot, waste_pathway_data as dl
+from dissolve import agent, figure_support, tea_live, tea_tornado as tt, tea_tornado_plot as plot, waste_pathway_data as dl
 import figure_python as figures
 import standin_tea
 from standin_tea import patch_everywhere
@@ -261,6 +261,20 @@ def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_plot(toy, mo
     patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
     out = _call(parameters=["irr"], draw_plot=True)
     assert out["success"] is True and out["figure_file"] is None and "matplotlib" in out["figure_note"] and "figure_opened" not in out
+
+
+def test_the_tea_environment_draws_when_no_python_on_the_path_can(toy, monkeypatch, tmp_path):
+    python = tmp_path / "python-of-venv-tea"
+    python.write_text('#!/bin/sh\n[ "$1" = -c ] || echo "$1" > "$4"\n')  # has matplotlib, and "draws" into --out
+    python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-programs"))
+    monkeypatch.setattr(figure_support, "_matplotlib_here", lambda: False)
+    monkeypatch.setattr(figure_support, "_python_with_matplotlib", figure_support._python_with_matplotlib.__wrapped__)  # not remembered
+    out = _call(parameters=["irr"], draw_plot=True)
+    assert out["figure_file"] is None and "matplotlib" in out["figure_note"]
+    patch_everywhere(monkeypatch, tea_live, "_REPO_TEA_PYTHON", python)
+    out = _call(parameters=["irr"], draw_plot=True)
+    assert Path(out["figure_file"]).read_text().strip() == plot.__file__ and "figure_note" not in out
 
 
 def test_the_agent_is_told_when_and_how_to_use_the_tornado():

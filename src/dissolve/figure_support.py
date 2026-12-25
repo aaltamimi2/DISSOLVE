@@ -1,7 +1,7 @@
 """Shared by the tools that draw their own figures: where saved requests go, which Python can draw, and showing the result.
 
-The agent's .venv does not include matplotlib, so a figure is drawn by the first Python on the machine that has it. Opening the
-figure in the user's viewer can be switched off with DISSOLVE_NO_OPEN (the tests do).
+The agent's .venv does not include matplotlib, so a figure is drawn by the first Python on the machine that has it; the .venv-tea
+that ./dissolve builds is one. Opening the figure in the user's viewer can be switched off with DISSOLVE_NO_OPEN (the tests do).
 """
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from .tea_live import _REPO_TEA_PYTHON
 
 RESULTS_DIR_ENV = "DISSOLVE_PATHWAY_RESULTS_DIR"
 
@@ -31,7 +33,7 @@ def _python_with_matplotlib() -> str | None:
     """A Python on this machine that can draw the figure: the agent's own, else the first one found with matplotlib."""
     if _matplotlib_here():
         return sys.executable
-    for name in ("python3", "python"):
+    for name in ("python3", "python", str(_REPO_TEA_PYTHON)):
         exe = shutil.which(name)
         if exe and subprocess.run([exe, "-c", "import matplotlib"], capture_output=True).returncode == 0:
             return exe
