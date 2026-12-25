@@ -1,0 +1,3 @@
+`polymer_cosmo.py` reads Gaussian COSMO surfaces of polymer oligomers and computes solvent/polymer partition values from them. It uses an older partition convention than the PlastChem release DISSOLVE serves; the application does not use it, and it is kept as a way to recompute polymer values from stored surfaces.
+It loads `src/dissolve/cosmo_logp.py` by path; that line is the only difference from the file that was in the package.
+Its tests are not part of the main test run. From the repository root: `python -m pytest campaigns/polymer-cosmo` (most of them need the surfaces in `~/polymers_cosmo` and are skipped without them).

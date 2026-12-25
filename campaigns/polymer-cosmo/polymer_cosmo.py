@@ -28,7 +28,7 @@ def _load_cosmo_logp():
     existing = sys.modules.get(name)
     if existing is not None and getattr(existing, "ln_gamma_infinite_dilution", None):
         return existing
-    path = Path(__file__).resolve().with_name("cosmo_logp.py")
+    path = Path(__file__).resolve().parents[2] / "src/dissolve/cosmo_logp.py"
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
