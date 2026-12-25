@@ -3427,7 +3427,7 @@ def test_d8_overlay_vocabulary_stays_the_twelve():
     public = [name for _internal, name in tea._DESIGN_POINT_PUBLIC_FIELDS]
     assert len(tea._CONFIG_FIELDS) == 12
     assert len(public) == 12
-    for name in tea._FLOWSHEET_SWITCH_FIELDS:
+    for name in tea._FLOWSHEET_SWITCH_DEFAULTS:
         assert name not in tea._CONFIG_FIELDS
         assert name not in public
 

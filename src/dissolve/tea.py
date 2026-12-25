@@ -347,7 +347,6 @@ _FLOWSHEET_SWITCH_DEFAULTS = {
     "precipitation_temperature_format": "constant",
     "precipitation_configuration": "integrated heat transfer",
 }
-_FLOWSHEET_SWITCH_FIELDS = tuple(_FLOWSHEET_SWITCH_DEFAULTS)
 _PRECIPITATION_FORMATS = frozenset({"constant", "drop"})
 _PRECIPITATION_CONFIGURATIONS = frozenset({
     "integrated heat transfer", "solvent mixing",
@@ -356,55 +355,54 @@ _MAX_OPERATING_DAYS = 366.0
 _DEPRECIATION_SCHEDULE_PREFIXES = ("MACRS", "SL", "DDB", "SYD")
 # BioSTEAM TEA.depreciation_schedules MACRS keys (U.S. IRS Pub 946).
 _MACRS_IMPLEMENTED_YEARS = frozenset({3, 5, 7, 10, 15, 20})
+# The financial and operating coefficients, in the order the sheet and the result rows list them: the value the worker
+# runs each at when none is given, and its unit. Each of them moves the selling price, so each is part of the serve key;
+# a stored plant that lacks them ran at these values.
+_COEFFICIENTS = {
+    "irr": (tea_worker._IRR_DEFAULT, "fraction"),
+    "income_tax": (tea_worker._INCOME_TAX_DEFAULT, "fraction"),
+    "operating_days": (tea_worker._OPERATING_DAYS_DEFAULT, "days"),
+    "labor_burden": (tea_worker._LABOR_BURDEN_DEFAULT, "fraction"),
+    "finance_interest": (tea_worker._FINANCE_INTEREST_DEFAULT, "fraction"),
+    "finance_years": (tea_worker._FINANCE_YEARS_DEFAULT, "years"),
+    "finance_fraction": (tea_worker._FINANCE_FRACTION_DEFAULT, "fraction"),
+    "startup_months": (tea_worker._STARTUP_MONTHS_DEFAULT, "months"),
+    "startup_FOCfrac": (tea_worker._STARTUP_FOCFRAC_DEFAULT, "fraction"),
+    "startup_VOCfrac": (tea_worker._STARTUP_VOCFRAC_DEFAULT, "fraction"),
+    "startup_salesfrac": (tea_worker._STARTUP_SALESFRAC_DEFAULT, "fraction"),
+    "WC_over_FCI": (tea_worker._WC_OVER_FCI_DEFAULT, "fraction"),
+    "warehouse": (tea_worker._WAREHOUSE_DEFAULT, "fraction"),
+    "site_development": (tea_worker._SITE_DEVELOPMENT_DEFAULT, "fraction"),
+    "additional_piping": (tea_worker._ADDITIONAL_PIPING_DEFAULT, "fraction"),
+    "proratable_costs": (tea_worker._PRORATABLE_COSTS_DEFAULT, "fraction"),
+    "field_expenses": (tea_worker._FIELD_EXPENSES_DEFAULT, "fraction"),
+    "construction": (tea_worker._CONSTRUCTION_DEFAULT, "fraction"),
+    "contingency": (tea_worker._CONTINGENCY_DEFAULT, "fraction"),
+    "other_indirect_costs": (tea_worker._OTHER_INDIRECT_COSTS_DEFAULT, "fraction"),
+    "property_insurance": (tea_worker._PROPERTY_INSURANCE_DEFAULT, "fraction"),
+    "maintenance": (tea_worker._MAINTENANCE_DEFAULT, "fraction"),
+    "duration": (tea_worker._DURATION_DEFAULT, "year"),
+    "depreciation": (tea_worker._DEPRECIATION_DEFAULT, ""),
+    "construction_schedule": (tea_worker._CONSTRUCTION_SCHEDULE_DEFAULT, "fraction"),
+    "lang_factor": (tea_worker._LANG_FACTOR_DEFAULT, ""),
+    "feedstock_price_usd_per_kg": (tea_worker._FEEDSTOCK_PRICE_USD_PER_KG, "USD/kg"),
+    "centrifuged_plastic_solvent_content_pct": (tea_worker._CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT, "%"),
+}
+# The two more that a plant with an on-site boiler (C1 and C3) has.
 _NATURAL_GAS_PRICE_USD_PER_M3 = tea_worker._NATURAL_GAS_PRICE_USD_PER_M3
 _STEAM_POWER_DEPRECIATION_DEFAULT = tea_worker._STEAM_POWER_DEPRECIATION_DEFAULT
-# The financial and operating coefficients and the values the worker runs them at when none is given. Each of them
-# moves the selling price, so each is part of the serve key; a stored plant that lacks them ran at these values.
-_COEFFICIENT_DEFAULTS = {
-    "irr": tea_worker._IRR_DEFAULT,
-    "income_tax": tea_worker._INCOME_TAX_DEFAULT,
-    "operating_days": tea_worker._OPERATING_DAYS_DEFAULT,
-    "labor_burden": tea_worker._LABOR_BURDEN_DEFAULT,
-    "finance_interest": tea_worker._FINANCE_INTEREST_DEFAULT,
-    "finance_years": tea_worker._FINANCE_YEARS_DEFAULT,
-    "finance_fraction": tea_worker._FINANCE_FRACTION_DEFAULT,
-    "startup_months": tea_worker._STARTUP_MONTHS_DEFAULT,
-    "startup_FOCfrac": tea_worker._STARTUP_FOCFRAC_DEFAULT,
-    "startup_VOCfrac": tea_worker._STARTUP_VOCFRAC_DEFAULT,
-    "startup_salesfrac": tea_worker._STARTUP_SALESFRAC_DEFAULT,
-    "WC_over_FCI": tea_worker._WC_OVER_FCI_DEFAULT,
-    "warehouse": tea_worker._WAREHOUSE_DEFAULT,
-    "site_development": tea_worker._SITE_DEVELOPMENT_DEFAULT,
-    "additional_piping": tea_worker._ADDITIONAL_PIPING_DEFAULT,
-    "proratable_costs": tea_worker._PRORATABLE_COSTS_DEFAULT,
-    "field_expenses": tea_worker._FIELD_EXPENSES_DEFAULT,
-    "construction": tea_worker._CONSTRUCTION_DEFAULT,
-    "contingency": tea_worker._CONTINGENCY_DEFAULT,
-    "other_indirect_costs": tea_worker._OTHER_INDIRECT_COSTS_DEFAULT,
-    "property_insurance": tea_worker._PROPERTY_INSURANCE_DEFAULT,
-    "maintenance": tea_worker._MAINTENANCE_DEFAULT,
-    "duration": tea_worker._DURATION_DEFAULT,
-    "depreciation": tea_worker._DEPRECIATION_DEFAULT,
-    "construction_schedule": tea_worker._CONSTRUCTION_SCHEDULE_DEFAULT,
-    "lang_factor": tea_worker._LANG_FACTOR_DEFAULT,
-    "feedstock_price_usd_per_kg": tea_worker._FEEDSTOCK_PRICE_USD_PER_KG,
-    "centrifuged_plastic_solvent_content_pct": tea_worker._CENTRIFUGED_PLASTIC_SOLVENT_CONTENT_PCT,
+_BOILER_COEFFICIENT_DEFAULTS = {
+    "natural_gas_price_usd_per_m3": _NATURAL_GAS_PRICE_USD_PER_M3,
+    "steam_power_depreciation": _STEAM_POWER_DEPRECIATION_DEFAULT,
 }
-_INHERIT_OPTIONAL_KEYS = (
-    *_FLOWSHEET_SWITCH_FIELDS,
-    *_COEFFICIENT_DEFAULTS,
-    "natural_gas_price_usd_per_m3",
-    "steam_power_depreciation",
-)
+_COEFFICIENT_DEFAULTS = {name: default for name, (default, _unit) in _COEFFICIENTS.items()}
+# Every plant field beyond the twelve required ones.
+_INHERIT_OPTIONAL_KEYS = (*_FLOWSHEET_SWITCH_DEFAULTS, *_COEFFICIENT_DEFAULTS, *_BOILER_COEFFICIENT_DEFAULTS)
 _SCENARIO_ALLOWED_KEYS = frozenset({
     *_PUBLIC_REQUIRED_FIELDS,
     *_CONFIG_FIELDS,
     *_SCENARIO_ALIASES,
-    "target_polymer",
-    *_FLOWSHEET_SWITCH_FIELDS,
-    *_COEFFICIENT_DEFAULTS,
-    "natural_gas_price_usd_per_m3",
-    "steam_power_depreciation",
+    *_INHERIT_OPTIONAL_KEYS,
     "facilities",
     "turbogenerator",
     "lca_cfs",
@@ -433,14 +431,8 @@ _LIVE_TEA_SECONDS_PER_PAIR = 15.132821729521634
 _PROCESS_ROWS_SORT_OBJECTIVES = frozenset({
     "msp_usd_per_kg", "gwp_kg_co2e_per_kg",
 })
-_HELD_PROCESS_BASIS_KEYS = frozenset().union(
-    *(
-        _PUBLIC_FIELD_SOURCE_KEYS[name]
-        for name in _NINE_HELD_PUBLIC_FIELDS
-    ),
-    _FLOWSHEET_SWITCH_FIELDS,
-    _COEFFICIENT_DEFAULTS,
-    ("natural_gas_price_usd_per_m3", "steam_power_depreciation"),
+_HELD_PROCESS_BASIS_KEYS = frozenset(_INHERIT_OPTIONAL_KEYS).union(
+    *(_PUBLIC_FIELD_SOURCE_KEYS[name] for name in _NINE_HELD_PUBLIC_FIELDS),
 )
 _FIELD_NOT_ADJUSTABLE_NAMES = frozenset({
     "centrifuged_precipitate_solvent_content",
@@ -759,40 +751,9 @@ _SHEET_REQUIRED_FIELDS = (
 
 def public_process_field_names(*, energy_case: str = "C1") -> tuple[str, ...]:
     """Public process_config names the confirmation sheet can edit."""
-    names = tuple(public for _internal, public in _DESIGN_POINT_PUBLIC_FIELDS)
-    names += _FLOWSHEET_SWITCH_FIELDS
-    names += (
-        "irr",
-        "income_tax",
-        "operating_days",
-        "labor_burden",
-        "finance_interest",
-        "finance_years",
-        "finance_fraction",
-        "startup_months",
-        "startup_FOCfrac",
-        "startup_VOCfrac",
-        "startup_salesfrac",
-        "WC_over_FCI",
-        "warehouse",
-        "site_development",
-        "additional_piping",
-        "proratable_costs",
-        "field_expenses",
-        "construction",
-        "contingency",
-        "other_indirect_costs",
-        "property_insurance",
-        "maintenance",
-        "duration",
-        "depreciation",
-        "construction_schedule",
-        "lang_factor",
-        "feedstock_price_usd_per_kg",
-        "centrifuged_plastic_solvent_content_pct",
-    )
+    names = (*_PUBLIC_REQUIRED_FIELDS, *_FLOWSHEET_SWITCH_DEFAULTS, *_COEFFICIENT_DEFAULTS)
     if _energy_case_token(energy_case or "C1") in {"C1", "C3"}:
-        names += ("natural_gas_price_usd_per_m3", "steam_power_depreciation")
+        names += tuple(_BOILER_COEFFICIENT_DEFAULTS)
     return names
 
 
@@ -810,16 +771,12 @@ def first_run_sheet_defaults(*, energy_case: str = "C1") -> dict[str, Any]:
         "precipitation_temperature_c": (
             tea_polymer_parameters.GENERIC_FACTORY_PRECIPITATION_T_C
         ),
-        "solvent_loss_pct": 0.01,
-        "feedstock_distance_km": 0.0,
-        "dissolution_capacity": 3.0,
-        "labor_cost_usd_per_employee_yr": 120_000.0,
-        **dict(_FLOWSHEET_SWITCH_DEFAULTS),
-        **dict(_COEFFICIENT_DEFAULTS),
+        **_STORED_ROUTE_PRODUCTION_REMAINDER,
+        **_FLOWSHEET_SWITCH_DEFAULTS,
+        **_COEFFICIENT_DEFAULTS,
     }
     if defaults["energy_case"] in {"C1", "C3"}:
-        defaults["natural_gas_price_usd_per_m3"] = _NATURAL_GAS_PRICE_USD_PER_M3
-        defaults["steam_power_depreciation"] = _STEAM_POWER_DEPRECIATION_DEFAULT
+        defaults.update(_BOILER_COEFFICIENT_DEFAULTS)
     return defaults
 
 
@@ -953,8 +910,8 @@ def seed_public_process_config(
             continue
         seeded[public] = energy if public == "energy_case" else value
     if energy == "C2":
-        seeded.pop("natural_gas_price_usd_per_m3", None)
-        seeded.pop("steam_power_depreciation", None)
+        for name in _BOILER_COEFFICIENT_DEFAULTS:
+            seeded.pop(name, None)
     return seeded
 
 
@@ -1376,12 +1333,8 @@ class _MissingScenarioBasis(_ScenarioInputError):
 
 
 def _coefficient_defaults_for(config: dict[str, Any]) -> dict[str, Any]:
-    defaults = dict(_COEFFICIENT_DEFAULTS)
-    energy = str(config.get("energy_case") or "").upper()
-    if energy in {"C1", "C3"}:
-        defaults["natural_gas_price_usd_per_m3"] = _NATURAL_GAS_PRICE_USD_PER_M3
-        defaults["steam_power_depreciation"] = _STEAM_POWER_DEPRECIATION_DEFAULT
-    return defaults
+    has_boiler = str(config.get("energy_case") or "").upper() in {"C1", "C3"}
+    return {**_COEFFICIENT_DEFAULTS, **(_BOILER_COEFFICIENT_DEFAULTS if has_boiler else {})}
 
 
 def _project_coefficients(config: dict[str, Any]) -> dict[str, Any]:
@@ -2275,16 +2228,9 @@ def _canonical_held_process_basis(basis: dict[str, Any]) -> dict[str, Any]:
             public[public_name] = supplied[internal]
         elif public_name in supplied:
             public[public_name] = supplied[public_name]
-    for key in (
-        *_FLOWSHEET_SWITCH_FIELDS,
-        *_COEFFICIENT_DEFAULTS,
-        "natural_gas_price_usd_per_m3",
-        "steam_power_depreciation",
-    ):
+    for key in _INHERIT_OPTIONAL_KEYS:
         if key in supplied:
             public[key] = supplied[key]
-        elif key in basis:
-            public[key] = basis[key]
     return public
 
 
@@ -2472,38 +2418,8 @@ _SHEET_FIELD_UNITS = {
     "feedstock_distance_km": "km",
     "dissolution_capacity": "wt/vol %",
     "labor_cost_usd_per_employee_yr": "USD/employee/yr",
-    "sell_leftover_plastic": "",
-    "burn_leftover_plastic": "",
-    "precipitation_temperature_format": "",
-    "precipitation_configuration": "",
-    "irr": "fraction",
-    "income_tax": "fraction",
-    "operating_days": "days",
-    "labor_burden": "fraction",
-    "finance_interest": "fraction",
-    "finance_years": "years",
-    "finance_fraction": "fraction",
-    "startup_months": "months",
-    "startup_FOCfrac": "fraction",
-    "startup_VOCfrac": "fraction",
-    "startup_salesfrac": "fraction",
-    "WC_over_FCI": "fraction",
-    "warehouse": "fraction",
-    "site_development": "fraction",
-    "additional_piping": "fraction",
-    "proratable_costs": "fraction",
-    "field_expenses": "fraction",
-    "construction": "fraction",
-    "contingency": "fraction",
-    "other_indirect_costs": "fraction",
-    "property_insurance": "fraction",
-    "maintenance": "fraction",
-    "duration": "year",
-    "depreciation": "",
-    "construction_schedule": "fraction",
-    "lang_factor": "",
-    "feedstock_price_usd_per_kg": "USD/kg",
-    "centrifuged_plastic_solvent_content_pct": "%",
+    **dict.fromkeys(_FLOWSHEET_SWITCH_DEFAULTS, ""),
+    **{name: unit for name, (_default, unit) in _COEFFICIENTS.items()},
     "natural_gas_price_usd_per_m3": "USD/m3",
     "steam_power_depreciation": "",
 }
@@ -2524,12 +2440,6 @@ def confirmation_sheet_row_units(
     return _SHEET_FIELD_UNITS.get(name, "")
 
 
-_C1_C3_INSTANCE_FIELDS = (
-    "natural_gas_price_usd_per_m3",
-    "steam_power_depreciation",
-)
-
-
 def confirmation_sheet_not_on_this_instance(
     buffer: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
@@ -2541,7 +2451,7 @@ def confirmation_sheet_not_on_this_instance(
     energy = str((buffer or {}).get("energy_case") or "C1").upper()
     if energy in {"C1", "C3"}:
         return ()
-    return _C1_C3_INSTANCE_FIELDS
+    return tuple(_BOILER_COEFFICIENT_DEFAULTS)
 
 
 def confirmation_sheet_not_on_this_instance_label(
@@ -3688,7 +3598,7 @@ def _config_key(config: dict[str, Any]) -> str:
     """Serve key: D-8 twelve plus every public field that changes the number."""
     normalized = _twelve_normalized(config)
     switches = _project_flowsheet_switches(config)
-    for key in _FLOWSHEET_SWITCH_FIELDS:
+    for key in _FLOWSHEET_SWITCH_DEFAULTS:
         value = switches[key]
         if isinstance(_FLOWSHEET_SWITCH_DEFAULTS[key], bool):
             normalized[key] = _coerce_flowsheet_bool(value, key)  # bool("false") would be True
@@ -4822,7 +4732,7 @@ def _same_config(
             return False
     left_switches = _project_flowsheet_switches(left)
     right_switches = _project_flowsheet_switches(right)
-    for key in _FLOWSHEET_SWITCH_FIELDS:
+    for key in _FLOWSHEET_SWITCH_DEFAULTS:
         if key in varying:
             continue
         if left_switches[key] != right_switches[key]:
@@ -5200,86 +5110,29 @@ def _evaluate_row_usable(row: dict[str, Any]) -> bool:
     )
 
 
+def _plant_columns(config: Mapping[str, Any], fallback: Mapping[str, Any]) -> dict[str, Any]:
+    """The twelve required fields as a result row lists them. The polymer stands under both of its names; it, the
+    solvent and the energy case come from the answer when the plant does not name them."""
+    polymer, solvent, energy_case = (
+        config.get(name) or fallback.get(name) for name in ("target_plastic", "solvent", "energy_case")
+    )
+    return {
+        "polymer": polymer, "target_polymer": polymer, "solvent": solvent, "energy_case": energy_case,
+        **{
+            public: config.get(internal) for internal, public in _DESIGN_POINT_PUBLIC_FIELDS
+            if public not in {"target_polymer", "solvent", "energy_case"}
+        },
+    }
+
+
 def _comparison_row(label: str, result: dict[str, Any]) -> dict[str, Any]:
     tea, lca, operations = result.get("tea") or {}, result.get("lca") or {}, result.get("operations") or {}
     config = result.get("config") or {}
-    switches = _project_flowsheet_switches(config)
-    coefficients = _project_coefficients(config)
     return {
         "label": label, "success": bool(result.get("success")),
-        "polymer": config.get("target_plastic") or result.get("target_plastic"),
-        "target_polymer": config.get("target_plastic") or result.get("target_plastic"),
-        "solvent": config.get("solvent") or result.get("solvent"),
-        "energy_case": config.get("energy_case") or result.get("energy_case"),
-        "target_mass_percent": config.get("target_plastic_percent"),
-        "processing_capacity_mt_per_yr": config.get("processing_capacity"),
-        "dissolution_temperature_c": config.get("dissolution_temperature_c"),
-        "precipitation_temperature_c": config.get("precipitation_temperature_c"),
-        "solvent_price_usd_per_kg": config.get("solvent_price"),
-        "solvent_loss_pct": config.get("solvent_loss_pct"),
-        "feedstock_distance_km": config.get("feedstock_distance_km"),
-        "dissolution_capacity": config.get("dissolution_capacity"),
-        "labor_cost_usd_per_employee_yr": config.get("labor_cost"),
-        "sell_leftover_plastic": switches["sell_leftover_plastic"],
-        "burn_leftover_plastic": switches["burn_leftover_plastic"],
-        "precipitation_temperature_format": switches[
-            "precipitation_temperature_format"
-        ],
-        "precipitation_configuration": switches["precipitation_configuration"],
-        "irr": coefficients.get("irr"),
-        "income_tax": coefficients.get("income_tax"),
-        "operating_days": coefficients.get("operating_days"),
-        "labor_burden": coefficients.get("labor_burden"),
-        "finance_interest": coefficients.get("finance_interest"),
-        "finance_years": coefficients.get("finance_years"),
-        "finance_fraction": coefficients.get("finance_fraction"),
-        "startup_months": coefficients.get("startup_months"),
-        "startup_FOCfrac": coefficients.get("startup_FOCfrac"),
-        "startup_VOCfrac": coefficients.get("startup_VOCfrac"),
-        "startup_salesfrac": coefficients.get("startup_salesfrac"),
-        "WC_over_FCI": coefficients.get("WC_over_FCI"),
-        "warehouse": coefficients.get("warehouse"),
-        "site_development": coefficients.get("site_development"),
-        "additional_piping": coefficients.get("additional_piping"),
-        "proratable_costs": coefficients.get("proratable_costs"),
-        "field_expenses": coefficients.get("field_expenses"),
-        "construction": coefficients.get("construction"),
-        "contingency": coefficients.get("contingency"),
-        "other_indirect_costs": coefficients.get("other_indirect_costs"),
-        "property_insurance": coefficients.get("property_insurance"),
-        "maintenance": coefficients.get("maintenance"),
-        "duration": (
-            list(coefficients["duration"])
-            if coefficients.get("duration") is not None else None
-        ),
-        "depreciation": coefficients.get("depreciation"),
-        "construction_schedule": (
-            list(coefficients["construction_schedule"])
-            if coefficients.get("construction_schedule") is not None else None
-        ),
-        "lang_factor": coefficients.get("lang_factor"),
-        "feedstock_price_usd_per_kg": coefficients.get(
-            "feedstock_price_usd_per_kg"
-        ),
-        "centrifuged_plastic_solvent_content_pct": coefficients.get(
-            "centrifuged_plastic_solvent_content_pct"
-        ),
-        **(
-            {
-                "natural_gas_price_usd_per_m3": coefficients[
-                    "natural_gas_price_usd_per_m3"
-                ]
-            }
-            if "natural_gas_price_usd_per_m3" in coefficients else {}
-        ),
-        **(
-            {
-                "steam_power_depreciation": coefficients[
-                    "steam_power_depreciation"
-                ]
-            }
-            if "steam_power_depreciation" in coefficients else {}
-        ),
+        **_plant_columns(config, result),
+        **_project_flowsheet_switches(config),
+        **_project_coefficients(config),
         "msp_usd_per_kg": tea.get("msp_usd_per_kg"),
         "tci_usd": tea.get("tci_usd"), "aoc_usd_per_yr": tea.get("aoc_usd_per_yr"),
         "gwp_kg_co2e_per_kg": lca.get("gwp_kg_co2e_per_kg"),
@@ -5510,23 +5363,7 @@ def _admitted_record_summary(record: dict[str, Any]) -> dict[str, Any]:
     summary = {
         "label": record["record_id"],
         "record_group": record["record_group"],
-        "polymer": config.get("target_plastic"),
-        "target_polymer": config.get("target_plastic"),
-        "solvent": config.get("solvent"),
-        "energy_case": config.get("energy_case"),
-        "target_mass_percent": config.get("target_plastic_percent"),
-        "processing_capacity_mt_per_yr": config.get("processing_capacity"),
-        "dissolution_temperature_c": config.get(
-            "dissolution_temperature_c",
-        ),
-        "precipitation_temperature_c": config.get(
-            "precipitation_temperature_c",
-        ),
-        "solvent_price_usd_per_kg": config.get("solvent_price"),
-        "solvent_loss_pct": config.get("solvent_loss_pct"),
-        "feedstock_distance_km": config.get("feedstock_distance_km"),
-        "dissolution_capacity": config.get("dissolution_capacity"),
-        "labor_cost_usd_per_employee_yr": config.get("labor_cost"),
+        **_plant_columns(config, {}),
         "energy_normalization_status": record[
             "energy_normalization"
         ].get("status"),
