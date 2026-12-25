@@ -120,6 +120,36 @@ def test_milp_agrees_with_enumeration_for_each_objective(objective):
     assert answer["candidate"].metric(metric) == pytest.approx(max(values) if maximize else min(values))
 
 
+def test_without_a_solver_program_the_milp_is_still_solved_and_checks_the_enumeration(monkeypatch):
+    monkeypatch.setattr(wp.shutil, "which", lambda name: None)
+    _, problem = _problem()
+    answer = wp.optimize(problem, "max_profit")
+    assert answer["solver"] == "scipy-highs" and answer["agrees_with_enumeration"] is True
+    # an enumeration that goes wrong is contradicted, which it could not be while it was compared with itself
+    second = sorted(problem.candidates, key=lambda c: c.profit_usd)[-2]
+    monkeypatch.setattr(wp, "enumerate_optimum", lambda *a, **k: second)
+    assert wp.optimize(problem, "max_profit")["agrees_with_enumeration"] is False
+
+
+@pytest.mark.parametrize("bound", [500.0, 1e4, 3.1e8])
+@pytest.mark.parametrize("sense, sign", [("<=", 1.0), (">=", -1.0)])
+def test_both_methods_draw_a_limit_at_the_same_place(monkeypatch, bound, sense, sign):
+    """A candidate counts as within a limit up to a relative 1e-9 past it, however much larger the other values are."""
+    monkeypatch.setattr(wp.shutil, "which", lambda name: None)
+    base = _candidate([], LANDFILL)
+
+    def candidate(past, circularity):
+        return wp.Candidate(**{**vars(base), "emissions_t": bound + sign * past, "circularity": circularity})
+
+    huge = wp.Candidate(**{**vars(base), "emissions_t": sign * 5e9, "circularity": 0.9})
+    limit = {"emissions": (sense, bound)}
+    for past, allowed in ((0.0, True), (0.5e-9 * bound, True), (2e-9 * bound, False), (1.0, False)):
+        problem = wp.PathwayProblem(FEED, ECON, BOUNDS, [candidate(-0.5 * bound, 0.1), candidate(past, 0.5), huge])
+        answer = wp.optimize(problem, "max_circularity", limit)
+        assert answer["agrees_with_enumeration"] is True
+        assert answer["candidate"].circularity == (0.5 if allowed else 0.1)
+
+
 def test_max_profit_washes_pe_then_evoh_and_min_emissions_landfills_everything():
     _, problem = _problem()
     assert wp.optimize(problem, "max_profit")["candidate"].label.endswith(("+ we", "+ gas_er"))

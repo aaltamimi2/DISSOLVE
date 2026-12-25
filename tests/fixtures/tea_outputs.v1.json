@@ -1198,16 +1198,16 @@
  },
  "pathways": {
   "answers": {
-   "by circularity": "c69b053b65",
-   "by emissions, again": "c1c9d729c6",
-   "by profit": "df1f7567b4",
+   "by circularity": "e0a403cda0",
+   "by emissions, again": "e3588c42e8",
+   "by profit": "8315e666a4",
    "circularity_vs_profit": "2766419d69",
    "emissions_vs_circularity": "b9ff5937ff",
    "emissions_vs_profit": "9c700b7eb9",
-   "every option": "f3de76ba55",
-   "failed": "973df2515e",
-   "no wash": "d69b83583a",
-   "resale": "a03ca35c6d",
+   "every option": "9ccd84ce69",
+   "failed": "84055a1c6b",
+   "no wash": "eb78b93c9c",
+   "resale": "f18669ea2d",
    "unconfirmed": "a23101bf75"
   },
   "fields": {
@@ -1372,7 +1372,7 @@
    "solvent_pool.costable_solvents_outside_scope": "a3d654d67e",
    "solvent_pool.scope": "f4928a2fa3",
    "solvents_without_cost_records": "6b42bb5cbe",
-   "solver": "016e437857",
+   "solver": "2ec79c3640",
    "source_basis_note": "557be5ea27",
    "stage_engine_modes": "95101408b7",
    "stages_costed": "532ccf49da",

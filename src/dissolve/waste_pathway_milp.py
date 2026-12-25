@@ -387,18 +387,23 @@ def enumerate_optimum(
     return max(tied, key=lambda c: _rank_key(c, metric, maximize))
 
 
+def _slack(bound: float) -> float:
+    """How far past a limit a candidate may lie and still count as meeting it."""
+    return 1e-9 * max(1.0, abs(bound))
+
+
 def _within(cand: Candidate, limits: Mapping[str, tuple[str, float]] | None) -> bool:
     for metric, (sense, bound) in (limits or {}).items():
         value = cand.metric(metric)
-        if sense == "<=" and value > bound + 1e-9 * max(1.0, abs(bound)):
+        if sense == "<=" and value > bound + _slack(bound):
             return False
-        if sense == ">=" and value < bound - 1e-9 * max(1.0, abs(bound)):
+        if sense == ">=" and value < bound - _slack(bound):
             return False
     return True
 
 
 def solver_name() -> str | None:
-    """The MILP solver on this machine, or None when only enumeration is available."""
+    """The solver program that Pyomo can start on this machine, or None: then scipy's HiGHS solves the MILP."""
     installed = next((name for name in ("scip", "highs", "cbc", "glpk") if shutil.which(name)), None)
     if installed is None:
         return None  # checked first: importing Pyomo takes most of a second
@@ -412,10 +417,10 @@ def solver_name() -> str | None:
 def solve_milp(
     candidates: Sequence[Candidate], objective: str, limits: Mapping[str, tuple[str, float]] | None = None,
 ) -> tuple[Candidate | None, str]:
-    """Select one candidate by MILP. Returns (candidate, solver used); the solver is "enumeration" without Pyomo."""
+    """Select one candidate by MILP. Returns (candidate, solver used)."""
     name = solver_name()
     if name is None:
-        return enumerate_optimum(candidates, objective, limits), "enumeration"
+        return _solve_with_scipy(candidates, objective, limits), "scipy-highs"
     import pyomo.environ as pyo
 
     metric, maximize = OBJECTIVES[objective]
@@ -437,6 +442,30 @@ def solve_milp(
         return None, name
     chosen = [i for i in model.pick if pyo.value(model.pick[i]) > 0.5]
     return (candidates[chosen[0]] if len(chosen) == 1 else None), name
+
+
+def _solve_with_scipy(
+    candidates: Sequence[Candidate], objective: str, limits: Mapping[str, tuple[str, float]] | None,
+) -> Candidate | None:
+    """The same model for the HiGHS in scipy: one binary per candidate, one candidate picked, the limits as rows."""
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint, milp
+
+    metric, maximize = OBJECTIVES[objective]
+    values = {m: np.array([c.metric(m) for c in candidates]) for m in {metric, *(limits or {})}}
+    if not candidates or not all(np.isfinite(v).all() for v in values.values()):
+        return None  # HiGHS takes neither an empty model nor an infinite coefficient
+    # HiGHS accepts an error of 1e-6 in a row and in the objective, so neither is given in dollars or tonnes. A limit's row
+    # counts the slacks by which each candidate misses it, capped at a thousand so that one huge value cannot drown the small
+    # ones, and the objective is in millionths of its largest value.
+    rows = [LinearConstraint(np.ones(len(candidates)), 1, 1)]
+    for m, (sense, bound) in (limits or {}).items():
+        past = values[m] - bound if sense == "<=" else bound - values[m]
+        rows.append(LinearConstraint(np.clip(past / _slack(bound) - 1.0, -1.0, 1e3), ub=0.0))
+    cost = values[metric] / max(1.0, abs(values[metric]).max()) * (-1e6 if maximize else 1e6)
+    result = milp(cost, integrality=np.ones(len(candidates)), bounds=Bounds(0, 1), constraints=rows,
+                  options={"mip_rel_gap": 0.0})
+    return candidates[int(result.x.argmax())] if result.status == 0 else None
 
 
 def optimize(
