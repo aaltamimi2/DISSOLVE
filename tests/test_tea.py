@@ -949,10 +949,9 @@ def test_confirmation_abort_shape_has_no_msp(tmp_path, monkeypatch):
     refusal carries no price."""
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app = CliApp(session_id="abort-check", store_root=tmp_path, persist=False, require_key=False)
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: None)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: None)
     ran = []
-    app._cli_direct_active = True
-    abort = app._cli_direct_dispatch(
+    abort = app.process.dispatch(
         lambda name, **kwargs: ran.append(kwargs), "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE", "solvent": "Dodecane"}},
     )
@@ -6973,7 +6972,7 @@ def test_sheet_print_shows_standing_badge(tmp_path, monkeypatch):
         store_root=tmp_path / "session",
         console=Console(file=buf, force_terminal=True, width=80, color_system=None),
     )
-    app._print_process_sheet(_pe_toluene_sheet())
+    app.process.show(_pe_toluene_sheet())
     shown = buf.getvalue()
     assert "VALIDATED-process" in shown
     assert "msp_usd_per_kg" not in shown

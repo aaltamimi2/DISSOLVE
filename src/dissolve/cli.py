@@ -32,7 +32,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
-from dissolve import RELEASE, tea, thermodynamics
+from dissolve import RELEASE, agent, tea, thermodynamics
 from dissolve.agent import LITERATURE_MODE_SURFACE, SYSTEM_PROMPT, ToolEvent, TurnResult, run_turn
 from dissolve.contracts import indented_json, normalize_json
 from dissolve.session import SessionRecord, handle_total, new_session
@@ -1286,6 +1286,335 @@ def _format_sheet_value(value: Any) -> str:
     return str(value)
 
 
+# What a process call may name its plant with, besides the handle and row of a stored route.
+_PLANT_ARGUMENTS = ("process_config", "process_configs", "screening_shortlist", "held_process_basis")
+
+
+def _run_confirmed(original: Callable[..., Any], name: str, kwargs: dict[str, Any]) -> Any:
+    """Run a process tool whose plant a person confirmed on the sheet; its result says so."""
+    token = tea.PROCESS_CONFIRMATION.set("confirmed_on_sheet")
+    try:
+        return original(name, **kwargs)
+    finally:
+        tea.PROCESS_CONFIRMATION.reset(token)
+
+
+def _overlay_on_sheet(sheet: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, Any]:
+    """The confirmed sheet with each plant value the model names put in its public field."""
+    proposed = copy.deepcopy(dict(sheet))
+    for key, value in scenario.items():
+        if value is None or str(key).startswith("_") or key == "label":
+            continue
+        public = tea._process_config_public_name(str(key)) or str(key)
+        proposed[public] = tea._energy_case_token(value) if public == "energy_case" else value
+    return proposed
+
+
+def _agrees_with_sheet(config: Mapping[str, Any], sheet: Mapping[str, Any]) -> bool:
+    """Every plant value the model names equals the confirmed sheet's (aliases and solvent names resolved)."""
+    for key, value in config.items():
+        if value is None or str(key).startswith("_") or key == "label":
+            continue
+        public = tea._process_config_public_name(str(key)) or str(key)
+        if public not in sheet or not tea._process_config_values_equivalent(public, sheet[public], value):
+            return False
+    return True
+
+
+def _process_request_plant(kwargs: Mapping[str, Any]) -> str:
+    """The plant a process tool call names (its configs, screening handoff, or route handle), as one comparable
+    string; the mode and sweep arguments are left out, so a sensitivity run on a confirmed plant stays bound."""
+    plant = {
+        key: kwargs[key]
+        for key in (*_PLANT_ARGUMENTS, "handle", "row_id")
+        if kwargs.get(key) is not None
+    }
+    return json.dumps(plant, sort_keys=True, default=str)
+
+
+def _call_mode(kwargs: Mapping[str, Any]) -> str:
+    return str(kwargs.get("mode") or "").strip().casefold()
+
+
+def _needs_confirmation(name: str, kwargs: Mapping[str, Any]) -> bool:
+    return name in tea.PROCESS_CONFIRM_TOOLS and _call_mode(kwargs) in {"evaluate", "sensitivity", "route"}
+
+
+def _first_shortlisted(shortlist: Any) -> dict[str, Any] | None:
+    items = shortlist.get("items") if isinstance(shortlist, dict) else None
+    return next((item for item in items if isinstance(item, dict)), None) if isinstance(items, list) else None
+
+
+def _handoff_plant(item: dict[str, Any] | None, held: Any) -> dict[str, Any] | None:
+    """The plant a screening result hands over: the held basis with the first shortlisted candidate on top."""
+    plant = dict(held) if isinstance(held, dict) else {}
+    item = dict(item or {})
+    if (
+        "temperature_c" in item
+        and not item.get("dissolution_temperature_c")
+        and not item.get("dissolution_temp_c")
+    ):
+        item["dissolution_temperature_c"] = item.pop("temperature_c")
+    for key in ("target_polymer", "target_plastic", "solvent", "dissolution_temperature_c", "dissolution_temp_c"):
+        if key in item:
+            plant[key] = item[key]
+    return plant or None
+
+
+def _named_plant(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """The plant a call names, and what tells the sheet where its values came from: the caller, or a screening result.
+    Raises tea's scenario error on a field no plant has."""
+    configs = list(kwargs.get("process_configs") or [])
+    config, held = kwargs.get("process_config"), kwargs.get("held_process_basis")
+    by_caller = isinstance(config, dict) or bool(configs)
+    plant = config if isinstance(config, dict) else configs[0] if configs else None
+    item = _first_shortlisted(kwargs.get("screening_shortlist"))
+    if not isinstance(plant, dict):
+        plant = _handoff_plant(item, held)
+    for given in (config, *configs):
+        if isinstance(given, dict):
+            tea._refuse_process_config_ingest(given)
+    if by_caller and plant is not None:
+        return plant, {"caller_keys": list(plant)}
+    return plant, {"screening_item": item, "held_keys": list(held) if isinstance(held, dict) else []}
+
+
+def _sheet_rows(plant: dict[str, Any], origin: dict[str, str] | None) -> list[tuple[str, str, str, str]]:
+    rows: list[tuple[str, str, str, str]] = []
+    for field in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+        shown = _format_sheet_value(plant.get(field))
+        if field == "irr" and plant.get("irr") is not None:
+            shown = f"{plant['irr']} ({float(plant['irr']) * 100:g}%)"
+        rows.append((
+            field, shown, tea.confirmation_sheet_row_units(field, plant),
+            tea.confirmation_sheet_row_origin(field, plant, origin=origin),
+        ))
+    for field, value in tea.confirmation_sheet_derived_energy_case_rows(plant):
+        rows.append((field, _format_sheet_value(value), "", tea.confirmation_sheet_derived_energy_case_label()))
+    for field in tea.confirmation_sheet_not_on_this_instance(plant):
+        rows.append((field, tea.confirmation_sheet_not_on_this_instance_label(plant), "", ""))
+    return rows
+
+
+def _standing_line(plant: dict[str, Any]) -> str:
+    preview = tea.sheet_standing_preview(plant)
+    badge = preview.get("badge")
+    if badge == "validated":
+        return "[green]standing:[/] VALIDATED-process"
+    if badge == "provisional":
+        extra = ", ".join(preview.get("provisional_parameters") or [])
+        return "[yellow]standing:[/] provisional" + (f" ({extra})" if extra else "")
+    if badge == "unavailable":
+        return f"[dim]standing:[/] unavailable/unverifiable ({preview.get('reason') or 'unverifiable'})"
+    return "[dim]standing:[/] incomplete (need polymer and solvent)"
+
+
+def _fit_fields_to_energy_case(plant: dict[str, Any]) -> None:
+    """Drop the two fields that C2 does not have, or give them their defaults under C1 and C3."""
+    if str(plant["energy_case"]) == "C2":
+        plant.pop("natural_gas_price_usd_per_m3", None)
+        plant.pop("steam_power_depreciation", None)
+    else:
+        plant.setdefault("natural_gas_price_usd_per_m3", tea._NATURAL_GAS_PRICE_USD_PER_M3)
+        plant.setdefault("steam_power_depreciation", tea._STEAM_POWER_DEPRECIATION_DEFAULT)
+
+
+class ProcessSheet:
+    """The pane on which a person confirms a plant before a tool costs it, and the plant they confirmed last."""
+
+    def __init__(self, console: Console, *, quiet: bool = False):
+        self.console = console
+        self.quiet = quiet
+        self.clear()
+
+    def clear(self) -> None:
+        self.plant: dict[str, Any] | None = None  # as submitted; later process calls run on it
+        self.field_origin: dict[str, str] | None = None
+        self.confirmed = False  # for a tool call, not only edited with /process
+        self.confirmed_request: str | None = None  # the plant that call named
+
+    def open(self) -> None:
+        """/process: edit the plant that the next process call will start from."""
+        seed = self.plant or tea.seed_public_process_config()
+        snapshot = copy.deepcopy(seed)
+        submitted = self.edit(seed, require_submit=False, origin=self.field_origin)
+        if submitted is None:
+            self.console.print("[dim]Process sheet discarded.[/]")
+            return
+        self.plant = submitted
+        self.field_origin = tea.confirmation_sheet_field_origin_after_edit(
+            submitted, snapshot=snapshot, previous=self.field_origin,
+        )
+        self.console.print("[dim]Process sheet kept in this session buffer.[/]")
+
+    def dispatch(self, original: Callable[..., Any], name: str, kwargs: dict[str, Any]) -> Any:
+        """``original(name, **kwargs)``. A call that costs a plant runs on the one the person confirmed: the sheet opens
+        the first time, and again when a call contradicts it."""
+        if not (_needs_confirmation(name, kwargs) and _interactive_stdin(quiet=self.quiet)):
+            return original(name, **kwargs)
+        if not (self.confirmed and self._same_plant(kwargs)):
+            try:
+                confirmed = self._confirm(kwargs)
+            except tea._ScenarioInputError as error:
+                return {"success": False, "error": str(error), "error_code": error.error_code, **error.details}
+            if not confirmed:
+                return {
+                    "success": False,
+                    "error": "Process confirmation aborted; the model args did not run.",
+                    "error_code": "process_confirmation_aborted",
+                }
+        return self._stamp_field_origin(_run_confirmed(original, name, self._on_confirmed_plant(kwargs)))
+
+    def _confirm(self, kwargs: dict[str, Any]) -> bool:
+        """Open the sheet on the plant a call names; False when the person aborts."""
+        requested = _process_request_plant(kwargs)
+        plant, named_by = (None, {}) if _call_mode(kwargs) == "route" else _named_plant(kwargs)
+        seed = self._seed(plant)
+        snapshot = copy.deepcopy(seed)
+        submitted = self.edit(seed, origin=tea.confirmation_sheet_field_origin(seed, snapshot=snapshot, **named_by))
+        if submitted is None:
+            return False
+        self.plant = submitted
+        self.field_origin = tea.confirmation_sheet_field_origin(submitted, snapshot=snapshot, **named_by)
+        self.confirmed, self.confirmed_request = True, requested
+        return True
+
+    def _seed(self, plant: dict[str, Any] | None) -> dict[str, Any]:
+        """Prefer the sheet the person already filled in. The model's values never go on it, except when they contradict
+        a plant the person confirmed: then the sheet shows the confirmed plant with the model's named values in place,
+        so the person sees exactly what would change."""
+        if self.plant is None:
+            return tea.seed_public_process_config(plant)
+        if self.confirmed and plant is not None:
+            return _overlay_on_sheet(self.plant, plant)
+        return self.plant
+
+    def _on_confirmed_plant(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The call's arguments with the confirmed plant in place of the one the model named. A stored route stays named
+        by its handle and row; the sheet fills in only the three fields a route call may set."""
+        out = dict(kwargs)
+        if _call_mode(kwargs) != "route":
+            out["process_config"] = self.plant
+            for key in _PLANT_ARGUMENTS[1:]:
+                out.pop(key, None)
+            return out
+        for key in _PLANT_ARGUMENTS:
+            out.pop(key, None)
+        for field in ("processing_capacity_mt_per_yr", "energy_case", "precipitation_temperature_c"):
+            if field not in out and self.plant.get(field) is not None:
+                out[field] = self.plant[field]
+        return out
+
+    def _same_plant(self, kwargs: dict[str, Any]) -> bool:
+        """Whether a later process call stays on the plant the person confirmed. It does when it repeats the call made
+        at confirmation, or when every value it names agrees with the confirmed sheet (a bare {"target_polymer":
+        "LDPE"} leans on the sheet for the rest). A value that contradicts the sheet (PS in toluene after a
+        confirmed PET in THF, or irr 0.15 against a confirmed 0.10) opens the sheet again: the person sees the change
+        instead of the confirmed plant running silently under the new question."""
+        if _process_request_plant(kwargs) == self.confirmed_request:
+            return True
+        if kwargs.get("handle") is not None or kwargs.get("row_id") is not None:
+            return False  # another stored route: its capacity, energy case and precipitation are confirmed afresh
+        plants = [kwargs.get("process_config"), *(kwargs.get("process_configs") or []), kwargs.get("held_process_basis")]
+        named = [plant for plant in plants if isinstance(plant, dict)]
+        shortlist = kwargs.get("screening_shortlist")
+        for item in (shortlist.get("items") or []) if isinstance(shortlist, dict) else []:
+            if isinstance(item, dict):
+                named.append({
+                    "target_polymer": item.get("target_polymer") or item.get("target_plastic"),
+                    "solvent": item.get("solvent"),
+                    "dissolution_temperature_c": next(
+                        (item[key] for key in ("dissolution_temperature_c", "dissolution_temp_c", "temperature_c")
+                         if item.get(key) is not None),
+                        None,
+                    ),
+                })
+        return all(_agrees_with_sheet(item, self.plant or {}) for item in named)
+
+    def _stamp_field_origin(self, result: Any) -> Any:
+        """The result with, on every plant row that lacks it, where each confirmed value came from."""
+        origin = self.field_origin
+        if not origin or not isinstance(result, dict):
+            return result
+        payload = result["data"] if isinstance(result.get("data"), dict) else result
+        rows = [
+            row for key in ("comparison_rows", "sensitivity_rows") if isinstance(payload.get(key), list)
+            for row in payload[key] if isinstance(row, dict)
+        ]
+        for holder in (*rows, payload) if rows else ():
+            holder.setdefault("field_origin", dict(origin))
+        return result
+
+    def show(self, plant: dict[str, Any], origin: dict[str, str] | None = None) -> None:
+        self.console.print(_PROCESS_SHEET_HEADER)
+        rows = _sheet_rows(plant, origin)
+        widths = tea.confirmation_sheet_column_widths(rows)
+        line_width = max(int(self.console.width), 1)
+        for row in (("field", "value", "units", "origin"), *rows):
+            for visual in tea.confirmation_sheet_format_row(*row, widths, line_width=line_width).splitlines():
+                self.console.print(visual)
+        missing = tea.missing_public_process_fields(plant)
+        if missing:
+            self.console.print(f"[yellow]missing:[/] {', '.join(missing)}")
+        self.console.print(_standing_line(plant))
+
+    def edit(
+        self,
+        plant: dict[str, Any],
+        *,
+        require_submit: bool = True,
+        prompt_fn: Callable[..., str] | None = None,
+        origin: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask for each field, then for field=value changes. Returns the same dict, edited, or None on abort."""
+        ask = prompt_fn or Prompt.ask
+        self.show(plant, origin=origin)
+        for field in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+            default = _format_sheet_value(plant.get(field))
+            try:
+                raw = str(ask(field, default=default) or "").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if not raw or raw == default:
+                continue
+            if raw.casefold() in {"abort", "q"}:
+                return None
+            if raw.casefold() == "run":
+                break
+            try:
+                plant[field] = _coerce_process_sheet_value(field, raw)
+            except ValueError as error:
+                self.console.print(f"[red]{error}[/]")
+            if field == "energy_case":
+                _fit_fields_to_energy_case(plant)
+        while True:
+            try:
+                line = str(ask("edit field=value, run, or abort", default="") or "").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if not line or line.casefold() == "run":
+                missing = tea.missing_public_process_fields(plant)
+                if missing:
+                    self.console.print(f"[red]incomplete_process_config:[/] {', '.join(missing)}")
+                    if require_submit:
+                        continue
+                return plant
+            if line.casefold() in {"abort", "q"}:
+                return None
+            if "=" not in line:
+                self.console.print("[yellow]Use field=value, run, or abort.[/]")
+                continue
+            field, _, raw = line.partition("=")
+            field = field.strip()
+            if field not in tea.public_process_field_names(energy_case=str(plant.get("energy_case") or "C1")):
+                self.console.print(f"[yellow]unknown_process_field:[/] {field}")
+                continue
+            try:
+                plant[field] = _coerce_process_sheet_value(field, raw)
+            except ValueError as error:
+                self.console.print(f"[red]{error}[/]")
+
+
 class CliApp:
     def __init__(
         self,
@@ -1329,11 +1658,7 @@ class CliApp:
         self.last_tool_rounds = meta.get("last_tool_rounds")
         self.last_tool_calls = meta.get("last_tool_calls")
         self.last_usage = meta.get("last_usage")
-        self._process_buffer: dict[str, Any] | None = None
-        self._confirmation_sheet_submitted = False
-        self._confirmed_plant_request: str | None = None
-        self._sheet_field_origin: dict[str, str] | None = None
-        self._cli_direct_active = False
+        self.process = ProcessSheet(self.console, quiet=quiet)
         self._save()
 
     def _apply_mode_prompt(self) -> None:
@@ -1475,10 +1800,7 @@ class CliApp:
             self.messages = [{"role": "system", "content": _system_prompt(self.mode)}]
             self.last_result = None
             self.last_status = self.last_tool_rounds = self.last_tool_calls = self.last_usage = None
-            self._process_buffer = None
-            self._confirmation_sheet_submitted = False
-            self._confirmed_plant_request = None
-            self._sheet_field_origin = None
+            self.process.clear()
             self._save()
             self.console.print("Messages and handles cleared.")
         elif command == "/context":
@@ -1490,25 +1812,7 @@ class CliApp:
         elif command == "/cost":
             self._show_cost()
         elif command == "/process":
-            seed = self._process_buffer or tea.seed_public_process_config()
-            snapshot = copy.deepcopy(seed)
-            submitted = self._edit_process_sheet(
-                seed,
-                require_submit=False,
-                origin=self._sheet_field_origin,
-            )
-            if submitted is None:
-                self.console.print("[dim]Process sheet discarded.[/]")
-            else:
-                self._process_buffer = submitted
-                self._sheet_field_origin = (
-                    tea.confirmation_sheet_field_origin_after_edit(
-                        submitted,
-                        snapshot=snapshot,
-                        previous=self._sheet_field_origin,
-                    )
-                )
-                self.console.print("[dim]Process sheet kept in this session buffer.[/]")
+            self.process.open()
         elif command == "/solvents":
             self._handle_solvents_command(parts[1:])
         elif command == "/safety":
@@ -1606,462 +1910,12 @@ class CliApp:
         else:
             _run_contaminant_logp(self.console, **asked)
 
-    def _print_process_sheet(
-        self,
-        buffer: dict[str, Any],
-        origin: dict[str, str] | None = None,
-    ) -> None:
-        self.console.print(_PROCESS_SHEET_HEADER)
-        energy = str(buffer.get("energy_case") or "C1")
-        rows: list[tuple[str, str, str, str]] = []
-        for field in tea.public_process_field_names(energy_case=energy):
-            shown = _format_sheet_value(buffer.get(field))
-            if field == "irr" and buffer.get("irr") is not None:
-                shown = f"{buffer['irr']} ({float(buffer['irr']) * 100:g}%)"
-            token = tea.confirmation_sheet_row_origin(
-                field, buffer, origin=origin,
-            )
-            units = tea.confirmation_sheet_row_units(field, buffer)
-            rows.append((field, shown, units, token))
-        for field, value in tea.confirmation_sheet_derived_energy_case_rows(
-            buffer,
-        ):
-            rows.append((
-                field,
-                _format_sheet_value(value),
-                "",
-                tea.confirmation_sheet_derived_energy_case_label(),
-            ))
-        for field in tea.confirmation_sheet_not_on_this_instance(buffer):
-            rows.append((
-                field,
-                tea.confirmation_sheet_not_on_this_instance_label(buffer),
-                "",
-                "",
-            ))
-        widths = tea.confirmation_sheet_column_widths(rows)
-        line_width = max(int(self.console.width), 1)
-        header = tea.confirmation_sheet_format_row(
-            "field", "value", "units", "origin", widths,
-            line_width=line_width,
-        )
-        for visual in header.splitlines():
-            self.console.print(visual)
-        for field, shown, units, token in rows:
-            formatted = tea.confirmation_sheet_format_row(
-                field, shown, units, token, widths,
-                line_width=line_width,
-            )
-            for visual in formatted.splitlines():
-                self.console.print(visual)
-        missing = tea.missing_public_process_fields(buffer)
-        if missing:
-            self.console.print(f"[yellow]missing:[/] {', '.join(missing)}")
-        preview = tea.sheet_standing_preview(buffer)
-        badge = preview.get("badge")
-        if badge == "validated":
-            self.console.print("[green]standing:[/] VALIDATED-process")
-        elif badge == "provisional":
-            extra = ", ".join(preview.get("provisional_parameters") or [])
-            suffix = f" ({extra})" if extra else ""
-            self.console.print(f"[yellow]standing:[/] provisional{suffix}")
-        elif badge == "unavailable":
-            reason = preview.get("reason") or "unverifiable"
-            self.console.print(
-                f"[dim]standing:[/] unavailable/unverifiable ({reason})"
-            )
-        else:
-            self.console.print(
-                "[dim]standing:[/] incomplete (need polymer and solvent)"
-            )
+    def _run_tool(self, name: str, **kwargs: Any) -> Any:
+        """agent.dispatch with the confirmation sheet in front of it."""
+        return self.process.dispatch(agent.dispatch, name, kwargs)
 
-    def _edit_process_sheet(
-        self,
-        seed: dict[str, Any],
-        *,
-        require_submit: bool = True,
-        prompt_fn: Callable[..., str] | None = None,
-        origin: dict[str, str] | None = None,
-    ) -> dict[str, Any] | None:
-        """Question pane. Returns the same buffer object, or None on abort."""
-        buffer = seed
-        ask = prompt_fn or Prompt.ask
-        self._print_process_sheet(buffer, origin=origin)
-        energy = str(buffer.get("energy_case") or "C1")
-        fields = tea.public_process_field_names(energy_case=energy)
-        for field in fields:
-            default = _format_sheet_value(buffer.get(field))
-            try:
-                raw = str(ask(f"{field}", default=default) or "").strip()
-            except (EOFError, KeyboardInterrupt):
-                return None
-            if not raw or raw == default:
-                continue
-            if raw.casefold() in {"abort", "q"}:
-                return None
-            if raw.casefold() == "run":
-                break
-            try:
-                buffer[field] = _coerce_process_sheet_value(field, raw)
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
-            if field == "energy_case":
-                energy = str(buffer["energy_case"])
-                if energy == "C2":
-                    buffer.pop("natural_gas_price_usd_per_m3", None)
-                    buffer.pop("steam_power_depreciation", None)
-                else:
-                    if "natural_gas_price_usd_per_m3" not in buffer:
-                        buffer["natural_gas_price_usd_per_m3"] = (
-                            tea._NATURAL_GAS_PRICE_USD_PER_M3
-                        )
-                    if "steam_power_depreciation" not in buffer:
-                        buffer["steam_power_depreciation"] = (
-                            tea._STEAM_POWER_DEPRECIATION_DEFAULT
-                        )
-        while True:
-            try:
-                line = str(ask(
-                    "edit field=value, run, or abort", default="",
-                ) or "").strip()
-            except (EOFError, KeyboardInterrupt):
-                return None
-            if not line or line.casefold() == "run":
-                missing = tea.missing_public_process_fields(buffer)
-                if missing:
-                    self.console.print(
-                        f"[red]incomplete_process_config:[/] {', '.join(missing)}"
-                    )
-                    if require_submit:
-                        continue
-                return buffer
-            if line.casefold() in {"abort", "q"}:
-                return None
-            if "=" not in line:
-                self.console.print("[yellow]Use field=value, run, or abort.[/]")
-                continue
-            field, _, raw = line.partition("=")
-            field = field.strip()
-            public = set(tea.public_process_field_names(
-                energy_case=str(buffer.get("energy_case") or "C1"),
-            ))
-            if field not in public:
-                self.console.print(f"[yellow]unknown_process_field:[/] {field}")
-                continue
-            try:
-                buffer[field] = _coerce_process_sheet_value(field, raw)
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
-
-    def _confirm_seed(
-        self, scenario: dict[str, Any] | None, *, proposed_change: bool = False,
-    ) -> dict[str, Any]:
-        """Prefer a /process buffer. Never overlay model args onto it, except when the model contradicts a plant the
-        person already confirmed: then the sheet shows the confirmed plant with the model's named values in place, so
-        the person sees exactly what would change."""
-        if self._process_buffer is not None:
-            if proposed_change and isinstance(scenario, dict):
-                return _overlay_on_sheet(self._process_buffer, scenario)
-            return self._process_buffer
-        return tea.seed_public_process_config(scenario)
-
-    def _process_confirm_applies(
-        self, name: str, kwargs: dict[str, Any],
-    ) -> bool:
-        if name not in tea.PROCESS_CONFIRM_TOOLS:
-            return False
-        if name != "evaluate_process":
-            return True
-        return str(kwargs.get("mode") or "").strip().casefold() in {
-            "evaluate", "sensitivity", "route",
-        }
-
-    def _bind_route_sheet_scalars(
-        self, kwargs: dict[str, Any], buffer: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        """Route identity is handle + row_id. Do not inject process_config."""
-        out = dict(kwargs)
-        out.pop("process_config", None)
-        out.pop("process_configs", None)
-        out.pop("screening_shortlist", None)
-        out.pop("held_process_basis", None)
-        if isinstance(buffer, dict):
-            for field in (
-                "processing_capacity_mt_per_yr",
-                "energy_case",
-                "precipitation_temperature_c",
-            ):
-                if field not in out and buffer.get(field) is not None:
-                    out[field] = buffer[field]
-        return out
-
-    def _handoff_confirm_seed(
-        self, shortlist: Any, held: Any,
-    ) -> dict[str, Any] | None:
-        """Seed the sheet from a screening handoff. Not a cache-pair fill."""
-        seed: dict[str, Any] = {}
-        if isinstance(held, dict):
-            seed.update(held)
-        items = shortlist.get("items") if isinstance(shortlist, dict) else None
-        first = None
-        if isinstance(items, list):
-            first = next((item for item in items if isinstance(item, dict)), None)
-        if isinstance(first, dict):
-            item = dict(first)
-            if (
-                "temperature_c" in item
-                and not item.get("dissolution_temperature_c")
-                and not item.get("dissolution_temp_c")
-            ):
-                item["dissolution_temperature_c"] = item.pop("temperature_c")
-            for key in (
-                "target_polymer", "target_plastic", "solvent",
-                "dissolution_temperature_c", "dissolution_temp_c",
-            ):
-                if key in item:
-                    seed[key] = item[key]
-        return seed or None
-
-    def _first_shortlist_item(self, shortlist: Any) -> dict[str, Any] | None:
-        items = shortlist.get("items") if isinstance(shortlist, dict) else None
-        if not isinstance(items, list):
-            return None
-        return next((item for item in items if isinstance(item, dict)), None)
-
-    def _preview_sheet_field_origin(
-        self,
-        submitted: dict[str, Any],
-        snapshot: dict[str, Any],
-        *,
-        seed_from_handoff: bool,
-        shortlist: Any = None,
-        held: Any = None,
-        caller: Any = None,
-    ) -> dict[str, str]:
-        screening_item = (
-            self._first_shortlist_item(shortlist) if seed_from_handoff else None
-        )
-        caller_keys = list(caller) if isinstance(caller, dict) else []
-        held_keys = (
-            list(held) if seed_from_handoff and isinstance(held, dict) else []
-        )
-        return tea.confirmation_sheet_field_origin(
-            submitted,
-            snapshot=snapshot,
-            screening_item=screening_item,
-            caller_keys=caller_keys,
-            held_keys=held_keys,
-        )
-
-    def _record_sheet_field_origin(
-        self,
-        submitted: dict[str, Any],
-        snapshot: dict[str, Any],
-        *,
-        seed_from_handoff: bool,
-        shortlist: Any = None,
-        held: Any = None,
-        caller: Any = None,
-    ) -> None:
-        self._sheet_field_origin = self._preview_sheet_field_origin(
-            submitted,
-            snapshot,
-            seed_from_handoff=seed_from_handoff,
-            shortlist=shortlist,
-            held=held,
-            caller=caller,
-        )
-
-    def _stamp_confirmation_field_origin(self, result: Any) -> Any:
-        origin = self._sheet_field_origin
-        if not origin or not isinstance(result, dict):
-            return result
-        data = result.get("data")
-        payload = data if isinstance(data, dict) else result
-        rows: list[dict[str, Any]] = []
-        for key in ("comparison_rows", "sensitivity_rows"):
-            block = payload.get(key)
-            if isinstance(block, list):
-                rows.extend(
-                    item for item in block if isinstance(item, dict)
-                )
-        if not rows:
-            return result
-        for row in rows:
-            if "field_origin" not in row:
-                row["field_origin"] = dict(origin)
-        if "field_origin" not in payload:
-            payload["field_origin"] = dict(origin)
-        return result
-
-    def _bind_confirmed_process(
-        self, name: str, kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Later process tools run the submitted buffer, not the model dict."""
-        buffer = self._process_buffer
-        if buffer is None:
-            return kwargs
-        out = dict(kwargs)
-        if name == "evaluate_process":
-            mode = str(kwargs.get("mode") or "").strip().casefold()
-            if mode == "route":
-                return self._bind_route_sheet_scalars(kwargs, buffer)
-            out["process_config"] = buffer
-            out.pop("process_configs", None)
-            out.pop("screening_shortlist", None)
-            out.pop("held_process_basis", None)
-        return out
-
-    def _confirm_tool_kwargs(
-        self,
-        name: str,
-        kwargs: dict[str, Any],
-        *,
-        prompt_fn: Callable[..., str] | None = None,
-        proposed_change: bool = False,
-    ) -> dict[str, Any] | None:
-        if name == "evaluate_process":
-            mode = str(kwargs.get("mode") or "").strip().casefold()
-            if mode == "route":
-                seed = self._confirm_seed(None)
-                snapshot = copy.deepcopy(seed)
-                preview = self._preview_sheet_field_origin(
-                    seed, snapshot, seed_from_handoff=False,
-                )
-                submitted = self._edit_process_sheet(
-                    seed, prompt_fn=prompt_fn, origin=preview,
-                )
-                if submitted is None:
-                    return None
-                self._process_buffer = submitted
-                self._record_sheet_field_origin(
-                    submitted, snapshot, seed_from_handoff=False,
-                )
-                return self._bind_route_sheet_scalars(kwargs, submitted)
-            configs = list(kwargs.get("process_configs") or [])
-            seed_src = kwargs.get("process_config")
-            if not isinstance(seed_src, dict):
-                seed_src = configs[0] if configs else None
-            if not isinstance(seed_src, dict):
-                seed_src = self._handoff_confirm_seed(
-                    kwargs.get("screening_shortlist"),
-                    kwargs.get("held_process_basis"),
-                )
-            ingest_items: list[dict[str, Any]] = []
-            if isinstance(kwargs.get("process_config"), dict):
-                ingest_items.append(kwargs["process_config"])
-            ingest_items.extend(
-                item for item in configs if isinstance(item, dict)
-            )
-            for item in ingest_items:
-                tea._refuse_process_config_ingest(item)
-            seed = self._confirm_seed(
-                seed_src if isinstance(seed_src, dict) else None, proposed_change=proposed_change,
-            )
-            snapshot = copy.deepcopy(seed)
-            caller = seed_src if isinstance(kwargs.get("process_config"), dict) or configs else None
-            preview = self._preview_sheet_field_origin(
-                seed,
-                snapshot,
-                seed_from_handoff=caller is None,
-                shortlist=kwargs.get("screening_shortlist"),
-                held=kwargs.get("held_process_basis"),
-                caller=caller,
-            )
-            submitted = self._edit_process_sheet(
-                seed, prompt_fn=prompt_fn, origin=preview,
-            )
-            if submitted is None:
-                return None
-            self._process_buffer = submitted
-            self._record_sheet_field_origin(
-                submitted,
-                snapshot,
-                seed_from_handoff=caller is None,
-                shortlist=kwargs.get("screening_shortlist"),
-                held=kwargs.get("held_process_basis"),
-                caller=caller,
-            )
-            out = dict(kwargs)
-            out["process_config"] = submitted
-            out.pop("process_configs", None)
-            out.pop("screening_shortlist", None)
-            out.pop("held_process_basis", None)
-            return out
-        return kwargs
-
-    def _cli_direct_dispatch(
-        self, original: Callable[..., Any], name: str, kwargs: dict[str, Any],
-    ) -> Any:
-        armed = (
-            self._cli_direct_active
-            and self._process_confirm_applies(name, kwargs)
-            and _interactive_stdin(quiet=self.quiet)
-        )
-        if not armed:
-            return original(name, **kwargs)
-        if self._confirmation_sheet_submitted and self._same_confirmed_plant(kwargs):
-            kwargs = self._bind_confirmed_process(name, kwargs)
-            return self._stamp_confirmation_field_origin(_run_confirmed(original, name, kwargs))
-        requested_plant = _process_request_plant(kwargs)
-        try:
-            confirmed = self._confirm_tool_kwargs(
-                name, kwargs, proposed_change=self._confirmation_sheet_submitted,
-            )
-        except tea._ScenarioInputError as error:
-            payload: dict[str, Any] = {
-                "success": False,
-                "error": str(error),
-                "error_code": error.error_code,
-            }
-            payload.update(error.details)
-            return payload
-        if confirmed is None:
-            return {
-                "success": False,
-                "error": (
-                    "Process confirmation aborted; the model args "
-                    "did not run."
-                ),
-                "error_code": "process_confirmation_aborted",
-            }
-        kwargs = confirmed
-        self._confirmation_sheet_submitted = True
-        self._confirmed_plant_request = requested_plant
-        return self._stamp_confirmation_field_origin(_run_confirmed(original, name, kwargs))
-
-    def _same_confirmed_plant(self, kwargs: dict[str, Any]) -> bool:
-        """Whether a later process call stays on the plant the person confirmed. It does when it repeats the call made
-        at confirmation, or when every value it names agrees with the confirmed sheet (a bare {"target_polymer":
-        "LDPE"} leans on the sheet for the rest). A value that contradicts the sheet (PS in toluene after a
-        confirmed PET in THF, or irr 0.15 against a confirmed 0.10) opens the sheet again: the person sees the change
-        instead of the confirmed plant running silently under the new question."""
-        if _process_request_plant(kwargs) == self._confirmed_plant_request:
-            return True
-        if kwargs.get("handle") is not None or kwargs.get("row_id") is not None:
-            return False  # another stored route: its capacity, energy case and precipitation are confirmed afresh
-        sheet = self._process_buffer or {}
-        named: list[dict[str, Any]] = []
-        for item in [kwargs.get("process_config"), *list(kwargs.get("process_configs") or [])]:
-            if isinstance(item, dict):
-                named.append(item)
-        if isinstance(kwargs.get("held_process_basis"), dict):
-            named.append(kwargs["held_process_basis"])
-        shortlist = kwargs.get("screening_shortlist")
-        for item in (shortlist.get("items") or []) if isinstance(shortlist, dict) else []:
-            if isinstance(item, dict):
-                named.append({
-                    "target_polymer": item.get("target_polymer") or item.get("target_plastic"),
-                    "solvent": item.get("solvent"),
-                    "dissolution_temperature_c": next(
-                        (item[key] for key in ("dissolution_temperature_c", "dissolution_temp_c", "temperature_c")
-                         if item.get(key) is not None),
-                        None,
-                    ),
-                })
-        return all(_agrees_with_sheet(item, sheet) for item in named)
-
-    def ask(self, query: str) -> TurnResult:
+    def ask(self, query: str, *, interactive: bool = False) -> TurnResult:
+        """One turn. Only an interactive session has a person at hand to confirm a plant on the process sheet."""
         self._append("user", query, mode=self.mode, model=self.model_alias)
         started = time.monotonic()
         with nullcontext() if self.quiet else self.console.status("[cyan]Reasoning with scientific tools…[/]"):
@@ -2073,6 +1927,7 @@ class CliApp:
                 on_event=self._print_tool_event,
                 api_base=self.model_spec.base_url,
                 api_key_env=self.model_spec.env_var,
+                run_tool=self._run_tool if interactive else None,
             )
         self.last_result = result
         self.last_status = result.status
@@ -2103,76 +1958,22 @@ class CliApp:
         return result
 
     def run(self) -> None:
-        from dissolve import agent
-        original_dispatch = agent.dispatch
-
-        def wrapped_dispatch(name: str, **kwargs: Any) -> Any:
-            return self._cli_direct_dispatch(original_dispatch, name, kwargs)
-
         self.banner()
-        self._cli_direct_active = True
-        agent.dispatch = wrapped_dispatch
-        try:
-            while True:
-                try:
-                    line = Prompt.ask("\n[bold cyan]>[/]").strip()
-                    if not line:
-                        continue
-                    if line.startswith("/") or line.casefold() in {"quit", "exit", "q"}:
-                        if self.handle_command(line):
-                            break
-                    else:
-                        self.ask(line)
-                except (EOFError, KeyboardInterrupt):
-                    self.console.print("\n[dim]Session closed.[/]")
-                    break
-                except (RuntimeError, ValueError) as error:
-                    self.console.print(f"[red]Error:[/] {error}")
-        finally:
-            agent.dispatch = original_dispatch
-            self._cli_direct_active = False
-
-
-def _run_confirmed(original: Callable[..., Any], name: str, kwargs: dict[str, Any]) -> Any:
-    """Run a process tool whose plant a person confirmed on the sheet; its result says so."""
-    token = tea.PROCESS_CONFIRMATION.set("confirmed_on_sheet")
-    try:
-        return original(name, **kwargs)
-    finally:
-        tea.PROCESS_CONFIRMATION.reset(token)
-
-
-def _overlay_on_sheet(sheet: Mapping[str, Any], scenario: Mapping[str, Any]) -> dict[str, Any]:
-    """The confirmed sheet with each plant value the model names put in its public field."""
-    proposed = copy.deepcopy(dict(sheet))
-    for key, value in scenario.items():
-        if value is None or str(key).startswith("_") or key == "label":
-            continue
-        public = tea._process_config_public_name(str(key)) or str(key)
-        proposed[public] = tea._energy_case_token(value) if public == "energy_case" else value
-    return proposed
-
-
-def _agrees_with_sheet(config: Mapping[str, Any], sheet: Mapping[str, Any]) -> bool:
-    """Every plant value the model names equals the confirmed sheet's (aliases and solvent names resolved)."""
-    for key, value in config.items():
-        if value is None or str(key).startswith("_") or key == "label":
-            continue
-        public = tea._process_config_public_name(str(key)) or str(key)
-        if public not in sheet or not tea._process_config_values_equivalent(public, sheet[public], value):
-            return False
-    return True
-
-
-def _process_request_plant(kwargs: Mapping[str, Any]) -> str:
-    """The plant a process tool call names (its configs, screening handoff, or route handle), as one comparable
-    string; the mode and sweep arguments are left out, so a sensitivity run on a confirmed plant stays bound."""
-    plant = {
-        key: kwargs[key]
-        for key in ("process_config", "process_configs", "screening_shortlist", "held_process_basis", "handle", "row_id")
-        if kwargs.get(key) is not None
-    }
-    return json.dumps(plant, sort_keys=True, default=str)
+        while True:
+            try:
+                line = Prompt.ask("\n[bold cyan]>[/]").strip()
+                if not line:
+                    continue
+                if line.startswith("/") or line.casefold() in {"quit", "exit", "q"}:
+                    if self.handle_command(line):
+                        break
+                else:
+                    self.ask(line, interactive=True)
+            except (EOFError, KeyboardInterrupt):
+                self.console.print("\n[dim]Session closed.[/]")
+                break
+            except (RuntimeError, ValueError) as error:
+                self.console.print(f"[red]Error:[/] {error}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

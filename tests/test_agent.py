@@ -2279,7 +2279,7 @@ def _app(tmp_path, monkeypatch, **kwargs):
     return app, buf
 
 
-def _ok_turn(query, *, session, model, messages, on_event, api_base, api_key_env):
+def _ok_turn(query, *, session, model, messages, on_event, api_base, api_key_env, run_tool):
     if messages is not None:
         messages.append({"role": "user", "content": query})
         messages.append({
@@ -2926,9 +2926,8 @@ def _interactive_plant_question(tmp_path, monkeypatch, at_the_sheet):
 
 
 def test_an_interactive_question_opens_the_sheet_and_runs_what_the_person_confirmed(tmp_path, monkeypatch):
-    """The sheet reaches the model's tool calls only because run() puts its own dispatch where the turn loop looks it
-    up. The other sheet tests call that dispatch by hand, so they pass even when the loop no longer goes through it."""
-    dispatch_before = agent.dispatch
+    """The sheet reaches the model's tool calls only because an interactive question hands its own dispatch to the turn
+    loop. The other sheet tests call that dispatch by hand, so they pass even when the loop no longer goes through it."""
     shown, prompts, told = _interactive_plant_question(tmp_path, monkeypatch, {"dissolution_temperature_c": "145"})
     assert prompts[0] == prompts[-1] == "\n[bold cyan]>[/]"
     assert prompts[1] == "target_polymer" and prompts[-2] == "edit field=value, run, or abort"
@@ -2937,7 +2936,6 @@ def test_an_interactive_question_opens_the_sheet_and_runs_what_the_person_confir
     assert told["data"]["process_confirmation"] == "confirmed_on_sheet"
     row = told["data"]["comparison_rows"][0]
     assert row["dissolution_temperature_c"] == 145.0  # the person's value; the model had asked for 140
-    assert agent.dispatch is dispatch_before
 
 
 def test_a_sheet_the_person_aborts_runs_nothing_and_tells_the_model(tmp_path, monkeypatch):
@@ -3332,7 +3330,7 @@ _SAFETY_PAYLOAD = {
 }
 
 
-def _safety_turn(query, *, session, model, messages, on_event, api_base, api_key_env):
+def _safety_turn(query, *, session, model, messages, on_event, api_base, api_key_env, run_tool):
     if messages is not None:
         messages.append({"role": "user", "content": query})
         messages.append({"role": "assistant", "content": "dodecane is a hydrocarbon."})
@@ -3410,7 +3408,7 @@ def test_tool_event_line_escapes_multiline_query(tmp_path, monkeypatch):
         {"hits": 0},
     )
 
-    def fake_turn(query, *, session, model, messages, on_event, api_base, api_key_env):
+    def fake_turn(query, *, session, model, messages, on_event, api_base, api_key_env, run_tool):
         if messages is not None:
             messages.append({"role": "user", "content": query})
             messages.append({"role": "assistant", "content": "none"})
@@ -3594,7 +3592,7 @@ def _app_cli_process_sheet(tmp_path, monkeypatch, *, console_width=80, **kwargs)
     return app, buf
 
 
-def _ok_turn_cli_process_sheet(query, *, session, model, messages, on_event, api_base, api_key_env):
+def _ok_turn_cli_process_sheet(query, *, session, model, messages, on_event, api_base, api_key_env, run_tool):
     if messages is not None:
         messages.append({"role": "user", "content": query})
         messages.append({"role": "assistant", "content": "done"})
@@ -3661,20 +3659,20 @@ def test_ask_never_opens_the_process_sheet(tmp_path, monkeypatch):
     app, _buf = _app_cli_process_sheet(tmp_path, monkeypatch)
     result = app.ask("screen LDPE")
     assert result.status == "ok"
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_clear_drops_the_process_buffer_and_bit(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _ok_turn_cli_process_sheet)
     app, _buf = _app_cli_process_sheet(tmp_path, monkeypatch)
-    app._process_buffer = tea.seed_public_process_config()
-    app._confirmation_sheet_submitted = True
+    app.process.plant = tea.seed_public_process_config()
+    app.process.confirmed = True
     app.handle_command("/clear")
-    assert app._process_buffer is None
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.plant is None
+    assert app.process.confirmed is False
 
 
-def test_cli_direct_dispatch_uses_the_same_sheet_object(tmp_path, monkeypatch):
+def test_a_process_call_runs_on_the_very_sheet_the_person_submitted(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _ok_turn_cli_process_sheet)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app, _buf = _app_cli_process_sheet(tmp_path, monkeypatch)
@@ -3683,7 +3681,7 @@ def test_cli_direct_dispatch_uses_the_same_sheet_object(tmp_path, monkeypatch):
         "solvent": "Dodecane",
         "dissolution_temperature_c": 145.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = {}
 
     def original(name, **kwargs):
@@ -3691,8 +3689,7 @@ def test_cli_direct_dispatch_uses_the_same_sheet_object(tmp_path, monkeypatch):
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -3706,30 +3703,29 @@ def test_cli_direct_dispatch_uses_the_same_sheet_object(tmp_path, monkeypatch):
     assert captured["name"] == "evaluate_process"
     dispatched = captured["kwargs"]["process_config"]
     assert dispatched is sheet
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_abort_does_not_set_the_bit_or_run_model_args(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _ok_turn_cli_process_sheet)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app, _buf = _app_cli_process_sheet(tmp_path, monkeypatch)
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: None)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: None)
     called = []
 
     def original(name, **kwargs):
         called.append(name)
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
     )
     assert called == []
     assert result["error_code"] == "process_confirmation_aborted"
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_transcript_process_config_refuses_before_the_sheet(tmp_path, monkeypatch):
@@ -3740,15 +3736,14 @@ def test_transcript_process_config_refuses_before_the_sheet(tmp_path, monkeypatc
     def forbidden(*args, **kwargs):
         raise AssertionError("unknown process_config keys must not open the sheet")
 
-    monkeypatch.setattr(app, "_edit_process_sheet", forbidden)
+    monkeypatch.setattr(app.process, "edit", forbidden)
     called = []
 
     def original(name, **kwargs):
         called.append(name)
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -3766,7 +3761,7 @@ def test_transcript_process_config_refuses_before_the_sheet(tmp_path, monkeypatc
     assert result["error_code"] == "unknown_process_field"
     assert result["extra_keys"] == ["polymer", "solubility_pct", "temperature_c"]
     assert result["error_code"] != "process_confirmation_aborted"
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_non_tty_skips_the_sheet(tmp_path, monkeypatch):
@@ -3782,17 +3777,16 @@ def test_non_tty_skips_the_sheet(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("non-TTY must not prompt")
 
-    monkeypatch.setattr(app, "_edit_process_sheet", forbidden)
-    app._cli_direct_active = True
+    monkeypatch.setattr(app.process, "edit", forbidden)
     model_args = {
         "mode": "evaluate",
         "process_config": {"target_polymer": "LDPE"},
     }
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original, "evaluate_process", model_args,
     )
     assert captured["kwargs"]["process_config"] == model_args["process_config"]
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_first_old_evaluate_name_shortlist_seeds_the_sheet(
@@ -3814,7 +3808,7 @@ def test_first_old_evaluate_name_shortlist_seeds_the_sheet(
         seen.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
@@ -3822,8 +3816,7 @@ def test_first_old_evaluate_name_shortlist_seeds_the_sheet(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -3854,8 +3847,8 @@ def test_first_old_evaluate_name_shortlist_seeds_the_sheet(
     assert captured["kwargs"]["engine_mode"] == "auto"
     assert "screening_shortlist" not in captured["kwargs"]
     assert "held_process_basis" not in captured["kwargs"]
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_old_evaluate_name_scenarios_still_win_the_seed(
@@ -3875,15 +3868,14 @@ def test_old_evaluate_name_scenarios_still_win_the_seed(
         seen.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -3929,7 +3921,7 @@ def test_first_old_sensitivity_name_shortlist_seeds_the_sheet(
         seen.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
@@ -3937,8 +3929,7 @@ def test_first_old_sensitivity_name_shortlist_seeds_the_sheet(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -3971,8 +3962,8 @@ def test_first_old_sensitivity_name_shortlist_seeds_the_sheet(
     assert captured["kwargs"]["engine_mode"] == "auto"
     assert "screening_shortlist" not in captured["kwargs"]
     assert "held_process_basis" not in captured["kwargs"]
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_old_sensitivity_name_scenario_still_wins_the_seed(
@@ -3992,15 +3983,14 @@ def test_old_sensitivity_name_scenario_still_wins_the_seed(
         seen.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4027,13 +4017,19 @@ def test_old_sensitivity_name_scenario_still_wins_the_seed(
     assert "held_process_basis" not in captured["kwargs"]
 
 
-def test_ask_path_does_not_arm_cli_direct(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "run_turn", _ok_turn_cli_process_sheet)
+def test_only_an_interactive_question_puts_the_sheet_before_the_tools(tmp_path, monkeypatch):
+    seen = []
+
+    def turn(query, *, run_tool, **kwargs):
+        seen.append(run_tool)
+        return TurnResult(answer="ok", status="ok", tool_trace=[], turn_record="turn-1")
+
+    monkeypatch.setattr(cli, "run_turn", turn)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app, _buf = _app_cli_process_sheet(tmp_path, monkeypatch)
-    assert app._cli_direct_active is False
     app.ask("hello")
-    assert app._cli_direct_active is False
+    app.ask("hello", interactive=True)
+    assert seen == [None, app._run_tool]
 
 
 def test_sheet_accept_defaults_keeps_the_buffer_object(tmp_path, monkeypatch):
@@ -4044,7 +4040,7 @@ def test_sheet_accept_defaults_keeps_the_buffer_object(tmp_path, monkeypatch):
         "solvent": "Dodecane",
         "dissolution_temperature_c": 130.0,
     })
-    submitted = app._edit_process_sheet(seed, prompt_fn=_accept_defaults)
+    submitted = app.process.edit(seed, prompt_fn=_accept_defaults)
     assert submitted is seed
     shown = buf.getvalue()
     assert "10%" in shown
@@ -4073,15 +4069,14 @@ def test_a_later_value_that_contradicts_the_sheet_reopens_it_and_never_runs_unco
         prompts.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = []
 
     def original(name, **kwargs):
         captured.append({"name": name, "kwargs": kwargs})
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4089,7 +4084,7 @@ def test_a_later_value_that_contradicts_the_sheet_reopens_it_and_never_runs_unco
             "process_config": {"target_polymer": "LDPE", "irr": 0.10},
         },
     )
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4106,7 +4101,7 @@ def test_a_later_value_that_contradicts_the_sheet_reopens_it_and_never_runs_unco
     assert second["process_config"]["irr"] == pytest.approx(0.10)
     assert second["engine_mode"] == "live"
     assert sheet["irr"] != 0.15
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4119,7 +4114,7 @@ def test_a_later_value_that_contradicts_the_sheet_reopens_it_and_never_runs_unco
     third = captured[2]["kwargs"]
     assert third["process_config"] is sheet
     assert third["parameter"] == "solvent_price"
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "sensitivity", "process_config": {"target_polymer": "LDPE"}, "parameter": "solvent_price"},
@@ -4141,16 +4136,15 @@ def test_a_different_plant_after_a_confirmed_one_is_confirmed_again(tmp_path, mo
         prompts.append(dict(seed))
         return seed
 
-    monkeypatch.setattr(app, "_edit_process_sheet", confirm_as_seeded)
+    monkeypatch.setattr(app.process, "edit", confirm_as_seeded)
     ran = []
 
     def original(name, **kwargs):
         ran.append(kwargs["process_config"])
         return {"success": True}
 
-    app._cli_direct_active = True
     for polymer, solvent in (("PET", "THF"), ("PS", "toluene")):
-        app._cli_direct_dispatch(
+        app.process.dispatch(
             original, "evaluate_process",
             {"mode": "evaluate", "process_config": {"target_polymer": polymer, "solvent": solvent}},
         )
@@ -4170,20 +4164,19 @@ def test_later_evaluate_drops_screening_shortlist_from_model_args(
         "solvent": "Dodecane",
         "dissolution_temperature_c": 145.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = []
 
     def original(name, **kwargs):
         captured.append(kwargs)
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
     )
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4210,22 +4203,21 @@ def test_process_buffer_is_the_first_confirm_seed(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "irr": 0.12,
     })
-    app._process_buffer = edited
+    app.process.plant = edited
     seen = []
 
     def record_prompt(seed, **kwargs):
         seen.append(seed)
         return seed
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4249,7 +4241,7 @@ def test_evaluate_process_evaluate_mode_uses_the_same_sheet_object(
         "solvent": "Dodecane",
         "dissolution_temperature_c": 145.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = {}
 
     def original(name, **kwargs):
@@ -4257,8 +4249,7 @@ def test_evaluate_process_evaluate_mode_uses_the_same_sheet_object(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4270,8 +4261,8 @@ def test_evaluate_process_evaluate_mode_uses_the_same_sheet_object(
     assert captured["name"] == "evaluate_process"
     assert captured["kwargs"]["process_config"] is sheet
     assert "process_configs" not in captured["kwargs"]
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_first_evaluate_process_shortlist_pops_handoff_and_seeds_the_sheet(
@@ -4293,7 +4284,7 @@ def test_first_evaluate_process_shortlist_pops_handoff_and_seeds_the_sheet(
         seen.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = {}
 
     def original(name, **kwargs):
@@ -4301,8 +4292,7 @@ def test_first_evaluate_process_shortlist_pops_handoff_and_seeds_the_sheet(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4334,8 +4324,8 @@ def test_first_evaluate_process_shortlist_pops_handoff_and_seeds_the_sheet(
     assert "screening_shortlist" not in captured["kwargs"]
     assert "held_process_basis" not in captured["kwargs"]
     assert "process_configs" not in captured["kwargs"]
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_non_tty_evaluate_process_keeps_the_handoff(tmp_path, monkeypatch):
@@ -4351,8 +4341,7 @@ def test_non_tty_evaluate_process_keeps_the_handoff(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("non-TTY must not prompt")
 
-    monkeypatch.setattr(app, "_edit_process_sheet", forbidden)
-    app._cli_direct_active = True
+    monkeypatch.setattr(app.process, "edit", forbidden)
     model_args = {
         "mode": "evaluate",
         "screening_shortlist": {
@@ -4362,9 +4351,9 @@ def test_non_tty_evaluate_process_keeps_the_handoff(tmp_path, monkeypatch):
         "held_process_basis": {"energy_case": "C1"},
         "engine_mode": "auto",
     }
-    app._cli_direct_dispatch(original, "evaluate_process", model_args)
+    app.process.dispatch(original, "evaluate_process", model_args)
     assert captured["kwargs"] == model_args
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_evaluate_process_lookup_mode_does_not_open_the_sheet(
@@ -4382,15 +4371,14 @@ def test_evaluate_process_lookup_mode_does_not_open_the_sheet(
     def forbidden(*args, **kwargs):
         raise AssertionError("lookup mode must not prompt the process sheet")
 
-    monkeypatch.setattr(app, "_edit_process_sheet", forbidden)
-    app._cli_direct_active = True
+    monkeypatch.setattr(app.process, "edit", forbidden)
     model_args = {
         "mode": "lookup",
         "lookup_filter": {"target_polymer": "LDPE"},
     }
-    app._cli_direct_dispatch(original, "evaluate_process", model_args)
+    app.process.dispatch(original, "evaluate_process", model_args)
     assert captured["kwargs"] == model_args
-    assert app._confirmation_sheet_submitted is False
+    assert app.process.confirmed is False
 
 
 def test_a_batch_confirmed_then_a_contradicting_single_config_reopens_the_sheet(
@@ -4411,15 +4399,14 @@ def test_a_batch_confirmed_then_a_contradicting_single_config_reopens_the_sheet(
         prompts.append(seed)
         return sheet
 
-    monkeypatch.setattr(app, "_edit_process_sheet", record_prompt)
+    monkeypatch.setattr(app.process, "edit", record_prompt)
     captured = []
 
     def original(name, **kwargs):
         captured.append({"name": name, "kwargs": kwargs})
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4427,7 +4414,7 @@ def test_a_batch_confirmed_then_a_contradicting_single_config_reopens_the_sheet(
             "process_configs": [{"target_polymer": "LDPE", "irr": 0.10}],
         },
     )
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4457,7 +4444,7 @@ def test_evaluate_process_sensitivity_mode_uses_the_same_sheet_object(
         "solvent": "Dodecane",
         "dissolution_temperature_c": 145.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = {}
 
     def original(name, **kwargs):
@@ -4465,8 +4452,7 @@ def test_evaluate_process_sensitivity_mode_uses_the_same_sheet_object(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4478,8 +4464,8 @@ def test_evaluate_process_sensitivity_mode_uses_the_same_sheet_object(
     assert result == {"success": True}
     assert captured["kwargs"]["process_config"] is sheet
     assert captured["kwargs"]["parameter"] == "solvent_price"
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_later_sensitivity_keeps_parameter_and_uses_confirmed_buffer(
@@ -4494,20 +4480,19 @@ def test_later_sensitivity_keeps_parameter_and_uses_confirmed_buffer(
         "dissolution_temperature_c": 145.0,
         "irr": 0.10,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = []
 
     def original(name, **kwargs):
         captured.append(kwargs)
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
     )
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4537,7 +4522,7 @@ def test_evaluate_process_route_mode_opens_the_sheet_without_process_config(
         "energy_case": "C1",
         "precipitation_temperature_c": 25.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = {}
 
     def original(name, **kwargs):
@@ -4545,8 +4530,7 @@ def test_evaluate_process_route_mode_opens_the_sheet_without_process_config(
         captured["kwargs"] = kwargs
         return {"success": True}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "route", "handle": "plan-1", "engine_mode": "auto"},
@@ -4560,8 +4544,8 @@ def test_evaluate_process_route_mode_opens_the_sheet_without_process_config(
     assert captured["kwargs"]["processing_capacity_mt_per_yr"] == 20_000.0
     assert captured["kwargs"]["energy_case"] == "C1"
     assert captured["kwargs"]["precipitation_temperature_c"] == 25.0
-    assert app._confirmation_sheet_submitted is True
-    assert app._process_buffer is sheet
+    assert app.process.confirmed is True
+    assert app.process.plant is sheet
 
 
 def test_later_route_keeps_handle_and_does_not_inject_process_config(
@@ -4579,20 +4563,19 @@ def test_later_route_keeps_handle_and_does_not_inject_process_config(
         "precipitation_temperature_c": 25.0,
         "irr": 0.10,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = []
 
     def original(name, **kwargs):
         captured.append(kwargs)
         return {"success": True}
 
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
     )
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "route", "handle": "plan-1", "engine_mode": "live"},
@@ -4659,7 +4642,7 @@ def test_flatten_shortlist_mints_from_screen_on_the_envelope(
         "energy_case": "C1",
         "target_mass_percent": 55.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
     captured = {}
 
     def original(name, **kwargs):
@@ -4669,8 +4652,7 @@ def test_flatten_shortlist_mints_from_screen_on_the_envelope(
             "comparison_rows": [dict(kwargs["process_config"])],
         }
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4711,7 +4693,7 @@ def test_flatten_scenarios_do_not_mint_from_screen(tmp_path, monkeypatch):
         "solvent": "Toluene",
         "dissolution_temperature_c": 90.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
 
     def original(name, **kwargs):
         return {
@@ -4719,8 +4701,7 @@ def test_flatten_scenarios_do_not_mint_from_screen(tmp_path, monkeypatch):
             "comparison_rows": [dict(kwargs["process_config"])],
         }
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4758,9 +4739,8 @@ def test_non_tty_flatten_does_not_mint_default(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("non-TTY must not prompt")
 
-    monkeypatch.setattr(app, "_edit_process_sheet", forbidden)
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    monkeypatch.setattr(app.process, "edit", forbidden)
+    result = app.process.dispatch(
         original, "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
     )
@@ -4779,7 +4759,7 @@ def test_flatten_evaluate_process_mints_from_screen(tmp_path, monkeypatch):
         "energy_case": "C1",
         "target_mass_percent": 55.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
 
     def original(name, **kwargs):
         return {
@@ -4787,8 +4767,7 @@ def test_flatten_evaluate_process_mints_from_screen(tmp_path, monkeypatch):
             "comparison_rows": [dict(kwargs["process_config"])],
         }
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4860,7 +4839,7 @@ def test_process_command_edit_is_supplied_on_later_stamp(
         "energy_case": "C1",
         "target_mass_percent": 55.0,
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
 
     def original(name, **kwargs):
         if kwargs.get("scenarios"):
@@ -4869,8 +4848,7 @@ def test_process_command_edit_is_supplied_on_later_stamp(
             row = dict(kwargs.get("process_config") or {})
         return {"success": True, "comparison_rows": [row]}
 
-    app._cli_direct_active = True
-    first = app._cli_direct_dispatch(
+    first = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4900,9 +4878,9 @@ def test_process_command_edit_is_supplied_on_later_stamp(
         seed["precipitation_temperature_c"] = 25.0
         return seed
 
-    monkeypatch.setattr(app, "_edit_process_sheet", edit_precip)
+    monkeypatch.setattr(app.process, "edit", edit_precip)
     app.handle_command("/process")
-    later = app._cli_direct_dispatch(
+    later = app.process.dispatch(
         original,
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE"}},
@@ -4927,7 +4905,7 @@ def test_process_abort_does_not_refresh_origin(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "energy_case": "C1",
     })
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: sheet)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: sheet)
 
     def original(name, **kwargs):
         return {
@@ -4935,8 +4913,7 @@ def test_process_abort_does_not_refresh_origin(tmp_path, monkeypatch):
             "comparison_rows": [dict(kwargs["process_config"])],
         }
 
-    app._cli_direct_active = True
-    first = app._cli_direct_dispatch(
+    first = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -4948,10 +4925,10 @@ def test_process_abort_does_not_refresh_origin(tmp_path, monkeypatch):
             },
         },
     )
-    before = dict(app._sheet_field_origin)
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: None)
+    before = dict(app.process.field_origin)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: None)
     app.handle_command("/process")
-    assert app._sheet_field_origin == before
+    assert app.process.field_origin == before
     assert first["comparison_rows"][0]["field_origin"][
         "precipitation_temperature_c"
     ] == "default"
@@ -5029,7 +5006,7 @@ def test_sheet_print_shows_origin_column(tmp_path, monkeypatch):
         },
         held_keys=["energy_case", "target_mass_percent"],
     )
-    app._print_process_sheet(seed, origin=origin)
+    app.process.show(seed, origin=origin)
     shown = buf.getvalue()
     assert "origin" in shown
     assert "from_screen" in shown
@@ -5048,7 +5025,7 @@ def test_sheet_print_without_map_does_not_mint_from_screen(
         "solvent": "Dodecane",
         "dissolution_temperature_c": 145.0,
     })
-    app._print_process_sheet(seed)
+    app.process.show(seed)
     shown = buf.getvalue()
     assert "from_screen" not in shown
     assert "inherited" not in shown
@@ -5069,8 +5046,7 @@ def test_first_run_sheet_print_shows_from_screen(tmp_path, monkeypatch):
             row = dict(kwargs.get("process_config") or {})
         return {"success": True, "comparison_rows": [row]}
 
-    app._cli_direct_active = True
-    result = app._cli_direct_dispatch(
+    result = app.process.dispatch(
         original,
         "evaluate_process",
         {
@@ -5170,7 +5146,7 @@ def test_sheet_print_shows_units_column(tmp_path, monkeypatch):
         },
         held_keys=["energy_case", "target_mass_percent"],
     )
-    app._print_process_sheet(seed, origin=origin)
+    app.process.show(seed, origin=origin)
     shown = buf.getvalue()
     assert "units" in shown
     assert "°C" in shown
@@ -5229,7 +5205,7 @@ def test_c2_sheet_print_states_not_on_this_instance(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "energy_case": "C2",
     })
-    app._print_process_sheet(c2)
+    app.process.show(c2)
     shown = buf.getvalue()
     assert "not on this" in shown
     assert "energy_case=C2" in shown
@@ -5268,7 +5244,7 @@ def test_c1_sheet_print_does_not_state_not_on_this_instance(
         "dissolution_temperature_c": 145.0,
         "energy_case": "C1",
     })
-    app._print_process_sheet(c1)
+    app.process.show(c1)
     shown = buf.getvalue()
     assert "not on this instance" not in shown
     assert "USD/m3" in shown
@@ -5313,7 +5289,7 @@ def test_c1_sheet_print_shows_derived_facilities_true(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "energy_case": "C1",
     })
-    app._print_process_sheet(c1)
+    app.process.show(c1)
     shown = buf.getvalue()
     assert re.search(r"^facilities\s+true\b", shown, re.M)
     assert re.search(r"^turbogenerator\s+true\b", shown, re.M)
@@ -5329,7 +5305,7 @@ def test_c2_sheet_print_shows_derived_facilities_false(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "energy_case": "C2",
     })
-    app._print_process_sheet(c2)
+    app.process.show(c2)
     shown = buf.getvalue()
     assert re.search(r"^facilities\s+false\b", shown, re.M)
     assert re.search(r"^turbogenerator\s+false\b", shown, re.M)
@@ -5347,7 +5323,7 @@ def test_sheet_print_keeps_long_public_names_contiguous(tmp_path, monkeypatch):
         "dissolution_temperature_c": 145.0,
         "energy_case": "C1",
     })
-    app._print_process_sheet(c1)
+    app.process.show(c1)
     shown = buf.getvalue()
     for name in (
         "precipitation_temperature_format",
@@ -5505,7 +5481,7 @@ def test_sheet_print_follows_console_width(tmp_path, monkeypatch):
         },
         held_keys=["energy_case"],
     )
-    app._print_process_sheet(c1, origin=origin)
+    app.process.show(c1, origin=origin)
     shown = buf.getvalue()
     names = list(tea.public_process_field_names(energy_case="C1"))
     names.extend(["facilities", "turbogenerator"])
@@ -5549,7 +5525,7 @@ def test_sheet_print_aligns_value_units_origin(tmp_path, monkeypatch):
         },
         held_keys=["energy_case"],
     )
-    app._print_process_sheet(c1, origin=origin)
+    app.process.show(c1, origin=origin)
     shown = buf.getvalue()
     poly = _sheet_field_block(shown, "target_polymer")
     solv = _sheet_field_block(shown, "solvent")
@@ -7523,10 +7499,9 @@ def test_a_plant_nobody_confirmed_says_so_and_a_sheet_confirmed_one_says_that(tm
     assert "process_confirmation not_confirmed" in " ".join(agent.SYSTEM_PROMPT.split())
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app = CliApp(session_id="confirm-check", store_root=tmp_path, persist=False, require_key=False)
-    monkeypatch.setattr(app, "_edit_process_sheet", lambda seed, **kwargs: seed)
+    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: seed)
     seen = []
-    app._cli_direct_active = True
-    app._cli_direct_dispatch(
+    app.process.dispatch(
         lambda name, **kwargs: seen.append(tea.PROCESS_CONFIRMATION.get()) or {"success": True},
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE", "solvent": "Dodecane"}},

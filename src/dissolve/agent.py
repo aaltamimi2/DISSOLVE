@@ -1789,7 +1789,10 @@ def run_turn(
     query: str, *, session: dict, model: str, messages: list | None = None,
     on_event: Callable[[ToolEvent], None] | None = None,
     api_base: str | None = None, api_key_env: str | None = None,
+    run_tool: Callable[..., dict[str, Any]] | None = None,
 ) -> TurnResult:
+    """One user turn: tool calls until the model answers. ``run_tool`` stands in for dispatch, as the command line does
+    to have a person confirm a plant first."""
     schemas = tool_schemas(session)
     if messages is None:
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": query}]
@@ -1847,7 +1850,7 @@ def run_turn(
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {}
-                result = dispatch(call["name"], **args)
+                result = (run_tool or dispatch)(call["name"], **args)
                 event = ToolEvent(name=call["name"], args=args, result=result)
                 trace.append(event)
                 if on_event:
