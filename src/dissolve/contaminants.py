@@ -107,6 +107,11 @@ def default_thresholds(*, include_precipitation: bool) -> dict[str, float]:
     return result
 
 
+def _at_default_thresholds(inputs: Mapping[str, Any], *, include_precipitation: bool) -> bool:
+    defaults = default_thresholds(include_precipitation=include_precipitation)
+    return all(inputs[key] == value for key, value in defaults.items())
+
+
 def _connection() -> duckdb.DuckDBPyConnection:
     connection = getattr(_LOCAL, "contaminant_connection", None)
     if connection is None:
@@ -974,6 +979,35 @@ def _inputs(
     }, None
 
 
+_MODEL_BASIS = "Zhou workbook miscibility/logD plus grid-first thermodynamic screening proxies from stored values"
+
+
+def _temperature_range(inputs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "temperature_max_c": _MAX_T if inputs["requested_maximum"] is None else inputs["requested_maximum"],
+        "highest_evaluated_temperature_c": _MAX_T if inputs["maximum"] is None else inputs["maximum"],
+        "strict_maximum": inputs["strict_maximum"],
+    }
+
+
+def _assessed_contaminants(inputs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contaminants": inputs["supported"],
+        "supported_contaminants": inputs["supported"],
+        "contaminant_catalog": _contaminant_catalog(inputs["supported"]),
+        "n_supported_contaminants": len(inputs["supported"]),
+        "unsupported_contaminants": inputs["unsupported"],
+    }
+
+
+def _record_counts(inputs: dict[str, Any], rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    return {
+        "stage_count": len(rows),
+        "family_record_count": len(rows) * len(inputs["families"]),
+        "criterion_record_count": len(rows) * len(inputs["supported"]),
+    }
+
+
 def _base_result(inputs: dict[str, Any], mode: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     rows.sort(key=_sort_key, reverse=True)
     if mode == "leaching":  # passing washes in the one safety-first order (wash_order_key); the rest keep theirs after
@@ -984,20 +1018,9 @@ def _base_result(inputs: dict[str, Any], mode: str, rows: list[dict[str, Any]]) 
         "mode": mode, "target_polymer": inputs["target"],
         "other_polymers": inputs["others"],
         "unsupported_other_polymers": inputs["missing_others"],
-        "temperature_max_c": (
-            inputs["requested_maximum"]
-            if inputs["requested_maximum"] is not None else _MAX_T
-        ),
-        "highest_evaluated_temperature_c": (
-            inputs["maximum"] if inputs["maximum"] is not None else _MAX_T
-        ),
-        "strict_maximum": inputs["strict_maximum"],
+        **_temperature_range(inputs),
         "requested_contaminants": inputs["requested"],
-        "contaminants": inputs["supported"],
-        "supported_contaminants": inputs["supported"],
-        "contaminant_catalog": _contaminant_catalog(inputs["supported"]),
-        "n_supported_contaminants": len(inputs["supported"]),
-        "unsupported_contaminants": inputs["unsupported"],
+        **_assessed_contaminants(inputs),
         "unsupported_families": inputs.get("uncovered_families") or [],
         "unsupported_solvents": inputs.get("unsupported_solvents") or [],
         "contaminant_families": inputs["families"],
@@ -1009,13 +1032,8 @@ def _base_result(inputs: dict[str, Any], mode: str, rows: list[dict[str, Any]]) 
             "wash_margin_c": _WASH_MARGIN_C,
         } if mode == "leaching" else {}),
         "best_result_is_weak": not any(row["passes"] for row in rows),
-        "stage_count": len(rows),
-        "family_record_count": len(rows) * len(inputs["families"]),
-        "criterion_record_count": len(rows) * len(inputs["supported"]),
-        "model_basis": (
-            "Zhou workbook miscibility/logD plus grid-first thermodynamic "
-            "screening proxies from stored values"
-        ),
+        **_record_counts(inputs, rows),
+        "model_basis": _MODEL_BASIS,
         "provenance": _provenance(),
         **_served_threshold_fields(
             inputs, include_precipitation=mode != "leaching",
@@ -1090,18 +1108,10 @@ def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
             polymer: _polymer_status(polymer, solvent, temperature, inputs)
             for polymer in inputs["others"]
         }
-        other_ok = all(
-            item["status"] not in {
-                "dissolving", "non_dissolving_above_swelling_window",
-                "unsupported_pair", "unsupported_polymer",
-            }
-            for item in other_status.values()
-        )
         passes = (
-            miscible and positive and target["status"] not in {
-                "dissolving", "non_dissolving_above_swelling_window",
-                "unsupported_pair", "unsupported_polymer",
-            } and other_ok and not inputs["missing_others"]
+            miscible and positive and not inputs["missing_others"]
+            and all(item["status"] not in _UNASSESSABLE_POLYMER | _REJECTED_POLYMER
+                    for item in (target, *other_status.values()))
         )
         caveats = []
         if target["status"] == "non_dissolving_proxy_swelling_candidate":
@@ -1136,11 +1146,7 @@ def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
             **safety_fields,
         })
     result = _base_result(inputs, "leaching", rows)
-    configured_defaults = (
-        inputs["swelling_min_wt_pct"] == _DEFAULT_SWELLING_MIN
-        and inputs["swelling_max_wt_pct"] == _DEFAULT_SWELLING_MAX
-        and inputs["dissolution_min_wt_pct"] == _DEFAULT_DISSOLUTION_MIN
-    )
+    configured_defaults = _at_default_thresholds(inputs, include_precipitation=False)
     polymer_decision = (
         "the polymer remains below the 10 wt% dissolution proxy"
         if configured_defaults
@@ -1168,18 +1174,8 @@ def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
             "Leaching-mode swelling is inferred from modeled polymer solubility, not measured swelling.",
             "A passing screen does not establish extraction recovery, kinetics, solvent loading, or product purity.",
             *_threshold_warnings(inputs, include_precipitation=False),
-            *(
-                [
-                    "A computed Δ logD informed this screen; "
-                    "field_origin=computed is not tabulated logD."
-                ]
-                if any(
-                    item.get("field_origin") == _FIELD_ORIGIN_COMPUTED
-                    for row in rows
-                    for item in row.get("contaminants") or []
-                )
-                else []
-            ),
+            *(["A computed Δ logD informed this screen; field_origin=computed is not tabulated logD."]
+              if informed else []),
         ],
     })
     return result
@@ -1300,13 +1296,7 @@ def _strap(inputs: dict[str, Any]) -> dict[str, Any]:
             ),
         })
     result = _base_result(inputs, "strap_contaminant_removal", rows)
-    configured_defaults = (
-        inputs["swelling_min_wt_pct"] == _DEFAULT_SWELLING_MIN
-        and inputs["swelling_max_wt_pct"] == _DEFAULT_SWELLING_MAX
-        and inputs["dissolution_min_wt_pct"] == _DEFAULT_DISSOLUTION_MIN
-        and inputs["precipitation_threshold_wt_pct"]
-        == _DEFAULT_PRECIPITATION_THRESHOLD
-    )
+    configured_defaults = _at_default_thresholds(inputs, include_precipitation=True)
     result.update({
         "min_dissolution_solubility_wt_pct": inputs["dissolution_min_wt_pct"],
         "precipitation_threshold_wt_pct": inputs["precipitation_threshold_wt_pct"],
@@ -1476,18 +1466,8 @@ def compare_contaminant_removal_modes(
         mode="comparison", target_polymer=inputs["target"],
         other_polymers=inputs["others"], requested_contaminants=inputs["requested"],
         unsupported_other_polymers=inputs["missing_others"],
-        temperature_max_c=(
-            inputs["requested_maximum"]
-            if inputs["requested_maximum"] is not None else _MAX_T
-        ),
-        highest_evaluated_temperature_c=(
-            inputs["maximum"] if inputs["maximum"] is not None else _MAX_T
-        ),
-        strict_maximum=inputs["strict_maximum"],
-        contaminants=inputs["supported"], supported_contaminants=inputs["supported"],
-        contaminant_catalog=_contaminant_catalog(inputs["supported"]),
-        n_supported_contaminants=len(inputs["supported"]),
-        unsupported_contaminants=inputs["unsupported"],
+        **_temperature_range(inputs),
+        **_assessed_contaminants(inputs),
         contaminant_families=inputs["families"],
         context="single_polymer_screen",
         route=route,
@@ -1504,27 +1484,9 @@ def compare_contaminant_removal_modes(
         route_summaries=summaries,
         comparison_rows=rows,
         row_count=len(rows),
-        stage_count=(
-            len(leaching["candidate_solvents"])
-            + len(strap["candidate_solvents"])
-        ),
-        family_record_count=(
-            (
-                len(leaching["candidate_solvents"])
-                + len(strap["candidate_solvents"])
-            ) * len(inputs["families"])
-        ),
-        criterion_record_count=(
-            (
-                len(leaching["candidate_solvents"])
-                + len(strap["candidate_solvents"])
-            ) * len(inputs["supported"])
-        ),
+        **_record_counts(inputs, rows),
         provenance=_provenance(),
-        model_basis=(
-            "Zhou workbook miscibility/logD plus grid-first thermodynamic "
-            "screening proxies from stored values"
-        ),
+        model_basis=_MODEL_BASIS,
         warnings=list(dict.fromkeys(leaching["warnings"] + strap["warnings"])),
     )
 
@@ -1651,11 +1613,7 @@ _LOGP_GRID_C = tuple(range(25, 165, 5))
 _NOT_AT_LISTED = 50  # contaminants named when the temperature extension lacks more; all are counted
 _SERVED_CONVENTION = "normalized"  # owner, 2026-09-23 ("may revisit"); the existing convention is stored beside it
 _MISCIBLE_BASIS = "15 wt%"  # the paper's cutoff; the owner set its basis to wt% (2026-09-23)
-_PLASTCHEM_THRESHOLDS = {
-    "swelling_min_wt_pct": _DEFAULT_SWELLING_MIN,
-    "swelling_max_wt_pct": _DEFAULT_SWELLING_MAX,
-    "dissolution_min_wt_pct": _DEFAULT_DISSOLUTION_MIN,
-}
+_PLASTCHEM_THRESHOLDS = default_thresholds(include_precipitation=False)
 
 
 def _in_plastchem(names: Sequence[str]) -> list[str]:
