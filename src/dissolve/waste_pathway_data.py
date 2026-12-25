@@ -113,6 +113,15 @@ def describe_distances(distances: Mapping[str, float]) -> str:
     return "; ".join(f"{names[k]} {distances[k]:g} miles" for k in names if k in distances)
 
 
+class Refusal(Exception):
+    """An answer a tool gives instead of a result: the message, its error code and the fields that go with it."""
+
+    def __init__(self, message: str, error_code: str = "invalid_input", **details: Any):
+        super().__init__(message)
+        self.error_code = error_code
+        self.details = details
+
+
 class StageUnavailable(Exception):
     """A wash could not be costed; the reason is stated, never guessed."""
 

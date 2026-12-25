@@ -94,26 +94,159 @@ def _base_config(polymer: str, solvent: str, *, target_mass_percent: float, capa
     return config
 
 
-def _metric_values(row: dict[str, Any] | None, metrics: tuple[str, ...]) -> dict[str, float | None]:
-    return {m: (None if not row or row.get(m) is None else float(row[m])) for m in metrics}
+@dataclass(frozen=True)
+class Move:
+    """One parameter taken from its base to a low and to a high value, everything else at the base."""
+
+    name: str
+    base: float
+    low: float
+    high: float
+
+    def config(self, base_config: dict[str, Any], value: float) -> dict[str, Any]:
+        return base_config if value == self.base else {**base_config, self.name: value}
 
 
-def _sensitivity_row(name: str, label: str, unit: str, group: str, base_value: float, low: float, high: float,
-                     base: dict[str, float | None], at_low: dict[str, float | None] | None, at_high: dict[str, float | None] | None,
+def _run_key(config: dict[str, Any]) -> str:
+    return json.dumps(config, sort_keys=True, default=str)
+
+
+def _parameter_names(asked: list[str] | None, numeric: dict[str, float]) -> list[str]:
+    names = list(asked) if asked else list(DEFAULT_PARAMETERS)
+    if len(set(names)) != len(names):
+        raise data_layer.Refusal("a parameter is listed twice")
+    allowed = set(PARAMETERS) | set(numeric)
+    unknown = [n for n in names if n not in allowed or n in _IDENTITY_FIELDS]
+    if unknown:
+        raise data_layer.Refusal(f"unknown or non-numeric parameters: {unknown}", "unsupported_parameter",
+                                 supported_parameters=sorted(allowed - _IDENTITY_FIELDS))
+    if len(names) > 12:
+        raise data_layer.Refusal("at most 12 parameters per tornado (each needs two simulations)", "too_many_parameters")
+    return names
+
+
+def _move(name: str, base_value: float | None, explicit: Any, relative_range: float | None) -> Move:
+    """Where a parameter goes: the caller's range for it, or a default range about its base."""
+    if base_value is None:
+        raise data_layer.Refusal(f"{name} has no base value: set it in process_overrides")
+    if explicit is not None:
+        if not isinstance(explicit, (list, tuple)) or len(explicit) != 2 or not all(isinstance(v, (int, float)) for v in explicit):
+            raise data_layer.Refusal(f"ranges[{name!r}] must be [low, high] in the parameter's own units")
+        low, high = sorted(float(v) for v in explicit)
+    else:
+        found = default_range(name, float(base_value), relative_range)
+        if found is None:
+            raise data_layer.Refusal(f"{name} needs a range (its base is {base_value}, so no default range applies): give ranges[{name!r}]",
+                                     "range_required")
+        low, high = found
+    if low == high or (low == float(base_value) and high == float(base_value)):
+        raise data_layer.Refusal(f"the range of {name} is empty")
+    return Move(name, float(base_value), float(low), float(high))
+
+
+def _run_all(configs: dict[str, dict[str, Any]], confirmed: bool, asked: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """The costed row of every plant that ran and the reason of every one that did not. The plants that need a simulation are
+    counted before any runs; a refusal when they are not confirmed or more than the deployment allows."""
+    rows: dict[str, dict[str, Any]] = {}
+    failures: dict[str, str] = {}
+    pending: list[tuple[str, dict[str, Any]]] = []
+    for key, config in configs.items():
+        try:
+            rows[key] = data_layer.run_process_config(config, confirm_live_tea=False)
+        except data_layer.StageUnavailable as error:
+            if error.kind == "live_tea_cost_confirmation_required":
+                pending.append((key, config))
+            else:
+                failures[key] = f"{error.kind}: {error.detail}"
+    limit = data_layer.live_run_limit()
+    if limit is not None and len(pending) > limit:
+        raise data_layer.Refusal(
+            data_layer.live_run_limit_message(
+                len(pending), limit, "A tornado needs one simulation of the base plant and up to two for each parameter."),
+            "live_tea_run_limit", simulations_needed=len(pending), simulations_allowed=limit, **asked)
+    if pending and not confirmed:
+        seconds = len(pending) * _SECONDS_PER_LIVE_RUN
+        raise data_layer.Refusal(
+            f"this tornado needs {len(pending)} live BioSTEAM simulations (about {_SECONDS_PER_LIVE_RUN} s each, roughly "
+            f"{seconds // 60} min {seconds % 60} s); say so and call again with confirm_live_tea=true once the user agrees",
+            "live_tea_cost_confirmation_required", simulations_needed=len(pending), **asked)
+    for key, config in pending:
+        try:
+            rows[key] = data_layer.run_process_config(config, confirm_live_tea=True)
+        except data_layer.StageUnavailable as error:
+            failures[key] = f"{error.kind}: {error.detail}"
+    return rows, failures
+
+
+def _metric_values(row: dict[str, Any], metrics: tuple[str, ...]) -> dict[str, float | None]:
+    return {m: (None if row.get(m) is None else float(row[m])) for m in metrics}
+
+
+def _sensitivity_row(move: Move, base: dict[str, float], at_low: dict[str, float | None], at_high: dict[str, float | None],
                      errors: dict[str, str]) -> dict[str, Any]:
+    """How far one parameter moves each metric; a side that did not run has no values and is named in ``errors``."""
     metrics: dict[str, Any] = {}
     for m, base_m in base.items():
-        lo = None if at_low is None else at_low.get(m)
-        hi = None if at_high is None else at_high.get(m)
-        reach = [v for v in (lo, hi) if v is not None]
-        metrics[m] = {
-            "base": base_m, "at_low": lo, "at_high": hi,
-            "swing": (max(reach + [base_m]) - min(reach + [base_m])) if reach and base_m is not None else None,
-            "swing_pct_of_base": ((max(reach + [base_m]) - min(reach + [base_m])) / abs(base_m) * 100.0
-                                  if reach and base_m else None),
-        }
-    return {"parameter": name, "label": label, "unit": unit, "group": group, "base_value": base_value, "low_value": low,
-            "high_value": high, "metrics": metrics, "failed_runs": errors}
+        reached = [v for v in (at_low.get(m), at_high.get(m)) if v is not None] + [base_m]
+        swing = max(reached) - min(reached) if len(reached) > 1 else None
+        metrics[m] = {"base": base_m, "at_low": at_low.get(m), "at_high": at_high.get(m), "swing": swing,
+                      "swing_pct_of_base": swing / abs(base_m) * 100.0 if swing is not None and base_m else None}
+    known = PARAMETERS.get(move.name) or Parameter(move.name, "", "process", ())
+    return {"parameter": move.name, "label": known.label, "unit": known.unit, "group": known.group, "base_value": move.base,
+            "low_value": move.low, "high_value": move.high, "metrics": metrics, "failed_runs": errors}
+
+
+def _sensitivities(plan: list[Move], base: dict[str, Any], base_values: dict[str, float], rows: dict[str, dict[str, Any]],
+                   failures: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The tornado's rows in the order the parameters were asked, and what qualifies each run behind them."""
+    sens_rows = []
+    qualifications = {"base": data_layer.row_qualifications(rows[_run_key(base)])}
+    for move in plan:
+        sides: dict[str, dict[str, float | None]] = {"low": {}, "high": {}}
+        errors: dict[str, str] = {}
+        for side, value in (("low", move.low), ("high", move.high)):
+            key = _run_key(move.config(base, value))
+            if key in rows:
+                sides[side] = _metric_values(rows[key], tuple(base_values))
+                qualifications[f"{move.name}:{side}"] = data_layer.row_qualifications(rows[key])
+            else:
+                errors[side] = failures.get(key, "not run")
+        sens_rows.append(_sensitivity_row(move, base_values, sides["low"], sides["high"], errors))
+    return sens_rows, qualifications
+
+
+def _warnings(sens_rows: list[dict[str, Any]], primary: str, default_ranges: list[str], failures: dict[str, str],
+              run_qualifications: dict[str, Any]) -> list[str]:
+    warnings = [
+        "One parameter is moved at a time, so interactions between parameters are not shown, and the ranking depends on the ranges "
+        "chosen (the ranges used are in each row).",
+        "Results describe one simulated wash plant, gate to gate, per kg of recovered polymer: they are not a pathway's profit and "
+        "not a plant measurement.",
+    ]
+    coverage_warning = data_layer.partial_gwp_warning(list(run_qualifications.items()))
+    if coverage_warning:
+        warnings.append(coverage_warning)
+    if default_ranges:
+        warnings.append("These parameters used the tool's default ranges, not ranges the user gave: " + ", ".join(default_ranges))
+    flat = [r["label"] for r in sens_rows if (r["metrics"][primary]["swing_pct_of_base"] or 0.0) < 0.05
+            and r["metrics"][primary]["swing"] is not None]
+    if flat:
+        warnings.append(f"No measurable change in {METRICS[primary][0].lower()} from: {', '.join(flat)}. That is a property of this base "
+                        "plant, not a missing input (for example solvent price acts only through make-up solvent, which is tiny at "
+                        "the default 0.01% solvent loss), so a different base or range could change it.")
+    if failures:
+        warnings.append(f"{len(failures)} simulation(s) failed (a parameter value outside what the process model accepts); those "
+                        "bars show only the side that ran: " + "; ".join(sorted(set(failures.values()))))
+    return warnings
+
+
+def _render(data_file: str | None) -> dict[str, Any]:
+    """Draw the tornado of the saved result, write its table, and open the figure for the user."""
+    figure, note = draw_saved(data_file, ".png", plotting.write, plotting.__file__)
+    if figure is None:
+        return {"figure_file": None, "figure_note": note}
+    return {"figure_file": str(figure), "figure_table_file": str(figure.with_name(f"{figure.stem}.md")),
+            "figure_opened": _open_file(figure)}
 
 
 @tea.one_live_check()
@@ -147,8 +280,7 @@ def tea_tornado(
         return tool_error(tool, f"{solvent!r} has no price and life-cycle record, so it cannot be costed", error_code="no_costable_solvent")
     solvent_name = str(solvent).strip()  # as the user wrote it; the process model resolves any common spelling
     chosen_metrics = tuple(metrics) if metrics else DEFAULT_METRICS
-    bad_metrics = [m for m in chosen_metrics if m not in METRICS]
-    if bad_metrics or len(set(chosen_metrics)) != len(chosen_metrics):
+    if any(m not in METRICS for m in chosen_metrics) or len(set(chosen_metrics)) != len(chosen_metrics):
         return tool_error(tool, f"metrics must be distinct names from {sorted(METRICS)}; got {list(chosen_metrics)}",
                           error_code="invalid_input", supported_metrics=sorted(METRICS))
     temperature = dissolution_temperature_c if dissolution_temperature_c is not None else assumption.get("hot_process_temperature_c")
@@ -168,163 +300,58 @@ def tea_tornado(
                             overrides=dict(process_overrides or {}))
     except (TypeError, ValueError) as error:
         return tool_error(tool, str(error) or "target_mass_percent must be in (0, 100] and the capacity positive", error_code="invalid_input")
-    numeric = _numeric_public_defaults(energy_case)
-    names = list(parameters) if parameters else list(DEFAULT_PARAMETERS)
-    if len(set(names)) != len(names):
-        return tool_error(tool, "a parameter is listed twice", error_code="invalid_input")
-    allowed = set(PARAMETERS) | set(numeric)
-    unknown = [n for n in names if n not in allowed or n in _IDENTITY_FIELDS]
-    if unknown:
-        return tool_error(tool, f"unknown or non-numeric parameters: {unknown}", error_code="unsupported_parameter",
-                          supported_parameters=sorted(allowed - _IDENTITY_FIELDS))
-    if len(names) > 12:
-        return tool_error(tool, "at most 12 parameters per tornado (each needs two simulations)", error_code="too_many_parameters")
-    plan: list[tuple[str, float, float, float]] = []  # name, base, low, high
-    for name in names:
-        base_value = base.get(name, numeric.get(name))
-        if base_value is None:
-            return tool_error(tool, f"{name} has no base value: set it in process_overrides", error_code="invalid_input")
-        explicit = (ranges or {}).get(name)
-        if explicit is not None:
-            if not isinstance(explicit, (list, tuple)) or len(explicit) != 2 or not all(isinstance(v, (int, float)) for v in explicit):
-                return tool_error(tool, f"ranges[{name!r}] must be [low, high] in the parameter's own units", error_code="invalid_input")
-            low, high = sorted(float(v) for v in explicit)
-        else:
-            found = default_range(name, float(base_value), relative_range)
-            if found is None:
-                return tool_error(tool, f"{name} needs a range (its base is {base_value}, so no default range applies): give ranges[{name!r}]",
-                                  error_code="range_required")
-            low, high = found
-        if low == high or (low == float(base_value) and high == float(base_value)):
-            return tool_error(tool, f"the range of {name} is empty", error_code="invalid_input")
-        plan.append((name, float(base_value), float(low), float(high)))
-    # every distinct simulation: the base plant and each parameter moved to its low and high value
-    configs = {json.dumps(base, sort_keys=True, default=str): base}
-    for name, base_value, low, high in plan:
-        for value in (low, high):
-            if value != base_value:
-                cfg = {**base, name: value}
-                configs[json.dumps(cfg, sort_keys=True, default=str)] = cfg
-    rows: dict[str, dict[str, Any]] = {}
-    failures: dict[str, str] = {}
-    pending: list[tuple[str, dict[str, Any]]] = []
-    for key, cfg in configs.items():
-        try:
-            rows[key] = data_layer.run_process_config(cfg, confirm_live_tea=False)
-        except data_layer.StageUnavailable as error:
-            if error.kind == "live_tea_cost_confirmation_required":
-                pending.append((key, cfg))
-            else:
-                failures[key] = f"{error.kind}: {error.detail}"
-    limit = data_layer.live_run_limit()
-    if limit is not None and len(pending) > limit:
-        return tool_error(
-            tool, data_layer.live_run_limit_message(
-                len(pending), limit, "A tornado needs one simulation of the base plant and up to two for each parameter."),
-            error_code="live_tea_run_limit", simulations_needed=len(pending), simulations_allowed=limit,
-            parameters_requested=names, base={"polymer": polymer_id, "solvent": solvent_name})
-    if pending and not confirm_live_tea:
-        seconds = len(pending) * _SECONDS_PER_LIVE_RUN
-        return tool_error(
-            tool, f"this tornado needs {len(pending)} live BioSTEAM simulations (about {_SECONDS_PER_LIVE_RUN} s each, roughly "
-            f"{seconds // 60} min {seconds % 60} s); say so and call again with confirm_live_tea=true once the user agrees",
-            error_code="live_tea_cost_confirmation_required", simulations_needed=len(pending),
-            parameters_requested=names, base={"polymer": polymer_id, "solvent": solvent_name})
-    for key, cfg in pending:
-        try:
-            rows[key] = data_layer.run_process_config(cfg, confirm_live_tea=True)
-        except data_layer.StageUnavailable as error:
-            failures[key] = f"{error.kind}: {error.detail}"
-    base_key = json.dumps(base, sort_keys=True, default=str)
-    if base_key not in rows:
-        return tool_error(tool, f"the base wash could not be simulated: {failures.get(base_key)}", error_code="base_run_failed",
+    try:
+        numeric = _numeric_public_defaults(energy_case)
+        names = _parameter_names(parameters, numeric)
+        given = ranges or {}
+        plan = [_move(name, base.get(name, numeric.get(name)), given.get(name), relative_range) for name in names]
+        # every distinct simulation: the base plant and each parameter moved to its low and high value
+        wanted = [base] + [move.config(base, value) for move in plan for value in (move.low, move.high)]
+        configs = {_run_key(config): config for config in wanted}
+        rows, failures = _run_all(configs, confirm_live_tea, {
+            "parameters_requested": names, "base": {"polymer": polymer_id, "solvent": solvent_name}})
+    except data_layer.Refusal as refusal:
+        return tool_error(tool, str(refusal), error_code=refusal.error_code, **refusal.details)
+    base_row = rows.get(_run_key(base))
+    if base_row is None:
+        return tool_error(tool, f"the base wash could not be simulated: {failures.get(_run_key(base))}", error_code="base_run_failed",
                           failed_runs=list(failures.values()))
-    base_values = _metric_values(rows[base_key], chosen_metrics)
+    base_values = _metric_values(base_row, chosen_metrics)
     if any(v is None for v in base_values.values()):
         return tool_error(tool, "the base wash returned no value for some requested metric", error_code="base_run_failed",
                           base_metrics=base_values)
-    sens_rows = []
-    run_qualifications = {"base": data_layer.row_qualifications(rows[base_key])}
-    for name, base_value, low, high in plan:
-        sides: dict[str, dict[str, float | None] | None] = {}
-        errors: dict[str, str] = {}
-        for side, value in (("low", low), ("high", high)):
-            cfg = base if value == base_value else {**base, name: value}
-            key = json.dumps(cfg, sort_keys=True, default=str)
-            if key in rows:
-                sides[side] = _metric_values(rows[key], chosen_metrics)
-                run_qualifications[f"{name}:{side}"] = data_layer.row_qualifications(rows[key])
-            else:
-                sides[side] = None
-                errors[side] = failures.get(key, "not run")
-        meta = PARAMETERS.get(name)
-        sens_rows.append(_sensitivity_row(name, meta.label if meta else name, meta.unit if meta else "", meta.group if meta else "process",
-                                          base_value, low, high, base_values, sides["low"], sides["high"], errors))
+    sens_rows, run_qualifications = _sensitivities(plan, base, base_values, rows, failures)
+    by_swing = {m: sorted(sens_rows, key=lambda r: -(r["metrics"][m]["swing"] or 0.0)) for m in chosen_metrics}
+    ranking = {m: [r["parameter"] for r in ranked] for m, ranked in by_swing.items()}
     primary = chosen_metrics[0]
-    ranking = {m: [r["parameter"] for r in sorted(sens_rows, key=lambda r: -(r["metrics"][m]["swing"] or 0.0))] for m in chosen_metrics}
+    top = [f"{r['label']} ({r['metrics'][primary]['swing_pct_of_base']:.0f}%)" for r in by_swing[primary][:3]
+           if r["metrics"][primary]["swing_pct_of_base"] is not None]
     live = sum(1 for r in rows.values() if str(r.get("engine_mode")) == "live")
     basis = "tea_live" if live else "tea_cache_exact"
-    default_ranges = [n for n, *_ in plan if not (ranges or {}).get(n) and relative_range is None]
-    warnings = [
-        "One parameter is moved at a time, so interactions between parameters are not shown, and the ranking depends on the ranges "
-        "chosen (the ranges used are in each row).",
-        "Results describe one simulated wash plant, gate to gate, per kg of recovered polymer: they are not a pathway's profit and "
-        "not a plant measurement.",
-    ]
-    coverage_warning = data_layer.partial_gwp_warning(list(run_qualifications.items()))
-    if coverage_warning:
-        warnings.append(coverage_warning)
-    if default_ranges:
-        warnings.append("These parameters used the tool's default ranges, not ranges the user gave: " + ", ".join(default_ranges))
-    flat = [r["label"] for r in sens_rows if (r["metrics"][primary]["swing_pct_of_base"] or 0.0) < 0.05
-            and r["metrics"][primary]["swing"] is not None]
-    if flat:
-        warnings.append(f"No measurable change in {METRICS[primary][0].lower()} from: {', '.join(flat)}. That is a property of this base "
-                        "plant, not a missing input (for example solvent price acts only through make-up solvent, which is tiny at "
-                        "the default 0.01% solvent loss), so a different base or range could change it.")
-    if failures:
-        warnings.append(f"{len(failures)} simulation(s) failed (a parameter value outside what the process model accepts); those "
-                        "bars show only the side that ran: " + "; ".join(sorted(set(failures.values()))))
-    top = [f"{r['label']} ({r['metrics'][primary]['swing_pct_of_base']:.0f}%)" for r in
-           sorted(sens_rows, key=lambda r: -(r['metrics'][primary]['swing'] or 0.0))[:3] if r["metrics"][primary]["swing_pct_of_base"] is not None]
+    default_ranges = [name for name in names if not given.get(name) and relative_range is None]
+    warnings = _warnings(sens_rows, primary, default_ranges, failures, run_qualifications)
     base_echo = {
         "polymer": polymer_id, "solvent": solvent_name, "energy_case": energy_case, "target_mass_percent": base["target_mass_percent"],
         "processing_capacity_mt_per_yr": base["processing_capacity_mt_per_yr"],
         "dissolution_temperature_c": base["dissolution_temperature_c"], "solvent_price_usd_per_kg": base["solvent_price_usd_per_kg"],
-        "assumed_by_default": [n for n, given in (("target_mass_percent", target_mass_percent),
+        "assumed_by_default": [n for n, value in (("target_mass_percent", target_mass_percent),
                                                   ("processing_capacity_mt_per_yr", processing_capacity_mt_per_yr),
-                                                  ("dissolution_temperature_c", dissolution_temperature_c)) if given is None],
+                                                  ("dissolution_temperature_c", dissolution_temperature_c)) if value is None],
         "metrics": base_values, **run_qualifications["base"],
     }
-    saved = _save(polymer_id, solvent_name, base_echo, chosen_metrics, sens_rows, ranking, basis, run_qualifications=run_qualifications, warnings=warnings)
+    metric_labels = [{"metric": m, "label": METRICS[m][0], "unit": METRICS[m][1]} for m in chosen_metrics]
+    saved = save_snapshot("tornado", "latest_tornado.json", {
+        "schema": SCHEMA, "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "polymer": polymer_id,
+        "solvent": solvent_name, "basis": basis, "base": base_echo, "metrics": metric_labels, "rows": sens_rows, "ranking": ranking,
+        "run_qualifications": run_qualifications, "warnings": warnings})
     extra: dict[str, Any] = {"figure_data_file": saved}
     if draw_plot:
         extra.update(_render(saved))
     return tool_success(
         tool, display=(f"Tornado for {polymer_id} washed in {solvent_name}: largest drivers of {METRICS[primary][0].lower()}: "
                        + ", ".join(top) + "." + (f" Plot: {extra['figure_file']}" if extra.get("figure_file") else "")),
-        analysis_type="tea_tornado", basis=basis, base=base_echo, metrics=[{"metric": m, "label": METRICS[m][0], "unit": METRICS[m][1]}
-                                                                           for m in chosen_metrics],
+        analysis_type="tea_tornado", basis=basis, base=base_echo, metrics=metric_labels,
         sensitivity_rows=sens_rows, ranking=ranking, run_qualifications=run_qualifications,
         simulations={"distinct_runs": len(configs), "live": live, "stored_or_reused": len(rows) - live, "failed": len(failures)},
         warnings=warnings, seconds=round(time.monotonic() - started, 1), **extra,
     )
-
-
-def _save(polymer: str, solvent: str, base: dict[str, Any], metrics: tuple[str, ...], rows: list[dict[str, Any]],
-          ranking: dict[str, list[str]], basis: str, *, run_qualifications: dict[str, Any] | None = None,
-          warnings: list[str] | None = None) -> str | None:
-    payload = {"schema": SCHEMA, "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "polymer": polymer,
-               "solvent": solvent, "basis": basis, "base": base,
-               "metrics": [{"metric": m, "label": METRICS[m][0], "unit": METRICS[m][1]} for m in metrics],
-               "rows": rows, "ranking": ranking, "run_qualifications": run_qualifications, "warnings": warnings}
-    return save_snapshot("tornado", "latest_tornado.json", payload)
-
-
-def _render(data_file: str | None) -> dict[str, Any]:
-    """Draw the tornado of the saved result, write its table, and open the figure for the user."""
-    figure, note = draw_saved(data_file, ".png", plotting.write, plotting.__file__)
-    if figure is None:
-        return {"figure_file": None, "figure_note": note}
-    return {"figure_file": str(figure), "figure_table_file": str(figure.with_name(f"{figure.stem}.md")),
-            "figure_opened": _open_file(figure)}

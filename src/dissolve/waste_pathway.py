@@ -271,15 +271,6 @@ def _pending_payload(table: data_layer.StageTable) -> list[dict[str, Any]]:
     return items
 
 
-class _Refusal(Exception):
-    """An answer given instead of a result: the message, its error code and the fields that go with it."""
-
-    def __init__(self, message: str, error_code: str, **details: Any):
-        super().__init__(message)
-        self.error_code = error_code
-        self.details = details
-
-
 def _solvent_pool(named: list[str] | None) -> tuple[list[str], list[str]]:
     """The solvents a wash may use (all costable ones, or those of them the caller named) and a note on each name left out."""
     in_scope = data_layer.admitted_solvents()
@@ -298,7 +289,7 @@ def _solvent_pool(named: list[str] | None) -> tuple[list[str], list[str]]:
     notes += [f"solvent {name!r} cannot be costed (no price or life-cycle record, or outside the solvent scope) "
               "and was left out" for i, name in wanted.items() if i not in in_scope_ids]
     if not pool:
-        raise _Refusal("none of the named solvents can be costed in the active solvent scope", "no_costable_solvents",
+        raise data_layer.Refusal("none of the named solvents can be costed in the active solvent scope", "no_costable_solvents",
                        notes=notes, solvents_outside_scope=data_layer.solvents_outside_scope())
     return pool, notes
 
@@ -315,7 +306,7 @@ def _distances(location_scenario: str, given: dict[str, float] | None) -> dict[s
                 raise ValueError("distances cannot be negative")
             distances[key] = float(miles)
     except (TypeError, ValueError) as error:
-        raise _Refusal(str(error), "invalid_input") from error
+        raise data_layer.Refusal(str(error)) from error
     return distances
 
 
@@ -333,8 +324,8 @@ def _upper_bounds(given: dict[str, float] | None) -> milp.CircularityBounds | No
                 bounds.sales_high_usd <= bounds.sales_low_usd:
             raise ValueError("upper bounds must be positive and sales_high_usd above sales_low_usd")
     except (KeyError, TypeError, ValueError) as error:
-        raise _Refusal("circularity_upper_bounds needs positive energy_mj, ghg_t_co2e, water_m3 and waste_kg "
-                       f"({error})", "invalid_input") from error
+        raise data_layer.Refusal("circularity_upper_bounds needs positive energy_mj, ghg_t_co2e, water_m3 and waste_kg "
+                       f"({error})") from error
     return bounds
 
 
@@ -344,7 +335,7 @@ def _costed_table(build: Callable[..., data_layer.StageTable], confirmed: bool) 
     # under a live-run limit the washes are counted first, so a request over the limit starts no simulation at all
     table = build(confirm_live_tea=confirmed and limit is None)
     if limit is not None and table.simulations_needed > limit:
-        raise _Refusal(
+        raise data_layer.Refusal(
             data_layer.live_run_limit_message(
                 table.simulations_needed, limit, "Narrow it: name one or two solvents (solvents), lower max_washes or "
                 "max_solvents_per_stage, or ask about fewer polymers."),
@@ -354,10 +345,10 @@ def _costed_table(build: Callable[..., data_layer.StageTable], confirmed: bool) 
         table = build(confirm_live_tea=True)
     broken = [item for item in table.failed if item.get("reason") == "thermodynamic_screen_failed"]
     if broken:
-        raise _Refusal(f"the thermodynamic screen failed: {broken[0]['detail']}", "thermodynamic_screen_failed", detail=broken[:3])
+        raise data_layer.Refusal(f"the thermodynamic screen failed: {broken[0]['detail']}", "thermodynamic_screen_failed", detail=broken[:3])
     if table.simulations_needed:
         shredder_note = " (one of them shreds the film)" if table.shredder_pending else ""
-        raise _Refusal(
+        raise data_layer.Refusal(
             f"{table.simulations_needed} live BioSTEAM simulation(s) are needed{shredder_note} (about "
             f"{_SECONDS_PER_LIVE_STAGE * table.simulations_needed} s in all). Run again with confirm_live_tea=true to simulate them.",
             "live_tea_cost_confirmation_required",
@@ -553,7 +544,7 @@ def optimize_waste_pathway(
             later_wash_labor_fraction=float(later_wash_labor_fraction),
             later_wash_shared_capital_fraction=float(later_wash_shared_capital_fraction),
         ), bool(confirm_live_tea))
-    except _Refusal as refusal:
+    except data_layer.Refusal as refusal:
         return tool_error(tool, str(refusal), error_code=refusal.error_code, **refusal.details)
     except ValueError as error:
         return tool_error(tool, str(error), error_code="invalid_input")
