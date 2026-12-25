@@ -1,4 +1,4 @@
-"""Stored TEA/LCA results from the Euler core grid, served at query time one record at a time (owner, 2026-11-11).
+"""Stored TEA/LCA results from the Euler core grid, served at query time one record at a time.
 
 The grid ran every modellable polymer-solvent pair through the live engine (each plant a fresh forked live run, so a
 stored number equals a cold live run of the same engine). It is kept as one file per polymer x solvent x energy case,

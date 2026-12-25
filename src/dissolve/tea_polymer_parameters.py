@@ -17,8 +17,8 @@ Every solubility-grid polymer appears here, including polymers we
 refuse to simulate. Absence from this table is a refusal, not a
 fall-through to the generic factory.
 
-Standing (a code that travels with each served number; D-8)
-------------------------------------------------------------
+Standing (a code that travels with each served number)
+------------------------------------------------------
 ``validated``     a number produced from this parameter may be treated
                   as a defended process assumption. For process steps
                   that means the assumptions that actually reached the
@@ -48,8 +48,7 @@ Live execution proceeds only when all of these are true:
    without editing the package.
 
 A name on neither this table nor the package outline cannot fall
-through. That was the PES (package-ready, wrapper-blind) / PU
-(no draft, PET-cloned) defect.
+through to the generic factory, which would clone it from PET.
 
 Do not import BioSTEAM, dissolve engines, or the plastics package
 from this module. The live worker file-loads it as a sibling.
@@ -917,8 +916,8 @@ def present_costed_metrics(result: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 # ===========================================================================
-# Package inspection. Not the expert table. Reads unpublished 0.1.4 source
-# without importing BioSTEAM. Used by admission and by doctor.
+# Package inspection: reads the plastics package's source without importing
+# BioSTEAM. Used by admission and by doctor.
 # ===========================================================================
 
 CITED_STRAP_SOURCE_NAMES = (
@@ -951,9 +950,9 @@ def cited_strap_source_provenance(
 ) -> dict[str, Any]:
     """SHA-256 of the package files the expert table claims against.
 
-    process_model.py is sealed separately by the TEA-cache pin. These three
-    are the files the table copies numbers from; a handshake that hashes
-    only process_model.py seals the wrong door.
+    process_model.py is pinned separately by the TEA cache. These three are
+    the files the table copies numbers from, so a check of process_model.py
+    alone would not notice a change in them.
     """
     return _source_hashes({name: _strap_file(plastics_root, name) for name in CITED_STRAP_SOURCE_NAMES})
 

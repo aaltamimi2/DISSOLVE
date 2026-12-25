@@ -1,5 +1,4 @@
-"""The TEA sweep store (owner, 2026-11-11): the Euler core grid served one stored plant at a time, safely for 20-40
-people on the 2 GB site. Each test fails on the code before the store existed (the module or the tea hook is new)."""
+"""The TEA sweep store: the Euler core grid served one stored plant at a time, safely for 20-40 people on the 2 GB site."""
 import copy
 import datetime
 import functools

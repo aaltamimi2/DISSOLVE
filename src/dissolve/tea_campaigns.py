@@ -13,12 +13,11 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from . import tea
 from . import thermodynamics as thermo
 
-# --- campaign_basis: campaign_basis.v1 — project a v2 run definition onto public held roles.
+# The campaign basis (campaign_basis.v1): which public fields a campaign held fixed, set by a rule or varied by row.
 #
-# A v2 campaign has no field_role object. Absence of leftover/precipitation
-# switches from JSONL is not incompleteness: those plants ran at the worker
-# production hardcodes. Ranking burn=True against that slice is a held-field
-# mismatch, not a leftover-to-CHP landscape.
+# A v2 run definition names no roles. One that leaves out the leftover or precipitation switches is still complete: its
+# plants ran at the worker's production values, so asking such a campaign for leftover burned as fuel is a held-field
+# mismatch.
 
 CAMPAIGN_BASIS_PROJECTION = "campaign_basis.v1"
 CAMPAIGN_DEFINITION_SCHEMA_V2 = "dissolve.process_campaign_definition.v2"
@@ -135,9 +134,8 @@ def _delta(field: str, campaign: Any, requested: Any) -> dict[str, Any]:
 def project_campaign_basis_v1(run_definition: Mapping[str, Any]) -> dict[str, Any]:
     """Project dissolve.process_campaign_definition.v2 onto campaign_basis.v1.
 
-    D-8 overlay names stay the twelve. Public extras that change the plant
-    (flowsheet switches and B coefficients) join as held at the production
-    values the v12 worker actually ran, even when JSONL omitted them.
+    The twelve design-point fields each get a role. The other public fields that change the plant (flowsheet switches
+    and financial coefficients) join as held at the worker's production values, even when the definition omits them.
     """
     if not isinstance(run_definition, Mapping):
         raise CampaignBasisIncomplete(
@@ -239,8 +237,7 @@ def held_field_mismatches(
 ) -> dict[str, Any]:
     """Compare requested public fields against projected HELD roles only.
 
-    Absent keys are unconstrained. Varied and derived fields are not a
-    held mismatch. 55 / 20000 / C1 is not hardcoded here.
+    Absent keys are unconstrained. Varied and derived fields are not a held mismatch.
     """
     campaign_basis = dict(basis.get("campaign_basis") or basis)
     field_role = dict(campaign_basis.get("field_role") or {})
@@ -265,7 +262,7 @@ def held_field_mismatches(
     return payload
 
 
-# --- campaign_consume: Locate and integrity-bind a registered campaign. Do not ingest JSONL into cache.
+# Finding a registered campaign and checking its files against their digests. Its rows never enter the TEA cache.
 
 REGISTRY_ENV = "DISSOLVE_CAMPAIGN_REGISTRY"
 #: The sealed polymer-solvent TEA/LCA campaign (462 rows) ships with the package and is the registry
@@ -581,8 +578,7 @@ def describe_registered_campaigns(
 ) -> list[dict[str, Any]]:
     """What a caller needs to name a registered campaign: fingerprint, held basis and coverage. No file paths.
 
-    The fingerprint is still what consumes a campaign. This is how a caller that was not handed one finds it:
-    before it, the only place the shipped campaign's fingerprint could be read was the source.
+    A campaign is read by its fingerprint; this is how a caller that was not handed one finds it.
     """
     try:
         registry = load_campaign_registry(registry_path)

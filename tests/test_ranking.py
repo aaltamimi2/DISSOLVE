@@ -30,7 +30,7 @@ from standin_tea import patch_everywhere
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 
-# --- from test_rank_campaign_handle.py: A campaign lookup handle is a process_rows rank source. Not a live child.
+# --- A campaign lookup handle is a process_rows rank source. Not a live child.
 _SEALED = tea_campaigns.SHIPPED_CAMPAIGN
 
 
@@ -326,7 +326,7 @@ def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, tmp_path):
     assert len(tea._records()) == 24
 
 
-# --- from test_rank_handle_inherit.py: A rank_landscape handle can be a tornado inherit source. Not a live child.
+# --- A rank_landscape handle can be a tornado inherit source. Not a live child.
 def _route_c1() -> dict:
     return next(
         record for record in tea._records()
@@ -608,7 +608,7 @@ def test_grouped_fronts_flatten_for_inherit(monkeypatch, tmp_path):
     assert tornado["polymer"] == "LDPE"
 
 
-# --- from test_rank_landscape.py: rank_landscape over campaign process_rows: usable projection, not a leftover-to-CHP ranking.
+# --- rank_landscape over campaign process_rows: usable projection, not a leftover-to-CHP ranking.
 def _write_registry_rank_landscape(tmp_path: Path, entries: dict) -> Path:
     path = tmp_path / "campaign_registry.json"
     path.write_text(json.dumps(entries), encoding="utf-8")
@@ -998,7 +998,7 @@ def test_cache_lookup_still_default(monkeypatch, tmp_path):
     assert data["engine_mode"] == "cache"
 
 
-# --- from test_screen_to_economics_order.py: Closed screen_to_economics_order. Default independent. No router.
+# --- Closed screen_to_economics_order. Default independent. No router.
 _LEGAL = (
     "independent",
     "thermo_then_economics",
@@ -1339,7 +1339,7 @@ def test_lang_factor_present_is_invalid_scenario():
     assert "lang_factor" in tea._COEFFICIENT_DEFAULTS
 
 
-# --- from test_screening_handoff.py: Screening-to-economics handoff: shortlist plus held nine, not a cache fill.
+# --- Screening-to-economics handoff: shortlist plus held nine, not a cache fill.
 def _data_screening_handoff(raw: str) -> dict:
     envelope = json.loads(raw)
     assert set(envelope) == {"display", "data"}
@@ -1541,7 +1541,7 @@ def test_polymer_solvent_t_as_process_config_is_still_incomplete():
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
 
 
-# --- from test_specific_volume_rerank.py: Specific volume (1/rho) as a planner rerank axis: a TEA *proxy*, never a cost.
+# --- Specific volume (1/rho) as a planner rerank axis: a TEA *proxy*, never a cost.
 KEY = "max_stage_specific_volume_l_per_kg"
 
 
@@ -1671,9 +1671,8 @@ def test_route_safety_rank_puts_unscored_routes_last_and_marks_ties():
 
 
 def test_route_safety_rank_needs_no_tea_but_economics_still_does(tea_engine):
-    """The hosted site runs without the TEA worker. Ranking a plan's routes by CHEM21 or G score uses no TEA, yet
-    the ranker refused with live_tea_unavailable and the model ranked routes by hand, wrongly (validation,
-    2026-09-25)."""
+    """The hosted site runs without the TEA worker. Ranking a plan's routes by CHEM21 or G score uses no TEA, so it
+    must not be refused with live_tea_unavailable: the model would then rank the routes by hand."""
     tea_engine.take_down()
     session = new_session()
     routes = [{"rank": 1, "steps": [{"g_score": 5.4}, {"g_score": 7.4}]}, {"rank": 2, "steps": [{"g_score": 6.1}]}]
@@ -1686,11 +1685,8 @@ def test_route_safety_rank_needs_no_tea_but_economics_still_does(tea_engine):
     assert refused["error_code"] == "live_tea_unavailable"
 
 
-# --- Cursor code review, ranking findings (2026-09-26): each test fails on 32a755de.
-
 def test_a_success_without_lca_coverage_is_excluded_by_name():
-    """B05-R1, B10-R2: every live and cached result carries lca_coverage (regenerated 2026-09-22); a row without it
-    (a screening estimate) was excluded as a generic not_usable."""
+    """Every live and cached result carries lca_coverage; a row without it is a screening estimate and is named so."""
     rows = [_success_row("c", "p1", "LDPE", "toluene", 1.2, 2.0), _success_row("c", "p2", "LDPE", "xylene", 1.5, 2.4)]
     rows[1]["comparison_row"].pop("lca_coverage")
     usable, excluded, by_type = tea_ranking.project_usable(rows, canonical="c")
@@ -1700,8 +1696,8 @@ def test_a_success_without_lca_coverage_is_excluded_by_name():
 
 
 def test_rows_sharing_a_pair_id_stay_two_points():
-    """B05-R2, B10-R2: frontier flags and rank joins keyed on pair_id, so two unlabeled LDPE|toluene|C1 rows at 80
-    and 120 C were both marked frontier and one dropped out of the ranks."""
+    """Frontier flags and rank joins key on pair_id, so two unlabeled LDPE|toluene|C1 rows at 80 and 120 C need
+    different ids: with one id both would be marked frontier and one would drop out of the ranks."""
     rows = [
         _success_row("c", "LDPE|toluene|C1", "LDPE", "toluene", 1.2, 2.0),
         _success_row("c", "LDPE|toluene|C1", "LDPE", "toluene", 1.5, 2.4),
@@ -1713,7 +1709,7 @@ def test_rows_sharing_a_pair_id_stay_two_points():
 
 
 def test_a_polymer_with_one_usable_design_is_named_in_a_grouped_frontier():
-    """B05-R3, B10-R2: PVC with one usable row vanished from grouped_fronts and from every excluded list."""
+    """PVC with one usable row has no front of its own and is not excluded, so it needs a list that names it."""
     rows = [
         _success_row("c", f"pet-{index}", "PET", solvent, msp, gwp)
         for index, (solvent, msp, gwp) in enumerate((("gvl", 1.2, 2.5), ("nmp", 1.6, 2.0), ("dmso", 1.4, 2.2)))
@@ -1730,7 +1726,7 @@ def test_a_polymer_with_one_usable_design_is_named_in_a_grouped_frontier():
 
 
 def test_two_names_for_one_requested_campaign_field_that_disagree_are_refused():
-    """B05-R6: target_mass_percent 60 and target_plastic_percent 80 became one field holding 80."""
+    """target_mass_percent and target_plastic_percent are one field; 60 and 80 must not silently become 80."""
     with pytest.raises(tea_campaigns.CampaignConsumeError) as error:
         tea_campaigns.publicize_requested_fields({"target_mass_percent": 60, "target_plastic_percent": 80})
     assert error.value.error_code == "conflicting_process_field"
@@ -1740,16 +1736,15 @@ def test_two_names_for_one_requested_campaign_field_that_disagree_are_refused():
 
 
 def test_evaluate_refuses_precipitation_format_drop_on_this_instance():
-    """B03-R6, B10-R3: evaluate on this instance runs precipitation_temperature_format='constant' only, so 'drop'
+    """Evaluate on this instance runs precipitation_temperature_format='constant' only, so 'drop'
     refuses with field_not_on_this_instance."""
     with pytest.raises(tea._ScenarioInputError) as refused:
         tea._validated_flowsheet_switches({"precipitation_temperature_format": "drop"}, energy_case="C1")
     assert refused.value.error_code == "field_not_on_this_instance"
 
 
-# --- campaign discovery and the model's view of campaign rows. The sealed campaign's fingerprint was readable only
-# in the source: a lookup refused "requires campaign_fingerprint" and nothing said which one. And one stored row
-# reached the model whole (about 20 KB), so a single selling price cost 5,400 tokens.
+# --- campaign discovery and the model's view of campaign rows. A lookup refused for want of a campaign_fingerprint must say
+# which ones are registered, and a stored row (about 20 KB) must not reach the model whole.
 def _dispatch_campaign(name, **kwargs):
     with bind_tool_session(new_session()):
         return dispatch(name, **kwargs)
@@ -1856,7 +1851,7 @@ def test_a_cache_hit_still_points_at_the_campaign_that_holds_more_plants_of_that
 
 
 def _nonnull(prop):
-    """An optional argument's schema also admits null since Exploratory 4 (null means not given): its type is
+    """An optional argument's schema also admits null (null means not given): its type is
     [T, "null"] and an enum ends with None. Pins compare the non-null part."""
     if "enum" in prop and not isinstance(prop.get("type"), (str, list)):
         return prop

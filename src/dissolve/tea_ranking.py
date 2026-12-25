@@ -12,17 +12,13 @@ from .tea_campaigns import (  # noqa: F401 - tea.py and tests take the campaign 
     prepare_registered_campaign, project_campaign_basis_v1,
 )
 
-# --- landscape: rank_landscape source=process_rows: usable projection, landscape AND frontier.
-#
-# safety_standing is a carried axis: copy a legal status from the source row.
-# Do not filter usable on it. Default not_requested when nothing was bound.
-
 X_METRIC = "msp_usd_per_kg"
 Y_METRIC = "gwp_kg_co2e_per_kg"
 X_UNITS = "USD/kg"
 Y_UNITS = "kg CO2e/kg"
 X_DIRECTION = "min"
 Y_DIRECTION = "min"
+# safety_standing is carried, never filtered on: a row keeps its source's status, or "not_requested" when it has none.
 _SAFETY_STANDING_STATUSES = frozenset({
     "evaluated", "not_requested", "unavailable",
 })
@@ -100,7 +96,7 @@ def _lca_standing(comparison: Mapping[str, Any]) -> dict[str, Any] | None:
 def _public_twelve_from_process_row(
     row: Mapping[str, Any], comparison: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Executed D-8 twelve on a compact landscape point. Public solvent."""
+    """The twelve public design-point fields this row was run at, with the solvent under its public name."""
     normalized = dict(row.get("config_normalized_twelve") or {})
     public: dict[str, Any] = {}
     for internal, public_name in tea._DESIGN_POINT_PUBLIC_FIELDS:
@@ -303,7 +299,7 @@ def project_usable(
             skip_campaign_identity=skip_campaign_identity,
         )
         if reason is None:
-            # B05-R2: frontier flags and rank joins key on pair_id; two rows sharing one (LDPE|toluene|C1 at 80 and
+            # Frontier flags and rank joins key on pair_id; two rows sharing one (LDPE|toluene|C1 at 80 and
             # 120 C) must stay two points, so a repeated id gets a #n suffix in row order.
             pair_id = str(point.get("pair_id") or "")
             seen_ids[pair_id] += 1
@@ -639,7 +635,7 @@ def rank_handle_process_rows(
     extra_census: Mapping[str, Any] | None = None,
     sort_metric: str | None = None,
 ) -> dict[str, Any]:
-    """Rank tool-1 rows already in a handle. No JSONL, no BioSTEAM."""
+    """Rank evaluate, lookup or sensitivity rows held in a session. Reads no campaign file and starts no simulation."""
     converted = [
         economics_row_as_process_row(row, index=index)
         for index, row in enumerate(rows)
