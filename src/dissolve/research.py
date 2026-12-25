@@ -98,11 +98,10 @@ def _pypdf_bridge(path: Path, fallback_reason: str) -> dict[str, Any]:
         ) from error
 
 
-# --- rerank: Gated-hybrid top-20 rerank. Named cross-encoder or BLOCKED. No silent substitute.
+# --- rerank: the pinned cross-encoder scores the top of a hybrid ranking, or the search stops. No silent substitute.
 
 WINDOW = 20
 PAIR_RERANK_MODE = "bge_pair"
-MODES = frozenset({"off", PAIR_RERANK_MODE})
 PAIR_RERANKER_ID = "BAAI/bge-reranker-base"
 PAIR_RERANKER_REVISION = "2cfc18c9415c912f9d8155881c133215df768a70"
 PAIR_RERANKER_MODEL_TYPE = "xlm-roberta"
@@ -114,14 +113,6 @@ PAIR_INTEROP_THREADS = 1
 RRF_K = 60
 _ENV_BGE_RERANKER_DIR = "DISSOLVE_BGE_RERANKER_DIR"
 _ENV_PAIR_RERANK = "DISSOLVE_PAIR_RERANK"
-
-
-def pair_rerank_enabled() -> bool:
-    """False where the deployment serves BGE hybrid without the bge-reranker-base pass (DISSOLVE_PAIR_RERANK=off, as the
-    2 GB hosted image does). Measured 2026-09-28 in that image on one CPU: hybrid alone is 0.26 s and 0.8 GB per
-    search, and the reranker adds 14 s and 1.3 GB. The recall is then the BGE-base control's (202 raw, 193 served of
-    228) rather than BGE10's (205, 196)."""
-    return os.getenv(_ENV_PAIR_RERANK, "").strip().casefold() not in {"off", "0", "false", "no"}
 PAIR_RERANKER_FILE_SHA256 = {
     "config.json": "289adf7ada1eb6b4afa7589a48a032d45a076cf2e46dcdb3b4cabc33be14f708",
     "model.safetensors": "ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd",
@@ -131,31 +122,28 @@ PAIR_RERANKER_FILE_SHA256 = {
     "tokenizer_config.json": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
 }
 
-_PAIR_BACKEND: Any = None
-_PAIR_INTEROP_READY = False
+#: (tokenizer, model, torch, directory) of the reranker this process holds.
+_PAIR_BACKEND: tuple[Any, Any, Any, str] | None = None
+
+
+def pair_rerank_enabled() -> bool:
+    """False where the deployment serves BGE hybrid without the bge-reranker-base pass (DISSOLVE_PAIR_RERANK=off, as the
+    2 GB hosted image does). Measured 2026-09-28 in that image on one CPU: hybrid alone is 0.26 s and 0.8 GB per
+    search, and the reranker adds 14 s and 1.3 GB. The recall is then the BGE-base control's (202 raw, 193 served of
+    228) rather than BGE10's (205, 196)."""
+    return os.getenv(_ENV_PAIR_RERANK, "").strip().casefold() not in {"off", "0", "false", "no"}
 
 
 class RerankBlocked(RuntimeError):
-    """Named model could not be loaded. Never a bi-encoder fallback."""
+    """The pinned reranker could not be loaded, or gave no usable scores. Never a bi-encoder fallback."""
 
-    def __init__(self, message: str = "rerank_blocked") -> None:
-        super().__init__(message)
-        self.code = "rerank_blocked"
-
-
-def _pair_passage(chunk: Any) -> str:
-    return chunk_sparse_corpus(chunk)
+    def __init__(self) -> None:
+        super().__init__("rerank_blocked")
 
 
 def _hash_pair_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _pinned_reranker_snapshot() -> Path:
@@ -171,214 +159,87 @@ def _pair_dir() -> Path:
     Face snapshot at the pinned revision, downloaded on first use. Its files are hash-checked either way."""
     raw = os.getenv(_ENV_BGE_RERANKER_DIR)
     if raw is not None:
-        if not raw.strip():
-            raise RerankBlocked("rerank_blocked")
-        directory = Path(raw).expanduser()
+        directory = Path(raw).expanduser() if raw.strip() else None
     else:
         try:
             directory = _pinned_reranker_snapshot()
         except Exception as error:  # no hub client, offline without a cached snapshot, or a failed download
-            raise RerankBlocked("rerank_blocked") from error
-    if not directory.is_dir():
-        raise RerankBlocked("rerank_blocked")
+            raise RerankBlocked from error
+    if directory is None or not directory.is_dir():
+        raise RerankBlocked
     return directory
 
 
 def _verify_pair_artifacts(directory: Path) -> str:
-    identity = str(directory.resolve())
+    """The resolved path of ``directory``, once every file of the reranker there has its pinned hash."""
     for name, expected in PAIR_RERANKER_FILE_SHA256.items():
         path = directory / name
-        if not path.is_file():
-            raise RerankBlocked("rerank_blocked")
-        actual = _hash_pair_file(path)
-        if actual != expected:
-            raise RerankBlocked("rerank_blocked")
-    return identity
+        if not path.is_file() or _hash_pair_file(path) != expected:
+            raise RerankBlocked
+    return str(directory.resolve())
 
 
-def _drop_pair_backend() -> None:
-    global _PAIR_BACKEND
-    _PAIR_BACKEND = None
-
-
-def _cached_pair_backend(resolved: str):
-    if _PAIR_BACKEND is None:
-        return None
-    _tokenizer, _model, _torch_mod, model_id, revision, cached_resolved = _PAIR_BACKEND
-    if (
-        model_id == PAIR_RERANKER_ID
-        and revision == PAIR_RERANKER_REVISION
-        and cached_resolved == resolved
-    ):
-        return _PAIR_BACKEND
-    _drop_pair_backend()
-    return None
-
-
-def _configure_pair_threads(torch_mod: Any) -> None:
-    global _PAIR_INTEROP_READY
-    torch_mod.set_num_threads(PAIR_CPU_THREADS)
-    if _PAIR_INTEROP_READY:
-        current = int(torch_mod.get_num_interop_threads())
-        if current != PAIR_INTEROP_THREADS:
-            raise RerankBlocked("rerank_blocked")
-        return
+def _configure_pair_threads(torch: Any) -> None:
+    torch.set_num_threads(PAIR_CPU_THREADS)
     try:
-        torch_mod.set_num_interop_threads(PAIR_INTEROP_THREADS)
-    except RuntimeError as error:
-        current = int(torch_mod.get_num_interop_threads())
-        if current != PAIR_INTEROP_THREADS:
-            raise RerankBlocked("rerank_blocked") from error
-    current = int(torch_mod.get_num_interop_threads())
-    if current != PAIR_INTEROP_THREADS:
-        raise RerankBlocked("rerank_blocked")
-    _PAIR_INTEROP_READY = True
+        torch.set_num_interop_threads(PAIR_INTEROP_THREADS)
+    except RuntimeError:  # torch takes this setting once per process, and only before its first parallel work
+        pass
+    if torch.get_num_interop_threads() != PAIR_INTEROP_THREADS:
+        raise RerankBlocked
 
 
-def _cpu_value(value: Any) -> Any:
-    if hasattr(value, "to"):
-        return value.to("cpu")
-    return value
+def _load_pair_backend(directory: str) -> tuple[Any, Any, Any, str]:
+    try:
+        torch = importlib.import_module("torch")
+        transformers = importlib.import_module("transformers")
+        _configure_pair_threads(torch)
+        pinned = {"revision": PAIR_RERANKER_REVISION, "local_files_only": True}
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            directory, use_fast=True, truncation_side="right", **pinned)
+        model = transformers.AutoModelForSequenceClassification.from_pretrained(
+            directory, torch_dtype=torch.float32, **pinned)
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError, TypeError) as error:
+        raise RerankBlocked from error
+    if (model.config.model_type, model.config.num_labels) != (PAIR_RERANKER_MODEL_TYPE, PAIR_RERANKER_NUM_LABELS):
+        raise RerankBlocked
+    return tokenizer, model.to("cpu").float().eval(), torch, directory
 
 
-def _assert_pair_config(model: Any) -> None:
-    config = getattr(model, "config", None)
-    if config is None:
-        raise RerankBlocked("rerank_blocked")
-    if getattr(config, "model_type", None) != PAIR_RERANKER_MODEL_TYPE:
-        raise RerankBlocked("rerank_blocked")
-    if getattr(config, "num_labels", None) != PAIR_RERANKER_NUM_LABELS:
-        raise RerankBlocked("rerank_blocked")
-
-
-def _load_pair_reranker():
+def _pair_backend() -> tuple[Any, Any, Any, str]:
+    """The reranker, its files hash-checked when it is loaded and held until the directory changes or a load fails."""
     global _PAIR_BACKEND
+    held = _PAIR_BACKEND
     try:
         directory = _pair_dir()
+        if held is None or held[-1] != str(directory.resolve()):
+            held = _PAIR_BACKEND = None
+            held = _PAIR_BACKEND = _load_pair_backend(_verify_pair_artifacts(directory))
     except RerankBlocked:
-        _drop_pair_backend()
+        _PAIR_BACKEND = None
         raise
-    resolved = str(directory.resolve())
-    cached = _cached_pair_backend(resolved)
-    if cached is not None:
-        return cached
-    resolved = _verify_pair_artifacts(directory)
-    try:
-        torch_mod = importlib.import_module("torch")
-        transformers_mod = importlib.import_module("transformers")
-    except ImportError as error:
-        _drop_pair_backend()
-        raise RerankBlocked("rerank_blocked") from error
-    _configure_pair_threads(torch_mod)
-    tokenizer_cls = getattr(transformers_mod, "AutoTokenizer", None)
-    model_cls = getattr(transformers_mod, "AutoModelForSequenceClassification", None)
-    if tokenizer_cls is None or model_cls is None:
-        _drop_pair_backend()
-        raise RerankBlocked("rerank_blocked")
-    try:
-        tokenizer = tokenizer_cls.from_pretrained(
-            resolved,
-            revision=PAIR_RERANKER_REVISION,
-            local_files_only=True,
-            use_fast=True,
-            truncation_side="right",
-        )
-        model = model_cls.from_pretrained(
-            resolved,
-            revision=PAIR_RERANKER_REVISION,
-            local_files_only=True,
-            torch_dtype=torch_mod.float32,
-        )
-    except (OSError, ValueError, RuntimeError, TypeError) as error:
-        _drop_pair_backend()
-        raise RerankBlocked("rerank_blocked") from error
-    try:
-        _assert_pair_config(model)
-        model = _cpu_value(model)
-        if hasattr(model, "float"):
-            model = model.float()
-        if not hasattr(model, "eval"):
-            raise RerankBlocked("rerank_blocked")
-        model = model.eval()
-    except RerankBlocked:
-        _drop_pair_backend()
-        raise
-    _PAIR_BACKEND = (tokenizer, model, torch_mod, PAIR_RERANKER_ID, PAIR_RERANKER_REVISION, resolved)
-    return _PAIR_BACKEND
-
-
-def _logits_shape(logits: Any) -> tuple[int, ...]:
-    try:
-        return tuple(int(dim) for dim in logits.shape)
-    except (TypeError, ValueError, AttributeError) as error:
-        raise RerankBlocked("rerank_blocked") from error
-
-
-def _assert_pair_logits(logits: Any, batch_count: int, torch_mod: Any) -> None:
-    if logits is None:
-        raise RerankBlocked("rerank_blocked")
-    shape = _logits_shape(logits)
-    if shape != (batch_count, 1):
-        raise RerankBlocked("rerank_blocked")
-    dtype = getattr(logits, "dtype", None)
-    expected = getattr(torch_mod, "float32", None)
-    if expected is not None and dtype != expected:
-        raise RerankBlocked("rerank_blocked")
-
-
-def _logit_score(logits: Any, index: int) -> float:
-    try:
-        value = logits[index, 0]
-    except (TypeError, ValueError, IndexError, KeyError) as error:
-        raise RerankBlocked("rerank_blocked") from error
-    if hasattr(value, "item"):
-        value = value.item()
-    try:
-        score = float(value)
-    except (TypeError, ValueError, OverflowError) as error:
-        raise RerankBlocked("rerank_blocked") from error
-    if not math.isfinite(score):
-        raise RerankBlocked("rerank_blocked")
-    return score
-
-
-def _encode_pair_batch(tokenizer: Any, queries: list[str], passages: list[str]) -> Mapping[str, Any]:
-    encoded = tokenizer(
-        queries,
-        passages,
-        padding=True,
-        truncation="longest_first",
-        max_length=PAIR_MAX_LENGTH,
-        return_tensors="pt",
-    )
-    if hasattr(encoded, "items"):
-        payload = {key: _cpu_value(value) for key, value in encoded.items()}
-    elif isinstance(encoded, Mapping):
-        payload = {key: _cpu_value(value) for key, value in encoded.items()}
-    else:
-        raise RerankBlocked("rerank_blocked")
-    return payload
+    return held
 
 
 def _score_bge_pairs(query: str, passages: Sequence[str]) -> list[float]:
-    tokenizer, model, torch_mod, _model_id, _revision, _source = _load_pair_reranker()
-    query_text = str(query or "")
+    """The reranker's score of each passage for ``query``."""
+    tokenizer, model, torch, _directory = _pair_backend()
     scores: list[float] = []
-    with torch_mod.inference_mode():
+    with torch.inference_mode():
         for start in range(0, len(passages), PAIR_BATCH_SIZE):
-            batch = [str(passage or "") for passage in passages[start:start + PAIR_BATCH_SIZE]]
-            queries = [query_text] * len(batch)
-            payload = _encode_pair_batch(tokenizer, queries, batch)
+            batch = list(passages[start:start + PAIR_BATCH_SIZE])
+            encoded = tokenizer([query] * len(batch), batch, padding=True, truncation="longest_first",
+                                max_length=PAIR_MAX_LENGTH, return_tensors="pt")
             try:
-                outputs = model(**payload)
-            except (TypeError, ValueError, RuntimeError) as error:
-                raise RerankBlocked("rerank_blocked") from error
-            logits = getattr(outputs, "logits", None)
-            _assert_pair_logits(logits, len(batch), torch_mod)
-            for index in range(len(batch)):
-                scores.append(_logit_score(logits, index))
-    if len(scores) != len(passages):
-        raise RerankBlocked("rerank_blocked")
+                logits = model(**encoded).logits
+                usable = tuple(logits.shape) == (len(batch), 1) and logits.dtype == torch.float32
+            except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+                raise RerankBlocked from error
+            if not usable:
+                raise RerankBlocked
+            scores += [float(logits[row, 0].item()) for row in range(len(batch))]
+    if not all(map(math.isfinite, scores)):
+        raise RerankBlocked
     return scores
 
 
@@ -420,32 +281,23 @@ def fuse_rrf60(
     return fused
 
 
-def _normalize_mode(rerank_mode: str) -> str:
-    mode = str(rerank_mode or "off").strip().casefold()
-    if mode in {"", "off", "none", "identity"}:
-        return "off"
-    if mode not in MODES:
-        raise ValueError("unknown_rerank_mode")
-    return mode
-
-
 def reorder_window(
     query: str,
     ranked: list[tuple[Any, ...]],
     rerank_mode: str = "off",
 ) -> list[tuple[Any, ...]]:
-    """Reorder ranked[:20] with the pinned bge-reranker-base pair scores. Identity when off."""
-    mode = _normalize_mode(rerank_mode)
-    window = list(ranked[:WINDOW])
-    if mode == "off" or not window:
+    """``ranked`` with its first WINDOW candidates in the order of the reranker's scores, each carrying its score.
+    Unchanged when the reranker is off."""
+    if rerank_mode not in ("off", PAIR_RERANK_MODE):
+        raise ValueError("unknown_rerank_mode")
+    if rerank_mode == "off" or not ranked:
         return ranked
+    window = ranked[:WINDOW]
     _unique_ids(window)
-    scores = _score_bge_pairs(query, [_pair_passage(item[4]) for item in window])
-    if len(scores) != len(window):
-        raise RerankBlocked("rerank_blocked")
-    order = sorted(range(len(window)), key=lambda i: (-float(scores[i]), i))
-    reordered = [(float(scores[i]), *window[i][1:6]) for i in order]
-    return reordered + list(ranked[WINDOW:])
+    scores = _score_bge_pairs(query, [chunk_sparse_corpus(item[4]) for item in window])
+    reordered = [(score, *item[1:]) for score, item in zip(scores, window)]
+    reordered.sort(key=lambda item: -item[0])  # equal scores keep the order they came in
+    return reordered + ranked[WINDOW:]
 
 
 _INDEX_SCHEMA = "dissolve.literature-index.v1"
@@ -3045,7 +2897,7 @@ def _rank_candidate_tuples(
             before = list(ranked[:window_n])
             ranked = reorder_window(query, ranked, rerank_mode)
             pair_logits: dict[str, float] = {}
-            if str(rerank_mode or "off").strip().casefold() == PAIR_RERANK_MODE:
+            if rerank_mode == PAIR_RERANK_MODE:
                 #: reorder_window carries each pair score in slot 0 until RRF60 replaces it with the fused score.
                 pair_logits = {str(item[4]["chunk_id"]): float(item[0]) for item in ranked[:window_n]}
                 ranked = fuse_rrf60(before, list(ranked[:window_n])) + list(ranked[window_n:])

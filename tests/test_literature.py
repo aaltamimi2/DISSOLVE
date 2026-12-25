@@ -2651,7 +2651,6 @@ class PairBackend:
 
 def _reset_pair_state():
     research._PAIR_BACKEND = None
-    research._PAIR_INTEROP_READY = False
 
 
 def _touch_pair_dir(path: Path) -> Path:
