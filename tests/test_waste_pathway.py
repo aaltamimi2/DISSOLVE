@@ -272,14 +272,6 @@ def test_an_unknown_objective_is_refused_by_name(monkeypatch):
         _call(monkeypatch, _stub_table(), objective="cheapest")
 
 
-def test_the_tool_traces_a_pareto_front(monkeypatch):
-    out = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")
-    data = out["data"]
-    assert data["success"] is True and data["analysis_type"] == "waste_pathway_pareto"
-    emissions = [p["emissions_t_co2e_per_yr"] for p in data["frontier_points"]]
-    assert emissions == sorted(emissions) and data["epsilon_sweep_agrees_with_enumeration"] is True
-
-
 @pytest.mark.parametrize("kwargs, fragment", [
     ({"feed_mass_fractions": {"LDPE": 0.7, "PET": 0.1}}, "sum to 1"),
     ({"feed_mass_fractions": {"unobtainium": 1.0}}, "not in the thermodynamic grid"),
@@ -930,9 +922,9 @@ def test_the_system_prompt_tells_the_agent_to_point_to_the_plot_script():
     assert "do not claim a plot" in agent.SYSTEM_PROMPT
 
 
-def test_no_plot_is_drawn_unless_asked(monkeypatch):
+def test_no_plot_or_summary_is_drawn_unless_asked(monkeypatch):
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")["data"]
-    assert "figure_file" not in data and data["figure_data_file"]
+    assert not {"figure_file", "summary_figure_file"} & set(data) and data["figure_data_file"]
 
 
 def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(monkeypatch, figure_python):
@@ -950,11 +942,12 @@ def test_draw_plot_also_works_for_a_single_objective_answer(monkeypatch, figure_
     assert data["success"] is True and data["figure_file"] and data["selected"]
 
 
-def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_plot(monkeypatch):
+def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_figure(monkeypatch):
     patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
-    data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
+    data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True, draw_summary=True)["data"]
     assert data["success"] is True and data["figure_file"] is None and "matplotlib" in data["figure_note"]
-    assert "figure_opened" not in data
+    assert data["summary_figure_file"] is None and "matplotlib" in data["summary_figure_note"]
+    assert not {"figure_opened", "summary_figure_opened"} & set(data)
 
 
 def test_a_drawing_failure_never_fails_the_optimization(monkeypatch):
@@ -1043,11 +1036,6 @@ def test_a_reused_wash_is_counted_as_reused_not_as_simulated(monkeypatch):
     assert sims["live_simulations"] == 1  # the repeat call must not understate the simulations behind the answer
 
 
-def test_no_summary_is_drawn_unless_asked(monkeypatch):
-    plain = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")["data"]
-    assert "summary_figure_file" not in plain
-
-
 def test_draw_summary_writes_only_the_figure_that_was_asked_for(monkeypatch, figure_python):
     from pathlib import Path
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_summary=True)["data"]
@@ -1056,12 +1044,6 @@ def test_draw_summary_writes_only_the_figure_that_was_asked_for(monkeypatch, fig
     assert "figure_file" not in data  # the fronts were not asked for
     both = _call(monkeypatch, _stub_table(), objective="max_profit", draw_plot=True, draw_summary=True)["data"]
     assert both["figure_file"] and both["summary_figure_file"] and both["figure_file"] != both["summary_figure_file"]
-
-
-def test_without_matplotlib_the_summary_says_so_and_claims_no_figure(monkeypatch):
-    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
-    data = _call(monkeypatch, _stub_table(), draw_summary=True)["data"]
-    assert data["success"] is True and data["summary_figure_file"] is None and "matplotlib" in data["summary_figure_note"]
 
 
 def test_the_agent_is_told_to_answer_what_was_done_from_the_work_summary():

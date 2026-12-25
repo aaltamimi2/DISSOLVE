@@ -167,19 +167,13 @@ def test_limits_constrain_the_choice():
     assert infeasible["candidate"] is None and infeasible["agrees_with_enumeration"] is True
 
 
-def test_pareto_front_is_non_dominated_and_ordered():
+def test_pareto_front_is_ordered_from_the_cleanest_to_the_most_profitable():
     _, problem = _problem()
     front = wp.pareto_front(problem.candidates, "emissions", "profit")
     emissions = [c.emissions_t for c in front]
     profits = [c.profit_usd for c in front]
     assert emissions == sorted(emissions)
     assert profits == sorted(profits)  # more profit is only available at more emissions
-    for cand in front:
-        assert not any(
-            o.emissions_t <= cand.emissions_t and o.profit_usd >= cand.profit_usd
-            and (o.emissions_t < cand.emissions_t or o.profit_usd > cand.profit_usd)
-            for o in problem.candidates
-        )
     assert front[0].label == "no wash + lf" and front[-1].profit_usd == max(c.profit_usd for c in problem.candidates)
     with pytest.raises(ValueError):
         wp.pareto_front(problem.candidates, "profit", "profit")

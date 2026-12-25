@@ -22,7 +22,6 @@ from dissolve.agent import (
     source_basis_for,
     tool_schemas,
 )
-from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session, store_handle
 import standin_tea
 import tea_helpers
@@ -52,11 +51,13 @@ def _count_jsonl(monkeypatch):
     return reads
 
 
-def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_path, session):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
+def _campaign_lookup(**asked) -> dict:
+    return ask("lookup", lookup_filter={"source": "campaign", "campaign_fingerprint": CANONICAL, **asked})
+
+
+def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, session):
     reads = _count_jsonl(monkeypatch)
-    lookup = data_of(tea.lookup_admitted_process_records(source="campaign", campaign_fingerprint=CANONICAL))
+    lookup = _campaign_lookup()
     assert lookup.get("success") is True
     assert len(lookup["comparison_rows"]) == 462
     handle = store_rows(session, lookup)
@@ -73,41 +74,29 @@ def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_p
     assert len(tea._records()) == 24
 
 
-def test_campaign_handle_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path, session):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
+@pytest.mark.parametrize("by_handle", [False, True])
+@pytest.mark.parametrize("asked, fields, first_values", [
+    ({"process_config": {"burn_leftover_plastic": True}}, ["burn_leftover_plastic"], (False, True)),
+    ({"process_config": {"target_mass_percent": 60.0, "processing_capacity_mt_per_yr": 15_000.0}, "energy_cases": ["C2"]},
+     ["target_mass_percent", "processing_capacity_mt_per_yr", "energy_case"], (55.0, 60.0)),
+])
+def test_a_ranking_on_another_basis_than_the_campaign_ran_is_refused(
+        monkeypatch, session, by_handle, asked, fields, first_values):
     reads = _count_jsonl(monkeypatch)
-    lookup = data_of(tea.lookup_admitted_process_records(source="campaign", campaign_fingerprint=CANONICAL))
-    handle = store_rows(session, lookup)
-    burned = data_of(tea.rank_landscape(handle=handle, process_config={"burn_leftover_plastic": True}))
-    shifted = data_of(
-        tea.rank_landscape(
-            handle=handle,
-            process_config={"target_mass_percent": 60.0, "processing_capacity_mt_per_yr": 15_000.0},
-            energy_cases=["C2"],
-        )
-    )
-    assert burned["error_code"] == "campaign_basis_mismatch"
-    assert burned["mismatches"][0]["field"] == "burn_leftover_plastic"
-    assert burned["mismatches"][0]["campaign_value"] is False
-    assert burned["mismatches"][0]["requested_value"] is True
-    assert "landscape_points" not in burned
-    assert "grouped_fronts" not in burned
-    assert shifted["error_code"] == "campaign_basis_mismatch"
-    fields = [row["field"] for row in shifted["mismatches"]]
-    assert fields == ["target_mass_percent", "processing_capacity_mt_per_yr", "energy_case"]
-    assert shifted["live_rerun_quote"]["n_pairs"] == 462
-    assert "landscape_points" not in shifted
+    source = {"handle": store_rows(session, _campaign_lookup())} if by_handle else {"campaign_fingerprint": CANONICAL}
+    refused = _rank(**source, **asked)
+    assert refused["error_code"] == "campaign_basis_mismatch"
+    assert [row["field"] for row in refused["mismatches"]] == fields
+    first = refused["mismatches"][0]
+    assert (first["campaign_value"], first["requested_value"]) == first_values
+    assert refused["live_rerun_quote"]["n_pairs"] == 462
+    assert not {"landscape_points", "frontier_points", "grouped_fronts"} & set(refused)
     assert reads["load_filtered_rows"] == 0
 
 
-def test_ldpe_campaign_lookup_handle_is_one_polymer_front(monkeypatch, tmp_path, session):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
+def test_ldpe_campaign_lookup_handle_is_one_polymer_front(monkeypatch, session):
     reads = _count_jsonl(monkeypatch)
-    lookup = data_of(
-        tea.lookup_admitted_process_records(source="campaign", campaign_fingerprint=CANONICAL, target_polymer="LDPE")
-    )
+    lookup = _campaign_lookup(target_polymer="LDPE")
     handle = store_rows(session, lookup)
     payload = data_of(tea.rank_landscape(handle=handle))
     assert lookup["matching_row_count"] == 60
@@ -120,12 +109,8 @@ def test_ldpe_campaign_lookup_handle_is_one_polymer_front(monkeypatch, tmp_path,
     assert reads["load_filtered_rows"] == 0
 
 
-def test_disagreeing_fingerprint_on_campaign_handle_mismatches(monkeypatch, tmp_path, session):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
-    lookup = data_of(
-        tea.lookup_admitted_process_records(source="campaign", campaign_fingerprint=CANONICAL, target_polymer="LDPE")
-    )
+def test_disagreeing_fingerprint_on_campaign_handle_mismatches(session):
+    lookup = _campaign_lookup(target_polymer="LDPE")
     handle = store_rows(session, lookup)
     payload = data_of(tea.rank_landscape(handle=handle, campaign_fingerprint="ff" * 32))
     assert payload["error_code"] == "campaign_fingerprint_mismatch"
@@ -175,9 +160,7 @@ def test_campaign_lookup_basis_is_not_cache_exact():
     assert "not tea_cache_exact" in SYSTEM_PROMPT
 
 
-def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, tmp_path, session):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
+def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, session):
     reads = _count_jsonl(monkeypatch)
     lookup = dispatch(
         "evaluate_process", mode="lookup", lookup_filter={"source": "campaign", "campaign_fingerprint": CANONICAL}
@@ -202,17 +185,17 @@ def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, tmp_path, session)
 
 
 # --- A rank_landscape handle can be a tornado inherit source. Not a live child.
-def _normalized(record: dict, **overrides) -> dict:
-    cfg = dict(record["config"])
-    cfg.update(overrides)
-    return {key: cfg[key] for key in tea._CONFIG_FIELDS}
+def _ran(record: dict, **changes) -> dict:
+    """The plant a campaign row ran, as the row stores it."""
+    return {"config_normalized_twelve": {**{key: record["config"][key] for key in tea._CONFIG_FIELDS}, **changes}}
 
 
-def _success_row(
-    canonical, pair_id, polymer, solvent, msp, gwp, *, normalized=None,
-):
-    row = {
-        "campaign_fingerprint": canonical,
+def _ranked_handle(session, ranked: dict) -> str:
+    return store_handle(session, tool="rank_landscape", source_basis="campaign_process_rows", data=ranked)
+
+
+def _success_row(pair_id, polymer, solvent, msp, gwp, **more):
+    return {
         "outcome": "success",
         "error_type": None,
         "pair_id": pair_id,
@@ -220,86 +203,84 @@ def _success_row(
         "solvent_public_identity": solvent,
         "standing": {
             "can_cite_as_validated_process": False,
-            "process_parameter_status": {
-                "msp_usd_per_kg": "provisional_live_process_parameters",
-            },
+            "process_parameter_status": {"msp_usd_per_kg": "provisional_live_process_parameters"},
         },
         "comparison_row": {
             "msp_usd_per_kg": msp,
             "gwp_kg_co2e_per_kg": gwp,
-            "lca_coverage": {
-                "status": "partial",
-                "lca_metrics_status": "partial",
+            "lca_coverage": {"status": "partial", "lca_metrics_status": "partial"},
+        },
+        **more,
+    }
+
+
+def _fail_row(pair_id, polymer, error_type):
+    return {
+        "outcome": "failure",
+        "error_type": error_type,
+        "pair_id": pair_id,
+        "polymer": polymer,
+        "solvent_public_identity": "Toluene",
+        "standing": {},
+        "comparison_row": {"msp_usd_per_kg": None, "gwp_kg_co2e_per_kg": None},
+    }
+
+
+_RUN_DEFINITION = {
+    "schema": tea_campaigns.CAMPAIGN_DEFINITION_SCHEMA_V2,
+    "fixed_fields": {
+        "target_plastic_percent": 55.0,
+        "processing_capacity": 20_000.0,
+        "energy_case": "C1",
+        "precipitation_temperature_c": 35.0,
+        "solvent_loss_pct": 0.01,
+        "feedstock_distance_km": 0.0,
+        "dissolution_capacity": 3.0,
+        "labor_cost": 120_000.0,
+    },
+    "setpoint_rule": {"dissolution_temperature_c": "lowest stored grid node"},
+    "pair_definitions": [{"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}}],
+    "runtime_engine_versions": {"python": "3.12.0"},
+}
+
+
+@pytest.fixture
+def campaign_of(monkeypatch, tmp_path):
+    """Seal a campaign of these rows and register it; gives its fingerprint."""
+    def register(*rows) -> str:
+        root = tmp_path / "mini_campaign"
+        root.mkdir()
+        canonical = tea_campaigns.canonical_json_digest(_RUN_DEFINITION)
+        run_path, rows_path, manifest_path = (
+            root / name for name in ("run_definition.json", "process_rows.jsonl", "manifest.json"))
+        run_path.write_text(json.dumps(_RUN_DEFINITION), encoding="utf-8")
+        rows_path.write_text(
+            "".join(json.dumps({**row, "campaign_fingerprint": canonical}) + "\n" for row in rows), encoding="utf-8")
+        (root / "results.jsonl").write_text("{}\n", encoding="utf-8")
+        manifest_path.write_text(json.dumps({
+            "campaign_fingerprint": canonical,
+            "append_log_fingerprint": "cc" * 32,
+            "complete": True,
+            "counts": {"attempted": len(rows)},
+            "census": {"pair_count": 1},
+            "aggregate_pair_wall_seconds": 10.0,
+            "artifact_sha256": {
+                "run_definition_json": hashlib.sha256(run_path.read_bytes()).hexdigest(),
+                "process_rows_jsonl": hashlib.sha256(rows_path.read_bytes()).hexdigest(),
             },
-        },
-    }
-    if normalized is not None:
-        row["config_normalized_twelve"] = dict(normalized)
-    return row
+        }, sort_keys=True), encoding="utf-8")
+        entry = {
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+            "append_log_aliases": [],
+        }
+        monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(write_registry(tmp_path, {canonical: entry})))
+        return canonical
+
+    return register
 
 
-def _minimal_definition(**overrides):
-    definition = {
-        "schema": tea_campaigns.CAMPAIGN_DEFINITION_SCHEMA_V2,
-        "fixed_fields": {
-            "target_plastic_percent": 55.0,
-            "processing_capacity": 20_000.0,
-            "energy_case": "C1",
-            "precipitation_temperature_c": 35.0,
-            "solvent_loss_pct": 0.01,
-            "feedstock_distance_km": 0.0,
-            "dissolution_capacity": 3.0,
-            "labor_cost": 120_000.0,
-        },
-        "setpoint_rule": {
-            "dissolution_temperature_c": "lowest stored grid node",
-        },
-        "pair_definitions": [
-            {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
-        ],
-        "runtime_engine_versions": {"python": "3.12.0"},
-    }
-    definition.update(overrides)
-    return definition
-
-
-def _mini(tmp_path, rows, definition=None):
-    root = tmp_path / "mini_campaign"
-    root.mkdir()
-    run_definition = definition if definition is not None else _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(run_definition)
-    run_path = root / "run_definition.json"
-    run_path.write_text(json.dumps(run_definition), encoding="utf-8")
-    rows_path = root / "process_rows.jsonl"
-    rows_path.write_text(
-        "".join(json.dumps(row) + "\n" for row in rows),
-        encoding="utf-8",
-    )
-    (root / "results.jsonl").write_text("{}\n", encoding="utf-8")
-    manifest = {
-        "campaign_fingerprint": canonical,
-        "append_log_fingerprint": "cc" * 32,
-        "complete": True,
-        "counts": {"attempted": len(rows)},
-        "census": {"pair_count": len(run_definition["pair_definitions"])},
-        "aggregate_pair_wall_seconds": 10.0,
-        "artifact_sha256": {
-            "run_definition_json": hashlib.sha256(run_path.read_bytes()).hexdigest(),
-            "process_rows_jsonl": hashlib.sha256(rows_path.read_bytes()).hexdigest(),
-        },
-    }
-    manifest_path = root / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-    entry = {
-        "manifest_path": str(manifest_path),
-        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
-        "append_log_aliases": [],
-    }
-    return canonical, entry
-
-
-def _rank(monkeypatch, registry_path: Path, **kwargs):
-    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry_path))
+def _rank(**kwargs):
     return data_of(tea.rank_landscape(**kwargs))
 
 
@@ -312,7 +293,7 @@ def test_compact_point_carries_the_executed_twelve():
         "solvent_public_identity": "Dodecane",
         "campaign_fingerprint": "ab" * 32,
         "outcome": "success",
-        "config_normalized_twelve": _normalized(record),
+        **_ran(record),
         "standing": {"process_parameter_status": {"msp_usd_per_kg": "x"}},
         "comparison_row": {
             "msp_usd_per_kg": 1.0,
@@ -328,269 +309,65 @@ def test_compact_point_carries_the_executed_twelve():
     assert "engine_envelope" not in point
 
 
-def test_rank_points_without_normalized_twelve_are_not_an_inherit_source(monkeypatch, tmp_path, session):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(
-        tmp_path,
-        [
-            _success_row(canonical, "a", "LDPE", "Toluene", 1.0, 0.4),
-            _success_row(canonical, "b", "LDPE", "Xylene", 2.0, 0.8),
-        ],
-        definition=definition,
-    )
-    registry = write_registry(tmp_path, {canonical: entry})
-    ranked = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    handle = store_handle(session, tool="rank_landscape", source_basis="campaign_process_rows", data=ranked)
-    payload = data_of(tea.analyze_tea_sensitivity(parameter="solvent_price", handle=handle, row_id=1))
-    assert payload.get("error_code") == "not_economics_handle"
+def test_rank_points_without_normalized_twelve_are_not_an_inherit_source(session, campaign_of):
+    ranked = _rank(campaign_fingerprint=campaign_of(
+        _success_row("a", "LDPE", "Toluene", 1.0, 0.4), _success_row("b", "LDPE", "Xylene", 2.0, 0.8)))
+    payload = ask("sensitivity", parameter="solvent_price", handle=_ranked_handle(session, ranked), row_id=1)
+    assert payload["error_code"] == "not_economics_handle"
 
 
-def test_tornado_inherits_from_a_ranked_cache_identity(monkeypatch, tmp_path, session):
+def test_tornado_inherits_from_a_ranked_cache_identity(session, campaign_of):
     record = stored_plant()
-    cfg = record["config"]
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(
-        tmp_path,
-        [
-            _success_row(
-                canonical, "cache-hit", cfg["target_plastic"], "Dodecane", 1.0, 0.4, normalized=_normalized(record)
-            ),
-            _success_row(
-                canonical,
-                "other",
-                cfg["target_plastic"],
-                "Xylene",
-                2.0,
-                0.8,
-                normalized=_normalized(record, solvent="Xylene"),
-            ),
-        ],
-        definition=definition,
-    )
-    registry = write_registry(tmp_path, {canonical: entry})
-    ranked = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    assert ranked.get("success") is True
+    ranked = _rank(campaign_fingerprint=campaign_of(
+        _success_row("cache-hit", "LDPE", "Dodecane", 1.0, 0.4, **_ran(record)),
+        _success_row("other", "LDPE", "Xylene", 2.0, 0.8, **_ran(record, solvent="Xylene")),
+    ))
     point = next(item for item in ranked["landscape_points"] if item["pair_id"] == "cache-hit")
-    for name in tea._PUBLIC_REQUIRED_FIELDS:
-        assert point[name] is not None
-    handle = store_handle(session, tool="rank_landscape", source_basis="campaign_process_rows", data=ranked)
-    missing = data_of(tea.analyze_tea_sensitivity(parameter="solvent_price", handle=handle, analysis_mode="tornado"))
-    tornado = data_of(
-        tea.analyze_tea_sensitivity(
-            parameter="solvent_price", handle=handle, row_id="cache-hit", analysis_mode="tornado"
-        )
-    )
-    assert missing.get("error_code") == "ambiguous_handle_row"
-    assert tornado.get("success") is True
-    origin = tornado["field_origin"]
-    for name in tea._PUBLIC_REQUIRED_FIELDS:
-        assert origin[name] == "inherited"
-    assert tornado["polymer"] == cfg["target_plastic"]
-    prices = {float(row["value"]) for row in tornado["sensitivity_rows"]}
-    assert float(cfg["solvent_price"]) in prices
-    assert len(prices) >= 2
+    assert None not in [point[name] for name in tea._PUBLIC_REQUIRED_FIELDS]
+    asked = {"parameter": "solvent_price", "handle": _ranked_handle(session, ranked), "analysis_mode": "tornado"}
+    assert ask("sensitivity", **asked)["error_code"] == "ambiguous_handle_row"
+    tornado = ask("sensitivity", **asked, row_id="cache-hit")
+    assert (tornado["success"], tornado["polymer"]) == (True, "LDPE")
+    assert {tornado["field_origin"][name] for name in tea._PUBLIC_REQUIRED_FIELDS} == {"inherited"}
+    prices = {row["value"] for row in tornado["sensitivity_rows"]}
+    assert record["config"]["solvent_price"] in prices and len(prices) >= 2
 
 
-def test_grouped_fronts_flatten_for_inherit(monkeypatch, tmp_path, session):
+def test_grouped_fronts_flatten_for_inherit(session, campaign_of):
     record = stored_plant()
-    cfg = record["config"]
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(
-        tmp_path,
-        [
-            _success_row(canonical, "cache-hit", "LDPE", "Dodecane", 1.0, 0.4, normalized=_normalized(record)),
-            _success_row(
-                canonical, "ldpe-b", "LDPE", "Xylene", 2.0, 0.8, normalized=_normalized(record, solvent="Xylene")
-            ),
-            _success_row(
-                canonical,
-                "hdpe-a",
-                "HDPE",
-                "Dodecane",
-                1.1,
-                0.5,
-                normalized=_normalized(record, target_plastic="HDPE"),
-            ),
-            _success_row(
-                canonical,
-                "hdpe-b",
-                "HDPE",
-                "Xylene",
-                2.1,
-                0.9,
-                normalized=_normalized(record, target_plastic="HDPE", solvent="Xylene"),
-            ),
-        ],
-        definition=definition,
-    )
-    registry = write_registry(tmp_path, {canonical: entry})
-    ranked = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    assert "grouped_fronts" in ranked
-    assert "landscape_points" not in ranked
-    handle = store_handle(session, tool="rank_landscape", source_basis="campaign_process_rows", data=ranked)
-    missing = data_of(tea.analyze_tea_sensitivity(parameter="solvent_price", handle=handle))
-    tornado = data_of(
-        tea.analyze_tea_sensitivity(
-            parameter="solvent_price", handle=handle, row_id="cache-hit", analysis_mode="tornado"
-        )
-    )
-    assert missing.get("error_code") == "ambiguous_handle_row"
-    assert missing.get("n_rows") == 4
-    assert tornado.get("success") is True
+    ranked = _rank(campaign_fingerprint=campaign_of(
+        _success_row("cache-hit", "LDPE", "Dodecane", 1.0, 0.4, **_ran(record)),
+        _success_row("ldpe-b", "LDPE", "Xylene", 2.0, 0.8, **_ran(record, solvent="Xylene")),
+        _success_row("hdpe-a", "HDPE", "Dodecane", 1.1, 0.5, **_ran(record, target_plastic="HDPE")),
+        _success_row("hdpe-b", "HDPE", "Xylene", 2.1, 0.9, **_ran(record, target_plastic="HDPE", solvent="Xylene")),
+    ))
+    assert "grouped_fronts" in ranked and "landscape_points" not in ranked
+    asked = {"parameter": "solvent_price", "handle": _ranked_handle(session, ranked), "analysis_mode": "tornado"}
+    missing = ask("sensitivity", **asked)
+    assert (missing["error_code"], missing["n_rows"]) == ("ambiguous_handle_row", 4)
+    tornado = ask("sensitivity", **asked, row_id="cache-hit")
+    assert (tornado["success"], tornado["polymer"]) == (True, "LDPE")
     assert tornado["field_origin"]["target_polymer"] == "inherited"
-    assert tornado["polymer"] == "LDPE"
 
 
 # --- rank_landscape over campaign process_rows: usable projection, not a leftover-to-CHP ranking.
-def _success_row_rank_landscape(canonical, pair_id, polymer, solvent, msp, gwp):
-    return {
-        "campaign_fingerprint": canonical,
-        "outcome": "success",
-        "error_type": None,
-        "pair_id": pair_id,
-        "polymer": polymer,
-        "solvent_public_identity": solvent,
-        "standing": {
-            "can_cite_as_validated_process": False,
-            "process_parameter_status": {
-                "msp_usd_per_kg": "provisional_live_process_parameters",
-            },
-        },
-        "comparison_row": {
-            "msp_usd_per_kg": msp,
-            "gwp_kg_co2e_per_kg": gwp,
-            "lca_coverage": {
-                "status": "partial",
-                "lca_metrics_status": "partial",
-            },
-        },
-    }
+_EVALUATED = {"status": "evaluated", "safety_profile": {"ghs_signal_word": "Danger"}}
 
 
-def _fail_row(canonical, pair_id, polymer, error_type):
-    return {
-        "campaign_fingerprint": canonical,
-        "outcome": "failure",
-        "error_type": error_type,
-        "pair_id": pair_id,
-        "polymer": polymer,
-        "solvent_public_identity": "Toluene",
-        "standing": {},
-        "comparison_row": {
-            "msp_usd_per_kg": None,
-            "gwp_kg_co2e_per_kg": None,
-        },
-    }
-
-
-def test_missing_fingerprint_is_first(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(monkeypatch, registry)
-    assert data["success"] is False
-    assert data["error_code"] == "missing_campaign_fingerprint"
-
-
-def test_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(
-        monkeypatch, registry, campaign_fingerprint=CANONICAL, process_config={"burn_leftover_plastic": True}
-    )
-    assert data["error_code"] == "campaign_basis_mismatch"
-    assert data["mismatches"][0]["field"] == "burn_leftover_plastic"
-    assert "landscape_points" not in data
-    assert "frontier_points" not in data
-
-
-def test_sixty_fifteen_c2_is_not_a_ranking(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(
-        monkeypatch,
-        registry,
-        campaign_fingerprint=CANONICAL,
-        process_config={"target_mass_percent": 60.0, "processing_capacity_mt_per_yr": 15_000.0},
-        energy_cases=["C2"],
-    )
-    assert data["error_code"] == "campaign_basis_mismatch"
-    fields = [row["field"] for row in data["mismatches"]]
-    assert fields == ["target_mass_percent", "processing_capacity_mt_per_yr", "energy_case"]
-    assert "landscape_points" not in data
-
-
-def test_exclude_safety_fail_is_unknown_extra(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL, exclude_safety_fail=True)
-    assert data["error_code"] == "unknown_process_field"
-    assert data["extra_keys"] == ["exclude_safety_fail"]
-
-
-def test_evaluated_safety_standing_is_carried_not_filtered(monkeypatch, tmp_path):
-    definition = _minimal_definition(
-        pair_definitions=[
-            {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
-            {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
-        ]
-    )
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    toluene = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
-    toluene["safety_standing"] = {"status": "evaluated", "safety_profile": {"ghs_signal_word": "Danger"}}
-    xylene = _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
-    canonical, entry = _mini(tmp_path, [toluene, xylene], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    assert data["success"] is True
-    assert data["n_usable"] == 2
-    assert data["n_landscape_points"] == 2
+@pytest.mark.parametrize("recorded, carried", [
+    (_EVALUATED, _EVALUATED),
+    ({"status": "unavailable"}, {"status": "unavailable"}),
+    ({"status": "fail", "excluded": True}, {"status": "not_requested"}),  # not a status of the campaign file
+])
+def test_safety_standing_is_carried_never_a_filter(campaign_of, recorded, carried):
+    data = _rank(campaign_fingerprint=campaign_of(
+        _success_row("p1", "LDPE", "Toluene", 1.0, 0.4, safety_standing=recorded),
+        _success_row("p2", "LDPE", "Xylene", 2.0, 0.8),
+    ))
+    assert (data["n_usable"], data["n_landscape_points"], data["excluded_count"]) == (2, 2, 0)
     assert data["safety_standing_policy"] == "carried_not_filtered"
-    by_id = {point["pair_id"]: point for point in data["landscape_points"]}
-    assert by_id["p1"]["safety_standing"]["status"] == "evaluated"
-    assert by_id["p1"]["safety_standing"]["safety_profile"] == {"ghs_signal_word": "Danger"}
-    assert by_id["p2"]["safety_standing"] == {"status": "not_requested"}
-    assert by_id["p1"]["safety_standing"] != by_id["p2"]["safety_standing"]
-    assert data.get("excluded_count") == 0
-    assert "GSK-fail" not in (data.get("excluded_by_error_type") or {})
-
-
-def test_unavailable_safety_standing_is_carried(monkeypatch, tmp_path):
-    definition = _minimal_definition(pair_definitions=[
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
-    ])
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    missing = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
-    missing["safety_standing"] = {"status": "unavailable"}
-    sibling = _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
-    canonical, entry = _mini(
-        tmp_path, [missing, sibling], definition=definition,
-    )
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    by_id = {point["pair_id"]: point for point in data["landscape_points"]}
-    assert by_id["p1"]["safety_standing"] == {"status": "unavailable"}
-    assert by_id["p2"]["safety_standing"]["status"] == "not_requested"
-    assert data["n_usable"] == 2
-
-
-def test_illegal_safety_status_is_not_copied(monkeypatch, tmp_path):
-    definition = _minimal_definition(pair_definitions=[
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
-    ])
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    bad = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
-    bad["safety_standing"] = {"status": "fail", "excluded": True}
-    sibling = _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
-    canonical, entry = _mini(
-        tmp_path, [bad, sibling], definition=definition,
-    )
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    by_id = {point["pair_id"]: point for point in data["landscape_points"]}
-    assert by_id["p1"]["safety_standing"] == {"status": "not_requested"}
-    assert "excluded" not in by_id["p1"]["safety_standing"]
-    assert data["n_usable"] == 2
+    assert {point["pair_id"]: point["safety_standing"] for point in data["landscape_points"]} == {
+        "p1": carried, "p2": {"status": "not_requested"}}
 
 
 def test_rank_landscape_surface_is_process_rows_and_planner_routes():
@@ -612,9 +389,8 @@ def test_rank_landscape_surface_is_process_rows_and_planner_routes():
         assert not hasattr(tea_ranking, "rank_residual_route")
 
 
-def test_epsilon_not_applicable_on_process_rows(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL, operation="epsilon")
+def test_epsilon_not_applicable_on_process_rows():
+    data = _rank(campaign_fingerprint=CANONICAL, operation="epsilon")
     assert data["error_code"] == "not_applicable_in_source"
 
 
@@ -636,45 +412,36 @@ def test_a_mismatch_has_a_difference_only_between_two_numbers(held, asked, delta
     assert mismatch["delta"] == ({"campaign": held, "requested": asked} if delta is None else pytest.approx(delta))
 
 
-def test_one_usable_row_is_landscape_too_small(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(tmp_path, [
-        _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
-        _fail_row(canonical, "p2", "LDPE", "priced_solvent_unmodellable"),
-    ], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+def test_one_usable_row_is_landscape_too_small(campaign_of):
+    canonical = campaign_of(
+        _success_row("p1", "LDPE", "Toluene", 1.0, 0.4),
+        _fail_row("p2", "LDPE", "priced_solvent_unmodellable"),
+    )
+    data = _rank(campaign_fingerprint=canonical)
     assert data["error_code"] == "landscape_too_small"
     assert data["n_usable"] == 1
     assert data["excluded_by_error_type"]["priced_solvent_unmodellable"] == 1
     assert data["ingested_into_admitted_cache"] is False
 
 
-def test_one_usable_row_for_each_polymer_names_the_grouping_that_ranks_them_together(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(tmp_path, [
-        _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
-        _success_row_rank_landscape(canonical, "p2", "EVOH", "Toluene", 2.0, 0.8),
-    ], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+def test_one_usable_row_for_each_polymer_names_the_grouping_that_ranks_them_together(campaign_of):
+    canonical = campaign_of(
+        _success_row("p1", "LDPE", "Toluene", 1.0, 0.4),
+        _success_row("p2", "EVOH", "Toluene", 2.0, 0.8),
+    )
+    data = _rank(campaign_fingerprint=canonical)
     assert data["error_code"] == "landscape_too_small" and data["n_usable"] == 2
     assert data["error"].startswith("2 usable rows") and 'polymer_grouping="mixed_polymer"' in data["error"]
-    together = _rank(monkeypatch, registry, campaign_fingerprint=canonical, polymer_grouping="mixed_polymer")
+    together = _rank(campaign_fingerprint=canonical, polymer_grouping="mixed_polymer")
     assert together["success"] is True and together["n_landscape_points"] == 2
 
 
-def test_two_point_total_order_serves_sparse_frontier(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(tmp_path, [
-        _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
-        _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8),
-    ], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+def test_two_point_total_order_serves_sparse_frontier(campaign_of):
+    canonical = campaign_of(
+        _success_row("p1", "LDPE", "Toluene", 1.0, 0.4),
+        _success_row("p2", "LDPE", "Xylene", 2.0, 0.8),
+    )
+    data = _rank(campaign_fingerprint=canonical)
     assert data["success"] is True
     assert data["n_landscape_points"] == 2
     assert data["n_landscape_points"] == len(data["landscape_points"])
@@ -693,17 +460,14 @@ def test_two_point_total_order_serves_sparse_frontier(monkeypatch, tmp_path):
     assert len(tea._records()) == 24
 
 
-def test_pareto_returns_landscape_and_frontier(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(tmp_path, [
-        _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 1.0),
-        _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 2.0),
-        _success_row_rank_landscape(canonical, "c", "LDPE", "Heptane", 1.5, 0.5),
-        _fail_row(canonical, "d", "LDPE", "lca_factor_basis_unavailable"),
-    ], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+def test_pareto_returns_landscape_and_frontier(campaign_of):
+    canonical = campaign_of(
+        _success_row("a", "LDPE", "Toluene", 1.0, 1.0),
+        _success_row("b", "LDPE", "Xylene", 2.0, 2.0),
+        _success_row("c", "LDPE", "Heptane", 1.5, 0.5),
+        _fail_row("d", "LDPE", "lca_factor_basis_unavailable"),
+    )
+    data = _rank(campaign_fingerprint=canonical)
     assert data["success"] is True
     assert data["n_landscape_points"] == 3
     assert data["n_frontier_points"] == 2
@@ -718,21 +482,14 @@ def test_pareto_returns_landscape_and_frontier(monkeypatch, tmp_path):
     assert data["ingested_into_admitted_cache"] is False
 
 
-def test_default_grouping_does_not_mix_polymers(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(
-        tmp_path,
-        [
-            _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 1.0),
-            _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 0.5),
-            _success_row_rank_landscape(canonical, "c", "HDPE", "Toluene", 1.1, 1.1),
-            _success_row_rank_landscape(canonical, "d", "HDPE", "Xylene", 2.1, 0.4),
-        ],
-        definition=definition,
+def test_default_grouping_does_not_mix_polymers(campaign_of):
+    canonical = campaign_of(
+        _success_row("a", "LDPE", "Toluene", 1.0, 1.0),
+        _success_row("b", "LDPE", "Xylene", 2.0, 0.5),
+        _success_row("c", "HDPE", "Toluene", 1.1, 1.1),
+        _success_row("d", "HDPE", "Xylene", 2.1, 0.4),
     )
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
+    data = _rank(campaign_fingerprint=canonical)
     assert data["success"] is True
     assert "grouped_fronts" in data
     assert data["n_groups"] == 2
@@ -745,31 +502,25 @@ def test_default_grouping_does_not_mix_polymers(monkeypatch, tmp_path):
         assert block["n_frontier_points"] == len(block["frontier_points"])
         names = {point["target_polymer"] for point in block["landscape_points"]}
         assert names == {block["target_polymer"]}
-    mixed = _rank(monkeypatch, registry, campaign_fingerprint=canonical, polymer_grouping="mixed_polymer")
+    mixed = _rank(campaign_fingerprint=canonical, polymer_grouping="mixed_polymer")
     assert mixed["n_landscape_points"] == 4
     assert "grouped_fronts" not in mixed
 
 
-def test_sort_has_no_frontier_array(monkeypatch, tmp_path):
-    definition = _minimal_definition()
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    canonical, entry = _mini(tmp_path, [
-        _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 0.8),
-        _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 0.4),
-    ], definition=definition)
-    registry = write_registry(tmp_path, {canonical: entry})
-    data = _rank(
-        monkeypatch, registry, campaign_fingerprint=canonical, operation="sort",
+def test_sort_has_no_frontier_array(campaign_of):
+    canonical = campaign_of(
+        _success_row("b", "LDPE", "Xylene", 2.0, 0.8),
+        _success_row("a", "LDPE", "Toluene", 1.0, 0.4),
     )
+    data = _rank(campaign_fingerprint=canonical, operation="sort")
     assert data["n_returned"] == 2
     assert [point["pair_id"] for point in data["landscape_points"]] == ["a", "b"]
     assert "frontier_points" not in data
     assert "frontier_fraction" not in data
 
 
-def test_ldpe_sealed_slice_usable_projection(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL, target_polymer="LDPE")
+def test_ldpe_sealed_slice_usable_projection():
+    data = _rank(campaign_fingerprint=CANONICAL, target_polymer="LDPE")
     assert data["success"] is True
     assert data["campaign_fingerprint"] == CANONICAL
     assert data["n_landscape_points"] == 54
@@ -791,9 +542,8 @@ def test_ldpe_sealed_slice_usable_projection(monkeypatch, tmp_path):
         assert data["frontier_tradeoff"] is None
 
 
-def test_mixed_polymer_sealed_counts_bind(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    data = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL, polymer_grouping="mixed_polymer")
+def test_mixed_polymer_sealed_counts_bind():
+    data = _rank(campaign_fingerprint=CANONICAL, polymer_grouping="mixed_polymer")
     assert data["n_landscape_points"] == 408
     assert data["n_landscape_points"] == len(data["landscape_points"])
     assert data["n_frontier_points"] == len(data["frontier_points"])
@@ -801,6 +551,8 @@ def test_mixed_polymer_sealed_counts_bind(monkeypatch, tmp_path):
     assert data["excluded_count"] == 54
     assert data["excluded_by_error_type"] == {"priced_solvent_unmodellable": 39, "lca_factor_basis_unavailable": 15}
     assert data["frontier_fraction"] == pytest.approx(3 / 408)
+    grouped = _rank(campaign_fingerprint=CANONICAL)
+    assert (grouped["n_usable"], grouped["n_groups"]) == (408, 10)
     assert len(tea._records()) == 24
 
 
@@ -812,7 +564,7 @@ def test_quantile_type7_matches_the_spec():
     assert tea_ranking.hyndman_fan_type7(sample, 0.5) == pytest.approx(2.5)
 
 
-def test_cache_lookup_still_default(monkeypatch, tmp_path):
+def test_cache_lookup_still_default(monkeypatch):
     monkeypatch.delenv(tea_campaigns.REGISTRY_ENV, raising=False)
     data = data_of(tea.lookup_admitted_process_records(target_polymer="LDPE"))
     assert data["success"] is True
@@ -835,158 +587,56 @@ def _forbid_safety(monkeypatch):
     patch_everywhere(monkeypatch, safety, "compare_solvent_safety_at_conditions", boom)
 
 
-def _success_row_screen_to_economics_order(canonical, pair_id, polymer, solvent, msp, gwp):
-    return {
-        "campaign_fingerprint": canonical,
-        "outcome": "success",
-        "error_type": None,
-        "pair_id": pair_id,
-        "polymer": polymer,
-        "solvent_public_identity": solvent,
-        "standing": {
-            "can_cite_as_validated_process": False,
-            "process_parameter_status": {
-                "msp_usd_per_kg": "provisional_live_process_parameters",
-            },
-        },
-        "comparison_row": {
-            "msp_usd_per_kg": msp,
-            "gwp_kg_co2e_per_kg": gwp,
-            "lca_coverage": {
-                "status": "partial",
-                "lca_metrics_status": "partial",
-            },
-        },
-    }
-
-
-def _two_row_mini(tmp_path):
-    definition = _minimal_definition(pair_definitions=[
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
-        {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
-    ])
-    canonical = tea_campaigns.canonical_json_digest(definition)
-    toluene = _success_row_screen_to_economics_order(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
-    toluene["safety_standing"] = {
-        "status": "evaluated",
-        "safety_profile": {"ghs_signal_word": "Danger"},
-    }
-    xylene = _success_row_screen_to_economics_order(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
-    return _mini(tmp_path, [toluene, xylene], definition=definition)
-
-
 def test_schema_exposes_the_closed_choice():
     schemas = {item["name"]: item for item in tool_schemas()}
-    expected = ["independent", "thermo_then_economics", "safety_then_economics"]
     for name in ("evaluate_process", "rank_landscape"):
         props = schemas[name]["parameters"]["properties"]
         required = schemas[name]["parameters"].get("required") or []
         assert "screen_to_economics_order" in props
         assert "screen_to_economics_order" not in required
         assert nonnull(props["screen_to_economics_order"]) == "string"
-        assert enum_of(props["screen_to_economics_order"]) == expected
+        assert enum_of(props["screen_to_economics_order"]) == list(_LEGAL)
         assert "default" not in props["screen_to_economics_order"]
-        assert "pipeline" not in enum_of(props["screen_to_economics_order"])
         assert "exclude_safety_fail" not in props
-    old = schemas["evaluate_process"]["parameters"]["properties"]
-    assert "screen_to_economics_order" in old
-    assert "evaluate_tea_lca_scenarios" not in schemas
-    assert "lookup_admitted_process_records" not in schemas
-    assert "analyze_tea_sensitivity" not in schemas
-    assert "evaluate_stored_route_tea_lca" not in schemas
-    engine_params = inspect.signature(tea.evaluate_tea_lca_scenarios).parameters
-    assert "screen_to_economics_order" not in engine_params
+    assert "screen_to_economics_order" not in inspect.signature(tea.evaluate_tea_lca_scenarios).parameters
     assert "screen_to_economics_order" not in inspect.signature(tea.analyze_tea_sensitivity).parameters
 
 
-def test_omitted_and_explicit_independent_match(monkeypatch, tmp_path):
+@pytest.mark.parametrize("asked, order", [
+    ({}, "independent"),
+    *[({"screen_to_economics_order": given}, order) for given, order in (
+        ("independent", "independent"), ("", "independent"), ("Independent", "independent"),
+        ("thermo_then_economics", "thermo_then_economics"), ("safety_then_economics", "safety_then_economics"))],
+])
+def test_the_screening_order_is_repeated_in_the_answer_and_filters_nothing(monkeypatch, campaign_of, asked, order):
     _forbid_safety(monkeypatch)
-    canonical, entry = _two_row_mini(tmp_path)
-    registry = write_registry(tmp_path, {canonical: entry})
-    omitted = _rank(monkeypatch, registry, campaign_fingerprint=canonical)
-    explicit = _rank(monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="independent")
-    blank = _rank(monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="")
-    folded = _rank(monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="Independent")
-    assert omitted.get("success") is True
-    assert omitted["n_usable"] == 2
-    for payload in (omitted, explicit, blank, folded):
-        assert payload["screen_to_economics_order"] == "independent"
-        assert payload["n_usable"] == omitted["n_usable"]
-        assert payload["safety_standing_policy"] == "carried_not_filtered"
-        for point in payload["landscape_points"]:
-            assert "screen_to_economics_order" not in point
+    payload = _rank(**asked, campaign_fingerprint=campaign_of(
+        _success_row("p1", "LDPE", "Toluene", 1.0, 0.4, safety_standing=_EVALUATED),
+        _success_row("p2", "LDPE", "Xylene", 2.0, 0.8),
+    ))
+    assert (payload["success"], payload["screen_to_economics_order"], payload["n_usable"]) == (True, order, 2)
+    assert payload["safety_standing_policy"] == "carried_not_filtered"
+    points = payload["landscape_points"]
+    assert {point["pair_id"]: point["safety_standing"]["status"] for point in points} == {
+        "p1": "evaluated", "p2": "not_requested"}
+    assert not any("screen_to_economics_order" in point for point in points)
 
 
-def test_thermo_and_safety_orders_echo_without_filtering(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode, asked, rows", [
+    ("evaluate", {"process_config": plant_of(stored_plant())}, "comparison_rows"),
+    ("lookup", {"lookup_filter": {"target_polymer": "LDPE", "solvent": "Dodecane"}}, "comparison_rows"),
+    ("sensitivity", {"process_config": plant_of(stored_plant()), "parameter": "solvent_price"}, "sensitivity_rows"),
+])
+def test_evaluate_process_stamps_the_payload_not_the_rows(monkeypatch, mode, asked, rows):
     _forbid_safety(monkeypatch)
-    canonical, entry = _two_row_mini(tmp_path)
-    registry = write_registry(tmp_path, {canonical: entry})
-    independent = _rank(
-        monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="independent"
-    )
-    thermo = _rank(
-        monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="thermo_then_economics"
-    )
-    safety_first = _rank(
-        monkeypatch, registry, campaign_fingerprint=canonical, screen_to_economics_order="safety_then_economics"
-    )
-    assert independent["screen_to_economics_order"] == "independent"
-    assert thermo["screen_to_economics_order"] == "thermo_then_economics"
-    assert safety_first["screen_to_economics_order"] == "safety_then_economics"
-    assert thermo["n_usable"] == independent["n_usable"] == 2
-    assert safety_first["n_usable"] == independent["n_usable"]
-    assert thermo["screen_to_economics_order"] != independent["screen_to_economics_order"]
-    by_id = {point["pair_id"]: point for point in safety_first["landscape_points"]}
-    assert by_id["p1"]["safety_standing"]["status"] == "evaluated"
-    assert by_id["p2"]["safety_standing"] == {"status": "not_requested"}
-    assert safety_first["safety_standing_policy"] == "carried_not_filtered"
+    for given, order in (({}, "independent"), *[({"screen_to_economics_order": name}, name) for name in _LEGAL]):
+        payload = ask(mode, **asked, **given)
+        assert (payload["success"], payload["screen_to_economics_order"]) == (True, order)
+        assert "screen_to_economics_order" not in payload[rows][0]
 
 
-def test_sealed_campaign_omitted_order_is_independent(monkeypatch, tmp_path):
-    _forbid_safety(monkeypatch)
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    omitted = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL)
-    safety_first = _rank(
-        monkeypatch, registry, campaign_fingerprint=CANONICAL, screen_to_economics_order="safety_then_economics"
-    )
-    assert omitted.get("success") is True
-    assert omitted["screen_to_economics_order"] == "independent"
-    assert omitted["n_usable"] == 408
-    assert omitted["n_groups"] == 10
-    assert safety_first["screen_to_economics_order"] == "safety_then_economics"
-    assert safety_first["n_usable"] == omitted["n_usable"]
-    assert safety_first["n_groups"] == omitted["n_groups"]
-
-
-def test_evaluate_process_stamps_the_payload_not_the_rows(monkeypatch):
-    _forbid_safety(monkeypatch)
-    c1 = stored_plant()
-    omitted = ask("evaluate", process_config=plant_of(c1))
-    thermo = ask("evaluate", process_config=plant_of(c1), screen_to_economics_order="thermo_then_economics")
-    lookup = ask(
-        "lookup",
-        lookup_filter={"target_polymer": "LDPE", "solvent": "Dodecane", "energy_cases": ["C1"]},
-        screen_to_economics_order="safety_then_economics",
-    )
-    sensitivity = ask(
-        "sensitivity", process_config=plant_of(c1), parameter="solvent_price", screen_to_economics_order="independent"
-    )
-    assert omitted.get("success") is True
-    assert omitted["screen_to_economics_order"] == "independent"
-    assert thermo["screen_to_economics_order"] == "thermo_then_economics"
-    assert omitted["screen_to_economics_order"] != thermo["screen_to_economics_order"]
-    assert "screen_to_economics_order" not in omitted["comparison_rows"][0]
-    assert lookup.get("success") is True
-    assert lookup["screen_to_economics_order"] == "safety_then_economics"
-    assert "screen_to_economics_order" not in lookup["comparison_rows"][0]
-    assert sensitivity.get("success") is True
-    assert sensitivity["screen_to_economics_order"] == "independent"
-    assert "screen_to_economics_order" not in sensitivity["sensitivity_rows"][0]
-
-
-def test_invalid_order_is_named(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    ranked = _rank(monkeypatch, registry, campaign_fingerprint=CANONICAL, screen_to_economics_order="pipeline")
+def test_invalid_order_is_named():
+    ranked = _rank(campaign_fingerprint=CANONICAL, screen_to_economics_order="pipeline")
     wrapped = ask("evaluate", process_config=plant_of(stored_plant()), screen_to_economics_order="parallel")
     missing_mode = data_of(tea.evaluate_process(screen_to_economics_order="pipeline"))
     number = ask("lookup", lookup_filter={"target_polymer": "LDPE"}, screen_to_economics_order=1)
@@ -1014,12 +664,8 @@ def test_leftover_extra_still_wins_before_invalid_order():
     assert misspelled.get("extra_keys") == ["screen_to_economic_order"]
 
 
-def test_exclude_safety_fail_stays_unknown_extra__screen_to_economics_order(monkeypatch, tmp_path):
-    registry = write_registry(tmp_path, {CANONICAL: sealed_entry()})
-    payload = _rank(
-        monkeypatch,
-        registry,
-        campaign_fingerprint=CANONICAL,
+def test_exclude_safety_fail_stays_unknown_extra():
+    payload = _rank(campaign_fingerprint=CANONICAL,
         screen_to_economics_order="safety_then_economics",
         exclude_safety_fail=True,
     )
@@ -1028,45 +674,15 @@ def test_exclude_safety_fail_stays_unknown_extra__screen_to_economics_order(monk
     assert "screen_to_economics_order" not in payload
 
 
-def test_dispatch_evaluate_process_binds_the_token(monkeypatch):
-    _forbid_safety(monkeypatch)
-    c1 = stored_plant()
-    omitted = dispatch("evaluate_process", mode="evaluate", process_config=plant_of(c1))
-    thermo = dispatch(
-        "evaluate_process",
-        mode="evaluate",
-        process_config=plant_of(c1),
-        screen_to_economics_order="thermo_then_economics",
-    )
-    assert omitted.get("available") is True
-    assert omitted["data"]["screen_to_economics_order"] == "independent"
-    assert thermo.get("available") is True
-    assert thermo["data"]["screen_to_economics_order"] == "thermo_then_economics"
-    refused = dispatch(
-        "evaluate_process", mode="evaluate", process_config=plant_of(c1), screen_to_economics_order="pipeline"
-    )
-    assert refused.get("available") is False
-    assert refused.get("refusal") == "invalid_admitted_record_query"
-
-
-def test_lang_factor_present_is_invalid_scenario():
-    c1 = stored_plant()
-    payload = ask("evaluate", process_config=plant_of(c1, lang_factor=3.0), screen_to_economics_order="independent")
-    assert payload.get("error_code") == "invalid_scenario"
-    assert payload.get("field") == "lang_factor"
-    assert payload.get("error_code") != "unknown_process_field"
-    assert "lang_factor" in tea._COEFFICIENT_DEFAULTS
+def test_dispatch_evaluate_process_binds_the_token():
+    asked = {"mode": "evaluate", "process_config": plant_of(stored_plant())}
+    thermo = dispatch("evaluate_process", **asked, screen_to_economics_order="thermo_then_economics")
+    assert (thermo["available"], thermo["data"]["screen_to_economics_order"]) == (True, "thermo_then_economics")
+    refused = dispatch("evaluate_process", **asked, screen_to_economics_order="pipeline")
+    assert (refused["available"], refused["refusal"]) == (False, "invalid_admitted_record_query")
 
 
 # --- Screening-to-economics handoff: shortlist plus held nine, not a cache fill.
-def test_shortlist_without_held_basis_lists_the_nine():
-    record = stored_plant()
-    payload = data_of(tea.evaluate_tea_lca_scenarios(screening_shortlist=shortlist_of(item_of(record))))
-    assert payload.get("error_code") == "screening_basis_incomplete"
-    assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
-    assert "comparison_rows" not in payload
-
-
 def test_held_basis_missing_one_field_names_only_that_field():
     record = stored_plant()
     held = held_of(record)
@@ -1114,22 +730,6 @@ def test_temperature_c_on_shortlist_item_maps_and_hits_cache():
         assert origin[name] != "from_screen"
 
 
-def test_temperature_c_on_process_config_still_refuses():
-    record = stored_plant()
-    cfg = record["config"]
-    payload = data_of(tea.evaluate_tea_lca_scenarios(
-        [{
-            "target_polymer": cfg["target_plastic"],
-            "solvent": cfg["solvent"],
-            "dissolution_temperature_c": cfg["dissolution_temperature_c"],
-            "temperature_c": cfg["dissolution_temperature_c"],
-            **held_of(record),
-        }],
-    ))
-    assert payload.get("error_code") == "unknown_process_field"
-    assert "temperature_c" in list(payload.get("extra_keys") or [])
-
-
 def test_screening_shortlist_inside_process_config_is_unknown():
     record = stored_plant()
     payload = data_of(
@@ -1141,16 +741,6 @@ def test_screening_shortlist_inside_process_config_is_unknown():
     assert "screening_shortlist" in list(payload.get("extra_keys") or [])
 
 
-def test_scenarios_and_shortlist_together_conflict():
-    record = stored_plant()
-    payload = data_of(tea.evaluate_tea_lca_scenarios(
-        [{**item_of(record), **held_of(record)}],
-        screening_shortlist=shortlist_of(item_of(record)),
-        held_process_basis=held_of(record),
-    ))
-    assert payload.get("error_code") == "conflicting_evaluate_composition"
-
-
 def test_expansion_cap_matches_evaluate():
     record = stored_plant()
     items = [item_of(record)] * 21
@@ -1158,39 +748,6 @@ def test_expansion_cap_matches_evaluate():
         tea.evaluate_tea_lca_scenarios(screening_shortlist=shortlist_of(*items), held_process_basis=held_of(record))
     )
     assert payload.get("error_code") == "too_many_scenarios"
-
-
-def test_two_item_expansion_is_two_rows_not_one_fill(tea_engine):
-    record = stored_plant()
-    recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-
-    arguments = dict(
-        screening_shortlist=shortlist_of(item_of(record), item_of(record, dissolution_temperature_c=999.0)),
-        held_process_basis=held_of(record),
-    )
-    payload = data_of(tea.evaluate_tea_lca_scenarios(**arguments))
-    # the stored row is one cache row, the unstored one a live child: two rows, not one row filled twice
-    assert payload.get("error_code") == "live_tea_cost_confirmation_required"
-    assert (payload.get("n_live"), payload.get("n_cache")) == (1, 1)
-    tea_engine.run = lambda config, timeout: {
-        "success": False,
-        "error_type": "timeout",
-        "error": "the live TEA run produced no result",
-    }
-    payload = data_of(tea.evaluate_tea_lca_scenarios(**arguments, confirm_live_tea=True))
-    assert payload.get("success") is True
-    assert payload.get("completed") == 1
-    assert payload.get("failed") == 1
-    assert len(payload["comparison_rows"]) == 2
-    assert payload["comparison_rows"][0]["msp_usd_per_kg"] == pytest.approx(recorded_msp)
-    assert payload["comparison_rows"][1]["msp_usd_per_kg"] is None
-
-
-def test_polymer_solvent_t_as_process_config_is_still_incomplete():
-    record = stored_plant()
-    payload = data_of(tea.evaluate_tea_lca_scenarios([item_of(record)]))
-    assert payload.get("error_code") == "incomplete_process_config"
-    assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
 
 
 # --- Specific volume (1/rho) as a planner rerank axis: a TEA *proxy*, never a cost.
@@ -1235,21 +792,19 @@ def test_aggregator_takes_worst_stage_and_refuses_unsupported_solvents():
     assert tea._planner_route_metric({"steps": [{"specific_volume_l_per_kg": 1.5}]}, KEY) == 1.5
 
 
-def test_unsupported_route_sorts_last_and_is_listed():
+def test_unsupported_route_sorts_last_and_is_listed(session):
     """MUST-FIRE: without the None-sorts-last contract a solid-only route would lead."""
     routes = [
         {"rank": 1, "steps": [{"solvent": "naphthalene"}]},   # solid at 25 C -> None
         {"rank": 2, "steps": [{"solvent": "toluene"}]},
         {"rank": 3, "steps": [{"solvent": "ccl4"}]},
     ]
-    excl = tea._planner_specific_volume_exclusions(routes)
-    assert excl == [{"route_rank": 1, "solvent": "naphthalene", "reason": "density_unresolved:solid_at_25C"}]
-    vals = [tea._planner_route_metric(r, KEY) for r in routes]
-    order = sorted(range(3), key=lambda i: (vals[i] is None, vals[i] if vals[i] is not None else float("inf"), routes[i]["rank"]))
-    assert [routes[i]["rank"] for i in order] == [3, 2, 1]                   # ccl4, toluene, then the unresolved route last
-    # counter-case: if None were treated as 0 the solid route would lead
-    naive = sorted(range(3), key=lambda i: (vals[i] or 0.0))
-    assert [routes[i]["rank"] for i in naive][0] == 1
+    excluded = [{"route_rank": 1, "solvent": "naphthalene", "reason": "density_unresolved:solid_at_25C"}]
+    assert tea._planner_specific_volume_exclusions(routes) == excluded
+    ranked = _rank(source="planner_routes", handle=_plan_handle(session, routes), operation="sort", objective=KEY)
+    assert [point["original_thermo_rank"] for point in ranked["landscape_points"]] == [3, 2, 1]
+    assert ranked["landscape_points"][-1][KEY] is None
+    assert ranked["specific_volume_excluded_routes"] == excluded
 
 
 def test_live_sort_stamps_proxy_disclosure_and_still_refuses_economics(session):
@@ -1333,7 +888,10 @@ def test_route_safety_rank_needs_no_tea_but_economics_still_does(tea_engine):
 
 def test_a_success_without_lca_coverage_is_excluded_by_name():
     """Every live and cached result carries lca_coverage; a row without it is a screening estimate and is named so."""
-    rows = [_success_row("c", "p1", "LDPE", "toluene", 1.2, 2.0), _success_row("c", "p2", "LDPE", "xylene", 1.5, 2.4)]
+    rows = [
+        _success_row("p1", "LDPE", "toluene", 1.2, 2.0, campaign_fingerprint="c"),
+        _success_row("p2", "LDPE", "xylene", 1.5, 2.4, campaign_fingerprint="c"),
+    ]
     rows[1]["comparison_row"].pop("lca_coverage")
     usable, excluded, by_type = tea_ranking.project_usable(rows, canonical="c")
     assert [point["pair_id"] for point in usable] == ["p1"]
@@ -1345,8 +903,8 @@ def test_rows_sharing_a_pair_id_stay_two_points():
     """Frontier flags and rank joins key on pair_id, so two unlabeled LDPE|toluene|C1 rows at 80 and 120 C need
     different ids: with one id both would be marked frontier and one would drop out of the ranks."""
     rows = [
-        _success_row("c", "LDPE|toluene|C1", "LDPE", "toluene", 1.2, 2.0),
-        _success_row("c", "LDPE|toluene|C1", "LDPE", "toluene", 1.5, 2.4),
+        _success_row("LDPE|toluene|C1", "LDPE", "toluene", 1.2, 2.0, campaign_fingerprint="c"),
+        _success_row("LDPE|toluene|C1", "LDPE", "toluene", 1.5, 2.4, campaign_fingerprint="c"),
     ]
     usable, _excluded, _by_type = tea_ranking.project_usable(rows, canonical="c")
     assert [point["pair_id"] for point in usable] == ["LDPE|toluene|C1", "LDPE|toluene|C1#2"]
@@ -1357,9 +915,9 @@ def test_rows_sharing_a_pair_id_stay_two_points():
 def test_a_polymer_with_one_usable_design_is_named_in_a_grouped_frontier():
     """PVC with one usable row has no front of its own and is not excluded, so it needs a list that names it."""
     rows = [
-        _success_row("c", f"pet-{index}", "PET", solvent, msp, gwp)
+        _success_row(f"pet-{index}", "PET", solvent, msp, gwp, campaign_fingerprint="c")
         for index, (solvent, msp, gwp) in enumerate((("gvl", 1.2, 2.5), ("nmp", 1.6, 2.0), ("dmso", 1.4, 2.2)))
-    ] + [_success_row("c", "pvc-0", "PVC", "thf", 1.1, 3.0)]
+    ] + [_success_row("pvc-0", "PVC", "thf", 1.1, 3.0, campaign_fingerprint="c")]
     usable, excluded, by_type = tea_ranking.project_usable(rows, canonical="c")
     payload = tea_ranking._rank_usable_population(
         usable, excluded, by_type, n_rows_read=len(rows), polymer_grouping="per_target_polymer",
@@ -1379,14 +937,6 @@ def test_two_names_for_one_requested_campaign_field_that_disagree_are_refused():
     assert tea_campaigns.publicize_requested_fields(
         {"target_mass_percent": 60, "target_plastic_percent": 60},
     )["target_mass_percent"] == 60
-
-
-def test_evaluate_refuses_precipitation_format_drop_on_this_instance():
-    """Evaluate on this instance runs precipitation_temperature_format='constant' only, so 'drop'
-    refuses with field_not_on_this_instance."""
-    with pytest.raises(tea._ScenarioInputError) as refused:
-        tea._validated_flowsheet_switches({"precipitation_temperature_format": "drop"}, energy_case="C1")
-    assert refused.value.error_code == "field_not_on_this_instance"
 
 
 # --- campaign discovery and the model's view of campaign rows. A lookup refused for want of a campaign_fingerprint must say
