@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Sequence
@@ -2400,6 +2400,26 @@ def _gap_text(row: dict[str, Any]) -> str:
     return "n/a" if value is None else f"{value:.3f}"
 
 
+def _dissolves_selectively(
+    target: str, retained: list[str], solvent_key: str, solubility_floor: float, selectivity_floor: float,
+    temperature: float,
+) -> Optional[tuple[float, dict[str, float], Optional[str], Optional[float]]]:
+    """The target's solubility, the other polymers' values, the most soluble of those and the gap to it, when the
+    target and the gap reach their floors at this temperature; else None. One polymer alone has no gap to reach."""
+    target_value = thermo.get_solubility_result(target, solvent_key, temperature).get("solubility_pct")
+    off_targets = {
+        polymer: thermo.get_solubility_result(polymer, solvent_key, temperature).get("solubility_pct")
+        for polymer in retained
+    }
+    if target_value is None or None in off_targets.values() or target_value < solubility_floor:
+        return None
+    limiting = max(off_targets, key=off_targets.get) if off_targets else None
+    selectivity = None if limiting is None else float(target_value) - float(off_targets[limiting])
+    if selectivity is not None and selectivity < selectivity_floor:
+        return None
+    return float(target_value), off_targets, limiting, selectivity
+
+
 def screen_green_solvent_candidates(
     feed_polymers: list[str],
     target_polymer: Optional[str] = None,
@@ -2509,9 +2529,9 @@ def screen_green_solvent_candidates(
         )
     retained = [polymer for polymer in polymers if polymer != target]
     from .thermodynamics import (
-        _atmospheric_exclusion_applies,
         _atmospheric_exclusion_counts,
-        _atmospheric_exclusion_reason,
+        _excluded_at_every_temperature,
+        _lowest_qualifying,
         _temperature_grid,
     )
 
@@ -2555,99 +2575,63 @@ def screen_green_solvent_candidates(
         elif chem21_ceiling is not None and float(chem21_metric_value) > chem21_ceiling:
             above_chem21.append(canonical)
             continue
-        condition = None
         boiling = thermo.get_boiling_point(solvent_key)
-        if all(
-            _atmospheric_exclusion_applies(
-                _atmospheric_exclusion_reason(boiling, temperature),
-                require_atmospheric,
-            )
-            for temperature in temperatures
-        ):
-            reason = _atmospheric_exclusion_reason(boiling, temperatures[0])
-            assert reason is not None
-            atmospheric_exclusions[reason] += 1
+        excluded = _excluded_at_every_temperature(temperatures, boiling, require_atmospheric)
+        if excluded is not None:
+            atmospheric_exclusions[excluded] += 1
             continue
-        qualifying_atmospheric_exclusion: Optional[str] = None
-        for temperature in temperatures:
-            atmospheric_exclusion = _atmospheric_exclusion_reason(
-                boiling, temperature,
-            )
-            target_result = thermo.get_solubility_result(
-                target, solvent_key, temperature,
-            )
-            off_target_results = {
-                polymer: thermo.get_solubility_result(
-                    polymer, solvent_key, temperature,
-                )
-                for polymer in retained
-            }
-            target_value = target_result.get("solubility_pct")
-            off_targets = {
-                polymer: result.get("solubility_pct")
-                for polymer, result in off_target_results.items()
-            }
-            if target_value is None or any(value is None for value in off_targets.values()):
-                continue
-            # With one polymer there is nothing to keep undissolved, so selectivity does not apply.
-            limiting = max(off_targets, key=off_targets.get) if off_targets else None
-            limiting_value = None if limiting is None else float(off_targets[limiting])
-            selectivity = None if limiting is None else float(target_value) - limiting_value
-            if target_value >= solubility_floor and (selectivity is None or selectivity >= selectivity_floor):
-                if _atmospheric_exclusion_applies(
-                    atmospheric_exclusion, require_atmospheric,
-                ):
-                    assert atmospheric_exclusion is not None
-                    qualifying_atmospheric_exclusion = atmospheric_exclusion
-                    continue
-                condition = {
-                    "solvent": canonical,
-                    "temperature_c": temperature,
-                    "target_polymer": target,
-                    "target_solubility_pct": float(target_value),
-                    "limiting_off_target_polymer": limiting,
-                    "max_off_target_solubility_pct": limiting_value,
-                    "off_target_solubilities_pct": off_targets,
-                    "selectivity_pct": selectivity,
-                    "boiling_point_c": boiling,
-                    "boiling_point_margin_c": None if boiling is None else boiling - temperature,
-                    "atmospheric_feasible": None if boiling is None else temperature < boiling,
-                    "g_score": g_score,
-                    "g_score_rating": (
-                        None if g_score is None
-                        else "Excellent" if g_score >= 8.0 else "Good"
-                    ),
-                    "g_score_source": score.get("source"),
-                    "g_score_is_ml_predicted": bool(score.get("ml_predicted")),
-                    "g_score_uncertainty": score.get("uncertainty"),
-                    "g_score_data_quality": score.get("data_quality"),
-                    "solvent_classification": score.get("classification"),
-                    "contains_chlorine": contains_chlorine,
-                    **thermo.get_solvent_hazard_framing(solvent_key),
-                }
-                if chem21_payload is not None:
-                    condition["chem21_safety_score"] = chem21_payload[
-                        "chem21_safety_score"
-                    ]
-                    condition["chem21_health_score"] = chem21_payload[
-                        "chem21_health_score"
-                    ]
-                    condition["chem21_environment_score"] = chem21_payload[
-                        "chem21_environment_score"
-                    ]
-                    condition["chem21_worst"] = _chem21_worst(chem21_payload)
-                    condition["chem21_default_ranking"] = chem21_payload[
-                        "chem21_default_ranking"
-                    ]
-                sources.append(str(score.get("source") or ""))
-                break
-        if condition is None:
-            if qualifying_atmospheric_exclusion is not None:
-                atmospheric_exclusions[qualifying_atmospheric_exclusion] += 1
+        temperature, found, excluded = _lowest_qualifying(
+            temperatures, boiling, require_atmospheric,
+            partial(_dissolves_selectively, target, retained, solvent_key, solubility_floor, selectivity_floor),
+        )
+        if temperature is None:
+            if excluded is not None:
+                atmospheric_exclusions[excluded] += 1
             else:
                 no_condition.append(canonical)
-        else:
-            eligible.append(condition)
+            continue
+        target_value, off_targets, limiting, selectivity = found
+        condition = {
+            "solvent": canonical,
+            "temperature_c": temperature,
+            "target_polymer": target,
+            "target_solubility_pct": target_value,
+            "limiting_off_target_polymer": limiting,
+            "max_off_target_solubility_pct": None if limiting is None else float(off_targets[limiting]),
+            "off_target_solubilities_pct": off_targets,
+            "selectivity_pct": selectivity,
+            "boiling_point_c": boiling,
+            "boiling_point_margin_c": None if boiling is None else boiling - temperature,
+            "atmospheric_feasible": None if boiling is None else temperature < boiling,
+            "g_score": g_score,
+            "g_score_rating": (
+                None if g_score is None
+                else "Excellent" if g_score >= 8.0 else "Good"
+            ),
+            "g_score_source": score.get("source"),
+            "g_score_is_ml_predicted": bool(score.get("ml_predicted")),
+            "g_score_uncertainty": score.get("uncertainty"),
+            "g_score_data_quality": score.get("data_quality"),
+            "solvent_classification": score.get("classification"),
+            "contains_chlorine": contains_chlorine,
+            **thermo.get_solvent_hazard_framing(solvent_key),
+        }
+        if chem21_payload is not None:
+            condition["chem21_safety_score"] = chem21_payload[
+                "chem21_safety_score"
+            ]
+            condition["chem21_health_score"] = chem21_payload[
+                "chem21_health_score"
+            ]
+            condition["chem21_environment_score"] = chem21_payload[
+                "chem21_environment_score"
+            ]
+            condition["chem21_worst"] = _chem21_worst(chem21_payload)
+            condition["chem21_default_ranking"] = chem21_payload[
+                "chem21_default_ranking"
+            ]
+        sources.append(str(score.get("source") or ""))
+        eligible.append(condition)
     if use_g_metric:
         eligible.sort(key=lambda row: (
             -float(row["g_score"]), float(row["temperature_c"]),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from typing import Any, Literal, Optional, Sequence
 
 from . import contaminant_removal
@@ -11,12 +12,12 @@ from . import thermodynamics as thermo
 from .contracts import parse_tool_result, tool_error, tool_success
 from .session import current_tool_session
 from .thermodynamics import (
-    _atmospheric_exclusion_applies,
     _atmospheric_exclusion_counts,
-    _atmospheric_exclusion_reason,
+    _excluded_at_every_temperature,
     _grid_polymers,
     _grid_solvents,
     _InputError,
+    _lowest_qualifying,
     _polymer_ambiguity_error,
     _refuse_solvents_out_of_scope,
     _screen_catalog_provenance,
@@ -212,6 +213,16 @@ def _full_feed_order_summary(row: dict[str, Any]) -> dict[str, Any]:
         "ghs_signal_word",
     )
     return {key: row[key] for key in keys if key in row}
+
+
+def _dissolves_every_polymer(
+    polymers: Sequence[str], solvent: str, minimum_wt_pct: float, temperature: float,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Each polymer's stored solubility when all of them reach the minimum at this temperature, else None."""
+    evidence = {polymer: thermo.get_solubility_result(polymer, solvent, temperature) for polymer in polymers}
+    if all(result.get("available") and float(result["solubility_pct"]) >= minimum_wt_pct for result in evidence.values()):
+        return evidence
+    return None
 
 
 def _threshold_crossing(
@@ -1276,18 +1287,9 @@ def screen_precipitation_order(
     missing_model_details: list[dict[str, Any]] = []
     for solvent in requested_solvents:
         boiling_point = thermo.get_boiling_point(solvent)
-        if all(
-            _atmospheric_exclusion_applies(
-                _atmospheric_exclusion_reason(boiling_point, temperature),
-                require_atmospheric,
-            )
-            for temperature in temperatures
-        ):
-            reason = _atmospheric_exclusion_reason(
-                boiling_point, temperatures[0],
-            )
-            assert reason is not None
-            atmospheric_exclusions[reason] += 1
+        excluded = _excluded_at_every_temperature(temperatures, boiling_point, require_atmospheric)
+        if excluded is not None:
+            atmospheric_exclusions[excluded] += 1
             continue
         missing_polymers = [
             polymer for polymer in names
@@ -1300,48 +1302,20 @@ def screen_precipitation_order(
                 "missing_polymers": missing_polymers,
             })
             continue
-        dissolution = None
-        qualifying_atmospheric_exclusion: Optional[str] = None
-        dissolution_values: dict[str, float] = {}
-        dissolution_source_grid_ranges: dict[str, list[float] | None] = {}
-        for temperature in temperatures:
-            atmospheric_exclusion = _atmospheric_exclusion_reason(
-                boiling_point, temperature,
-            )
-            evidence = {
-                polymer: thermo.get_solubility_result(
-                    polymer, solvent, temperature,
-                )
-                for polymer in names
-            }
-            if any(not result.get("available") for result in evidence.values()):
-                continue
-            values = {
-                polymer: float(result["solubility_pct"])
-                for polymer, result in evidence.items()
-            }
-            if all(float(value) >= minimum_dissolution for value in values.values()):
-                if _atmospheric_exclusion_applies(
-                    atmospheric_exclusion, require_atmospheric,
-                ):
-                    assert atmospheric_exclusion is not None
-                    qualifying_atmospheric_exclusion = atmospheric_exclusion
-                    continue
-                dissolution = temperature
-                dissolution_values = {
-                    polymer: float(value) for polymer, value in values.items()
-                }
-                dissolution_source_grid_ranges = {
-                    polymer: result.get("source_grid_temperature_range_c")
-                    for polymer, result in evidence.items()
-                }
-                break
+        dissolution, evidence, excluded = _lowest_qualifying(
+            temperatures, boiling_point, require_atmospheric,
+            partial(_dissolves_every_polymer, names, solvent, minimum_dissolution),
+        )
         if dissolution is None:
-            if qualifying_atmospheric_exclusion is not None:
-                atmospheric_exclusions[qualifying_atmospheric_exclusion] += 1
+            if excluded is not None:
+                atmospheric_exclusions[excluded] += 1
             else:
                 excluded_for_dissolution += 1
             continue
+        dissolution_values = {polymer: float(result["solubility_pct"]) for polymer, result in evidence.items()}
+        dissolution_source_grid_ranges = {
+            polymer: result.get("source_grid_temperature_range_c") for polymer, result in evidence.items()
+        }
         crossings = {
             polymer: _threshold_crossing(
                 polymer, solvent, max(lower, thermo.FITTED_TEMP_MIN_C),

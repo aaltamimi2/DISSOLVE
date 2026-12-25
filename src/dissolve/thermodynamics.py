@@ -1996,6 +1996,35 @@ def _atmospheric_exclusion_applies(
     return reason == "excluded_for_boiling_point"
 
 
+def _excluded_at_every_temperature(
+    temperatures: Sequence[float], boiling_point_c: Optional[float], require_atmospheric: Optional[bool],
+) -> Optional[str]:
+    """Why the boiling-point rule leaves a solvent out at all of these temperatures, or None when one remains."""
+    reasons = [_atmospheric_exclusion_reason(boiling_point_c, temperature) for temperature in temperatures]
+    if all(_atmospheric_exclusion_applies(reason, require_atmospheric) for reason in reasons):
+        return reasons[0]
+    return None
+
+
+def _lowest_qualifying(
+    temperatures: Sequence[float], boiling_point_c: Optional[float], require_atmospheric: Optional[bool],
+    qualify: Callable[[float], Any],
+) -> tuple[Optional[float], Any, Optional[str]]:
+    """The lowest temperature where qualify(temperature) is not None and the boiling-point rule lets the solvent in,
+    with what qualify returned there. When there is none, the third item says why the rule left out a temperature that
+    did qualify; it is None too when no temperature qualified."""
+    exclusion = None
+    for temperature in temperatures:
+        found = qualify(temperature)
+        if found is None:
+            continue
+        reason = _atmospheric_exclusion_reason(boiling_point_c, temperature)
+        if not _atmospheric_exclusion_applies(reason, require_atmospheric):
+            return temperature, found, None
+        exclusion = reason
+    return None, None, exclusion
+
+
 def _atmospheric_filter_policy_name(
     require_atmospheric: Optional[bool],
 ) -> str:
