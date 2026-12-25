@@ -2334,6 +2334,156 @@ def test_main_rejects_ingest_verbs():
         main(["compare-rag", "--paths", "x"])
 
 
+def _scripted_model(monkeypatch, *replies):
+    """Stand in for the model behind the `dissolve` command. Returns the calls it gets: the messages, the model id."""
+    calls, script = [], iter(replies)
+
+    def model(messages, tools, **kwargs):
+        calls.append({"messages": [dict(message) for message in messages], "model": kwargs["model"],
+                      "api_base": kwargs["api_base"], "api_key_env": kwargs["api_key_env"]})
+        reply = next(script)
+        return {"text": reply, "tool_calls": []} if isinstance(reply, str) else {"text": "", "tool_calls": [reply]}
+
+    monkeypatch.setattr(agent, "complete", model)
+    for name in ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv(name, "test-key")
+    return calls
+
+
+def test_once_answers_one_question_and_session_continues_it(tmp_path, monkeypatch, capsys):
+    calls = _scripted_model(monkeypatch, "Use toluene.", "At 110 °C.")
+    home = ["--home", str(tmp_path / "home"), "--session", "one-question"]
+    assert main([*home, "--model", "claude", "--mode", "auto", "--once", "Which solvent for PS?"]) == 0
+    shown = capsys.readouterr().out
+    assert "Advanced Recycling Agent" in shown and "one-question" in shown and "Use toluene." in shown
+    assert calls[0]["model"].startswith("anthropic:") and calls[0]["api_key_env"] == "ANTHROPIC_API_KEY"
+    assert calls[0]["messages"] == [{"role": "system", "content": cli._system_prompt("auto")},
+                                    {"role": "user", "content": "Which solvent for PS?"}]
+    stored = json.loads((tmp_path / "home" / "sessions" / "one-question" / "session.json").read_text(encoding="utf-8"))
+    assert (stored["metadata"]["model"], stored["metadata"]["mode"]) == ("claude-sonnet", "auto")
+    # the next command names only the session: its model, its mode and what was said come from the file
+    assert main([*home, "--once", "How hot?"]) == 0
+    assert calls[1]["model"] == calls[0]["model"]
+    assert calls[1]["messages"] == calls[0]["messages"] + [{"role": "assistant", "content": "Use toluene."},
+                                                           {"role": "user", "content": "How hot?"}]
+
+
+def test_no_persist_writes_no_file(tmp_path, monkeypatch, capsys):
+    _scripted_model(monkeypatch, "Use toluene.")
+    assert main(["--home", str(tmp_path / "home"), "--no-persist", "--once", "Which solvent for PS?"]) == 0
+    assert "Use toluene." in capsys.readouterr().out
+    assert not (tmp_path / "home").exists()
+
+
+def test_stream_json_prints_one_event_a_line_and_nothing_else(tmp_path, monkeypatch, capsys):
+    numbers = {"operation": "difference", "a": [189.0], "b": [25.0]}
+    calls = _scripted_model(monkeypatch, {"id": "c1", "name": "calculate", "args": numbers}, "It is 164 °C.")
+    command = ["--home", str(tmp_path), "--session", "stream", "--once", "How far apart?", "--stream-json"]
+    assert main(command) == 0
+    tool, turn = map(json.loads, capsys.readouterr().out.splitlines())
+    assert (tool["event"], tool["name"], tool["args"]) == ("tool", "calculate", numbers)
+    assert tool["result"] == json.loads(calls[1]["messages"][-1]["content"])  # what the model was given, whole
+    assert turn == {"event": "turn.completed", "session_id": "stream", "status": "ok", "answer": "It is 164 °C.",
+                    "model": cli.DEFAULT_MODEL, "model_id": calls[0]["model"], "tool_calls": 1}
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    assert main(command) == 2
+    [failed] = map(json.loads, capsys.readouterr().out.splitlines())
+    assert failed["event"] == "startup.failed" and "OPENROUTER_API_KEY is required" in failed["error"]
+    with pytest.raises(SystemExit) as stopped:
+        main(["--stream-json"])
+    assert stopped.value.code == 2 and "--stream-json requires --once" in capsys.readouterr().err
+
+
+def test_the_command_reports_failure_in_its_exit_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(agent, "complete", unreachable)
+    home = ["--home", str(tmp_path), "--no-persist"]
+    assert main([*home, "--once", "q"]) == 1
+    assert "provider error: ConnectionError: no route" in capsys.readouterr().out
+    for wrong, said in ((["--model", "no-such-model"], "Unknown model alias: no-such-model"),
+                        (["--session", "a b"], "Session ID must be")):
+        assert main([*home, *wrong, "--once", "q"]) == 2
+        shown = capsys.readouterr().out
+        assert "DISSOLVE could not start:" in shown and said in shown
+    with pytest.raises(SystemExit) as stopped:
+        main(["--mode", "careless"])
+    assert stopped.value.code == 2
+
+
+def test_a_plant_asked_for_with_once_says_nobody_confirmed_it(tmp_path, monkeypatch):
+    """No sheet opens outside the interactive session, so the model has to be told that no person saw the plant."""
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: pytest.fail("--once must not ask the person"))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    asked = {"mode": "evaluate", "process_config": _complete_ldpe_dodecane_c1_cache_scenario()}
+    calls = _scripted_model(monkeypatch, {"id": "p1", "name": "evaluate_process", "args": asked}, "Costed.")
+    assert main(["--home", str(tmp_path), "--no-persist", "--once", "What does it cost?"]) == 0
+    told = json.loads(calls[1]["messages"][-1]["content"])
+    assert told["source_basis"] == "tea_cache_exact" and told["data"]["process_confirmation"] == "not_confirmed"
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_doctor_prints_its_checks_and_says_whether_all_is_ready(tmp_path, monkeypatch, capsys, ready):
+    asked = []
+
+    def report(home, *, model_alias):
+        asked.append((home, model_alias))
+        return {"ready": ready, "checks": [{"name": "First check", "status": "pass", "detail": "all there"},
+                                           {"name": "Second check", "status": "fail", "detail": "not found"}]}
+
+    monkeypatch.setattr(cli, "doctor_report", report)
+    home = str(tmp_path)
+    assert main(["doctor", "--home", home, "--model", "luna"]) == (0 if ready else 1)
+    first, second, verdict = (" ".join(line.split()) for line in capsys.readouterr().out.splitlines()[-3:])
+    assert (first, second) == ("First check PASS all there", "Second check FAIL not found")
+    assert verdict == ("Ready" if ready else "Not ready")
+    # with a session and no --model, the session's own model is checked
+    _app(tmp_path, monkeypatch, model_alias="luna")
+    main(["doctor", "--home", home, "--session", "test-session"])
+    assert asked == [(home, "luna"), (home, "openrouter-gpt-luna")]
+
+
+def test_doctor_with_an_unknown_model_says_so(tmp_path, capsys):
+    assert main(["doctor", "--home", str(tmp_path), "--model", "no-such-model"]) == 2
+    assert "Unknown model alias: no-such-model" in capsys.readouterr().out
+
+
+def test_the_model_command_changes_which_model_is_asked(tmp_path, monkeypatch):
+    calls = _scripted_model(monkeypatch, "one", "two")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    app, buf = _app(tmp_path, monkeypatch)
+    app.ask("q")
+    app.handle_command("/model claude")
+    app.handle_command("/model current")
+    shown = buf.getvalue()
+    label = resolve_model("claude")[1].label
+    assert f"Model switched to {label}." in shown and f"claude-sonnet: {label}" in shown
+    app.ask("q")
+    assert [call["api_base"] for call in calls] == ["https://openrouter.ai/api/v1", None]
+    assert calls[1]["model"].startswith("anthropic:")
+    with pytest.raises(RuntimeError, match="GOOGLE_API_KEY is required"):
+        app.handle_command("/model gemini")
+    with pytest.raises(ValueError, match="Unknown model alias"):
+        app.handle_command("/model no-such-model")
+    assert app.model_alias == "claude-sonnet"
+    assert app.store.load()["metadata"]["model"] == "claude-sonnet"
+
+
+def test_context_path_names_the_files_of_the_session(tmp_path, monkeypatch):
+    _scripted_model(monkeypatch, "one")
+    app, buf = _app(tmp_path, monkeypatch)
+    app.console.width = 1000
+    app.ask("q")
+    app.handle_command("/context path")
+    named = dict(line.split(": ", 1) for line in buf.getvalue().splitlines()[-2:])
+    folder = tmp_path / "sessions" / "test-session"
+    assert named == {"session": str(folder / "session.json"), "transcript": str(folder / "transcript.jsonl")}
+    assert all(Path(path).is_file() for path in named.values())
+
+
 def test_doctor_checks_key_assets_registry_duckdb(tmp_path, monkeypatch):
     monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
     report = doctor_report(tmp_path, model_alias="muse-spark")
