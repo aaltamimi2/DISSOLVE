@@ -1133,17 +1133,11 @@ def test_accept_test_2_on_evaluator_only():
 
 
 def test_frozen_initial_feed_others_changes_the_toluene_evoh_result():
-    after_pet = contaminants.feed_state_at_step(
-        feed_order=_TRIPLE, remaining=_PAIR, contaminants=[_DEHP],
-    )
-    derived = contaminants.others_from_feed_state(after_pet, "LDPE")
-    frozen = ["PET", "EVOH"]
-    assert derived == ["EVOH"]
     derived_screen = contaminants.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", derived, [_DEHP], solvents=["toluene"],
+        "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
     )
     frozen_screen = contaminants.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", frozen, [_DEHP], solvents=["toluene"],
+        "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
     )
     assert _candidate_contaminant_planner_embed(derived_screen, "toluene").get("passes") is True
     assert _candidate_contaminant_planner_embed(frozen_screen, "toluene").get("passes") is False
@@ -1286,14 +1280,17 @@ HAS_COSMOBASE = (COSMOBASE / "diethylphthalate_c0.cosmo").is_file()
 
 HAS_OBABEL = shutil.which("obabel") is not None
 
+# (SMILES, InChIKey) of the 1,4-isomer of each phthalate, which formula and mass cannot tell from it. The keys were
+# computed from the SMILES with obabel.
+_TEREPHTHALATES = {
+    "DEP": ("CCOC(=O)c1ccc(C(=O)OCC)cc1", "ONIHPYYWNBVMID-UHFFFAOYSA-N"),
+    "DBP": ("CCCCOC(=O)c1ccc(C(=O)OCCCC)cc1", "LQLQDKBJAIILIQ-UHFFFAOYSA-N"),
+    "BBP": ("CCCCOC(=O)c1ccc(C(=O)OCc2ccccc2)cc1", "IEICWPCBTOBBDK-UHFFFAOYSA-N"),
+    "DEHP": ("CCCCC(CC)COC(=O)c1ccc(C(=O)OCC(CC)CCCC)cc1", "RWPICVVBGZBXNA-UHFFFAOYSA-N"),
+}
+
 
 # ---------------------------------------------------------------- constants
-
-def test_rt_ln10_is_1_364_kcal_at_298():
-    """1 log unit = 1.364 kcal/mol. A sign or unit slip here produces a
-    plausible-looking number rather than an error, so it is pinned."""
-    assert cl.RT_LN10_KCAL == pytest.approx(1.364, abs=0.002)
-
 
 def test_level_of_theory_is_the_parameterised_one():
     """openCOSMORS24a is fit to BP86/def2-TZVP(-f)//def2-TZVPD. A different
@@ -1308,7 +1305,7 @@ def test_level_of_theory_is_the_parameterised_one():
 def test_tolerance_is_derived_from_published_accuracy_not_chosen():
     """AAD 0.76 implies sigma ~0.95. At tolerance 1.0 a CORRECT pipeline fails
     the 3-of-4 test about a third of the time; at 1.5 about 7%."""
-    sigma = cl.PUBLISHED_LOGP_AAD / math.sqrt(2 / math.pi)
+    sigma = 0.76 / math.sqrt(2 / math.pi)
     phi = lambda z: 0.5 * (1 + math.erf(z / math.sqrt(2)))
     p_at_1_0 = 2 * phi(1.0 / sigma) - 1
     p_at_tol = 2 * phi(cl.ACCEPT_TOLERANCE_LOG_UNITS / sigma) - 1
@@ -1648,7 +1645,7 @@ def test_identity_check_rejects_a_molecule_that_is_not_the_target(tmp_path):
     with pytest.raises(cl.CosmoIdentityError):
         cl.verify_identity(
             COSMOBASE / "diethylphthalate_c0.cosmo",
-            cl.DEP_ISOMER_DECOYS["diethyl terephthalate"][1],
+            _TEREPHTHALATES["DEP"][1],
             scratch=tmp_path,
         )
 
@@ -1667,7 +1664,7 @@ def test_dbp_identity_refuses_the_terephthalate_decoy(tmp_path):
     with pytest.raises(cl.CosmoIdentityError):
         cl.verify_identity(
             COSMOBASE / "dibutylphthalate_c0.cosmo",
-            cl.DBP_ISOMER_DECOYS["di-n-butyl terephthalate"][1],
+            _TEREPHTHALATES["DBP"][1],
             scratch=tmp_path,
         )
 
@@ -1693,7 +1690,7 @@ def test_bbp_identity_refuses_the_terephthalate_decoy(tmp_path):
     with pytest.raises(cl.CosmoIdentityError):
         cl.verify_identity(
             COSMOBASE / "butylbenzylphthalate_c0.cosmo",
-            cl.BBP_ISOMER_DECOYS["butyl benzyl terephthalate"][1],
+            _TEREPHTHALATES["BBP"][1],
             scratch=tmp_path,
         )
 
@@ -1724,7 +1721,7 @@ def test_dehp_file_refuses_the_nostereo_catalog_key(tmp_path):
     with pytest.raises(cl.CosmoIdentityError):
         cl.verify_identity(
             COSMOBASE / "di-2-ethylhexylphthalate_c0.cosmo",
-            cl.DEHP_INCHIKEY_NOSTEREO,
+            "BJQHLKABXJIVAM-UHFFFAOYSA-N",
             scratch=tmp_path,
         )
 
@@ -1734,7 +1731,7 @@ def test_dehp_identity_refuses_the_terephthalate_decoy(tmp_path):
     with pytest.raises(cl.CosmoIdentityError):
         cl.verify_identity(
             COSMOBASE / "di-2-ethylhexylphthalate_c0.cosmo",
-            cl.DEHP_ISOMER_DECOYS["di-(2-ethylhexyl) terephthalate"][1],
+            _TEREPHTHALATES["DEHP"][1],
             scratch=tmp_path,
         )
 
@@ -1827,7 +1824,7 @@ def test_ingest_smiles_binds_inchikey_and_does_not_run_dft():
     assert dep["dft_ran"] is False
     assert dep["n_atoms"] == 30
     assert dep["n_rotatable_bonds"] >= 4
-    decoy_smiles, decoy_key = cl.DEP_ISOMER_DECOYS["diethyl terephthalate"]
+    decoy_smiles, decoy_key = _TEREPHTHALATES["DEP"]
     decoy = cl.ingest_smiles(decoy_smiles)
     assert decoy["success"] is True
     assert decoy["inchikey"] == decoy_key
@@ -2933,7 +2930,7 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     deadline = time.time() + 5
     record = submitted
     while time.time() < deadline:
-        record = cl.solvent_dft_job_status(submitted["handle"], jobs_dir=jobs)
+        record = cl.solute_dft_job_status(submitted["handle"], jobs_dir=jobs)
         if record.get("status") in {"done", "failed"}:
             break
         time.sleep(0.05)

@@ -360,28 +360,3 @@ def find_plastchem_contaminants(
         method="Every filter must hold; molecular-weight bounds are inclusive. Functional groups are SMARTS "
                "substructure matches; partition_data says whether the release computed the compound's partitioning.",
     )
-
-
-def search_categories() -> dict[str, Any]:
-    """What a picker can offer: elements with how many compounds contain each, functional groups with counts, and the
-    molecular-weight range, for compounds with partition data."""
-    asset = _asset_key()
-    if asset is None:
-        return {"available": False}
-    rows = [item for item in _features(asset).values() if item[3]]
-    elements: dict[str, int] = {}
-    groups: dict[str, int] = {}
-    weights = sorted(item[2] for item in rows if item[2] is not None)
-    for item in rows:
-        for symbol in item[0]:
-            elements[symbol] = elements.get(symbol, 0) + 1
-        for name in item[1]:
-            groups[name] = groups.get(name, 0) + 1
-    return {
-        "available": True, "compounds": len(rows),
-        "elements": [{"symbol": symbol, "count": count} for symbol, count in sorted(elements.items(), key=lambda kv: -kv[1])],
-        "functional_groups": [{"name": name, "meaning": FUNCTIONAL_GROUPS[name][1], "count": groups.get(name, 0)}
-                              for name in FUNCTIONAL_GROUPS],
-        "molecular_weight_g_mol": {"min": weights[0], "median": weights[len(weights) // 2], "max": weights[-1]}
-        if weights else None,
-    }

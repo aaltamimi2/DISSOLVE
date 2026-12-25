@@ -67,10 +67,6 @@ STANDARD_T = 298.15                        # K
 MAX_CONCURRENT_DFT = 4  # measured safe vs ~6 GiB; P-4c caps serial ORCA at 4 via flock
 DFT_MAXCORE_MB = 1500  # per process, not per job; 4 × 1500 ≈ 6 GiB
 
-#: 1 log unit expressed as a free energy at 298.15 K. Worth stating: a sign or
-#: unit error in the partition relation produces a plausible-looking number.
-RT_LN10_KCAL = GAS_CONSTANT_KCAL * STANDARD_T * math.log(10)   # 1.364 kcal/mol
-
 # --- level of theory: fixed by the openCOSMO-RS 24a parameterisation ----
 DFT_FUNCTIONAL = "BP86"
 DFT_BASIS_OPT = "def2-TZVP(-f)"
@@ -79,9 +75,8 @@ ORCA_MIN_VERSION = (6, 0)                  # 5.x has no COSMORS keyword
 
 #: Published accuracy of openCOSMO-RS 24a for partition coefficients:
 #: AAD 0.76 over 296 points, R^2 0.92. The accept tolerance is derived from
-#: this, not chosen -- see ACCEPT_TOLERANCE_LOG_UNITS.
-PUBLISHED_LOGP_AAD = 0.76
-
+#: this, not chosen.
+#:
 #: |predicted - ours| <= this, on at least MIN_PAIRS_PASSING of the anchor
 #: pairs, with the water-free pair among them. 1.0 would fail a CORRECT
 #: pipeline about a third of the time given AAD 0.76; 1.5 leaves ~7%.
@@ -94,13 +89,6 @@ MIN_PAIRS_PASSING = 3
 DEP_SMILES = "CCOC(=O)c1ccccc1C(=O)OCC"
 DEP_INCHIKEY = "FLKPEMZONWLCSK-UHFFFAOYSA-N"
 
-#: The isomers that formula and mass CANNOT distinguish from the target.
-#: Present so the must-refuse side of the identity check has real inputs.
-DEP_ISOMER_DECOYS = {
-    "diethyl isophthalate": ("CCOC(=O)c1cccc(C(=O)OCC)c1", "JLVWYWVLMFVCDI-UHFFFAOYSA-N"),
-    "diethyl terephthalate": ("CCOC(=O)c1ccc(C(=O)OCC)cc1", "ONIHPYYWNBVMID-UHFFFAOYSA-N"),
-}
-
 #: L1 target (CONTAMINANT_COSMO_LADDER_SPEC.v1, ADMIT 0c07e6fc).
 #: InChIKey perceived from the local COSMObase Turbomole file
 #: ``dibutylphthalate_c0.cosmo`` (same library as DEP) via
@@ -110,27 +98,11 @@ DEP_ISOMER_DECOYS = {
 DBP_SMILES = "CCCCOC(=O)c1ccccc1C(=O)OCCCC"
 DBP_INCHIKEY = "DOIRQSBPFJWKBE-UHFFFAOYSA-N"
 
-#: 1,3- and 1,4-dibutyl benzenedicarboxylates. Same formula C16H22O4 as
-#: the ortho target; InChIKeys computed locally from the constructed
-#: SMILES (obabel), not fetched.
-DBP_ISOMER_DECOYS = {
-    "di-n-butyl isophthalate": ("CCCCOC(=O)c1cccc(C(=O)OCCCC)c1", "GOPWOUQJIMLDDM-UHFFFAOYSA-N"),
-    "di-n-butyl terephthalate": ("CCCCOC(=O)c1ccc(C(=O)OCCCC)cc1", "LQLQDKBJAIILIQ-UHFFFAOYSA-N"),
-}
-
 #: L2 target. InChIKey perceived from the local COSMObase Turbomole file
 #: ``butylbenzylphthalate_c0.cosmo`` via ``parse_cosmo_geometry`` + obabel.
 #: CAS from ``contaminant_cas_phthalates.local.v1.json``. Not a registry fetch.
 BBP_SMILES = "CCCCOC(=O)c1ccccc1C(=O)OCc1ccccc1"
 BBP_INCHIKEY = "IRIAEXORFWYRCZ-UHFFFAOYSA-N"
-
-#: 1,3- and 1,4-butyl benzyl benzenedicarboxylates. Same formula C19H20O4
-#: as the ortho target; InChIKeys computed locally from the constructed
-#: SMILES (obabel), not fetched.
-BBP_ISOMER_DECOYS = {
-    "butyl benzyl isophthalate": ("CCCCOC(=O)c1cccc(C(=O)OCc2ccccc2)c1", "QDKAUHONDCKMOU-UHFFFAOYSA-N"),
-    "butyl benzyl terephthalate": ("CCCCOC(=O)c1ccc(C(=O)OCc2ccccc2)cc1", "IEICWPCBTOBBDK-UHFFFAOYSA-N"),
-}
 
 #: L3 target. InChIKey perceived from the local COSMObase Turbomole file
 #: ``di-2-ethylhexylphthalate_c0.cosmo``. That geometry specifies both
@@ -140,14 +112,6 @@ BBP_ISOMER_DECOYS = {
 #: Literature logP 7.5–8.4 is not the accept test — the table Δ are.
 DEHP_SMILES = "c1cc(C(=O)OC[C@@H](CC)CCCC)c(C(=O)OC[C@@H](CC)CCCC)cc1"
 DEHP_INCHIKEY = "BJQHLKABXJIVAM-PMACEKPBSA-N"
-DEHP_INCHIKEY_NOSTEREO = "BJQHLKABXJIVAM-UHFFFAOYSA-N"
-
-#: 1,3- and 1,4-di(2-ethylhexyl) benzenedicarboxylates. Same formula
-#: C24H38O4; InChIKeys computed locally from constructed SMILES (obabel).
-DEHP_ISOMER_DECOYS = {
-    "di-(2-ethylhexyl) isophthalate": ("CCCCC(CC)COC(=O)c1cccc(C(=O)OCC(CC)CCCC)c1", "WXZOXVVKILCOPG-UHFFFAOYSA-N"),
-    "di-(2-ethylhexyl) terephthalate": ("CCCCC(CC)COC(=O)c1ccc(C(=O)OCC(CC)CCCC)cc1", "RWPICVVBGZBXNA-UHFFFAOYSA-N"),
-}
 
 #: Molar volumes at 298 K, cm3/mol. Used only for the concentration-basis
 #: variant of the partition relation; the mole-fraction basis ignores them.
@@ -2141,13 +2105,6 @@ def submit_solvent_dft_job(
         return record
     _run_solvent_dft_worker(handle, **kwargs)
     return _read_job(handle, jobs_dir=jobs_root) or record
-
-
-def solvent_dft_job_status(
-    handle: str, *, jobs_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """P-4d status query. Missing handle is a named refuse, not a hang."""
-    return solute_dft_job_status(handle, jobs_dir=jobs_dir)
 
 
 def compute_delta_logd(

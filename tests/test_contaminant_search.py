@@ -257,17 +257,3 @@ def test_the_agent_can_call_the_search_and_page_a_large_class():
     assert paged["available"] is True and paged["total"] > paged["shown"] > 0 and paged["handle"]
     assert paged["source_basis"] == "plastchem_identity"
     assert "contains B:" in json.dumps(empty)
-
-
-def test_the_categories_a_picker_would_offer_count_compounds_with_partition_data():
-    release = _smiles()
-    computed = [smiles for smiles, done in release.values() if done]
-    categories = search.search_categories()
-    assert categories["available"] is True and categories["compounds"] == len(computed)
-    counts = {item["symbol"]: item["count"] for item in categories["elements"]}
-    oracle = [_elements_in(smiles) for smiles in computed]
-    assert {k: v for k, v in counts.items() if k != "H"} == {
-        symbol: sum(symbol in found for found in oracle) for symbol in set().union(*oracle) - {"H"}}
-    assert [item["name"] for item in categories["functional_groups"]] == list(search.FUNCTIONAL_GROUPS)
-    weights = categories["molecular_weight_g_mol"]
-    assert weights["min"] <= weights["median"] <= weights["max"]

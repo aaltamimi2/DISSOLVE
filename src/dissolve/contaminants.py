@@ -1535,33 +1535,6 @@ def compare_contaminant_removal_modes(
     )
 
 
-def feed_state_at_step(
-    *,
-    feed_order: Sequence[str],
-    remaining: Sequence[str],
-    contaminants: Sequence[str],
-) -> dict[str, Any]:
-    """Polymers still in the solid, feed order. No residual-mass update."""
-    present = {str(item) for item in remaining}
-    return {
-        "polymers": [str(name) for name in feed_order if str(name) in present],
-        "contaminants": [str(item) for item in contaminants],
-        "inventory_model": "none",
-    }
-
-
-def others_from_feed_state(
-    feed_state: dict[str, Any],
-    target_polymer: str,
-) -> list[str]:
-    """Others are remaining solid polymers minus the named target."""
-    target = str(target_polymer)
-    polymers = [
-        str(name) for name in (feed_state or {}).get("polymers") or [] if str(name)
-    ]
-    return [name for name in polymers if name != target]
-
-
 def evaluate_contaminant_at_feed_state(
     path: str,
     target_polymer: str,
