@@ -15,7 +15,6 @@ from typing import Any, Sequence
 from .document_parse import _sha256_file
 from .passage_ranking import Candidate, _places, chunk_sparse_corpus
 
-
 WINDOW = 20
 PAIR_RERANK_MODE = "bge_pair"
 PAIR_RERANKER_ID = "BAAI/bge-reranker-base"
@@ -41,10 +40,8 @@ _PAIR_BACKEND: tuple[Any, Any, Any, str] | None = None
 
 
 def pair_rerank_enabled() -> bool:
-    """False where the deployment serves BGE hybrid without the bge-reranker-base pass (DISSOLVE_PAIR_RERANK=off, as the
-    2 GB hosted image does). Measured 2026-09-28 in that image on one CPU: hybrid alone is 0.26 s and 0.8 GB per
-    search, and the reranker adds 14 s and 1.3 GB. The recall is then the BGE-base control's (202 raw, 193 served of
-    228) rather than BGE10's (205, 196)."""
+    """False where DISSOLVE_PAIR_RERANK=off, as in the 2 GB hosted image: on its one CPU a hybrid search takes 0.26 s
+    and 0.8 GB, and the reranker would add 14 s and 1.3 GB for a small gain in recall."""
     return os.getenv(_ENV_PAIR_RERANK, "").strip().casefold() not in {"off", "0", "false", "no"}
 
 

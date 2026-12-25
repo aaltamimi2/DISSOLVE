@@ -6,11 +6,8 @@ import json
 import re
 from typing import Any, Callable, Mapping, Sequence
 
-
-# --- /literature strict: the paper's strict verifier ---------------------------------------------------------------
-#: A model call checks that the top 5 passages establish every element of the question, then the top 20; the search
-#: returns the first set it finds SUPPORTED, or no passages (fresh confirmation set: 97.2% of answerable questions
-#: answered, every unanswerable one declined). Same prompt and rule as the paper's I4 verifier.
+#: The model checks the top 5 passages, then the top 20. The search returns the first set that establishes every element
+#: of the question, or no passages.
 STRICT_DEPTHS = (5, 20)
 STRICT_ATTEMPTS = 3
 STRICT_VERIFIER_PROMPT = (

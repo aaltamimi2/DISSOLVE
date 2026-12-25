@@ -19,7 +19,6 @@ from xml.etree import ElementTree
 
 from .passage_ranking import _tokens
 
-
 _HTTP_LIMIT = 25 * 1024 * 1024
 _USER_AGENT = "DISSOLVE-v11/0.4 literature client"
 

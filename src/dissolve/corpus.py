@@ -6,8 +6,8 @@ The literature tools serve a corpus with BM25 and dense z-score fusion and the p
 bge-reranker-base pair rerank with reciprocal-rank fusion (the BGE10 configuration). Each release
 still records the abstention floor below, which the search applies only with DISSOLVE_LITERATURE_GATE=on.
 
-A release is a directory holding index.json.gz and manifest.json. The package ships the paper's
-release (89 papers, 4,432 chunks) in data/corpus. The working release is DISSOLVE_CORPUS_DIR
+A release is a directory holding index.json.gz and manifest.json. The package ships one release
+(89 papers, 4,432 chunks) in data/corpus. The working release is DISSOLVE_CORPUS_DIR
 (default ~/.dissolve/corpus); it starts as a copy of the shipped one, ``add`` grows it, and the
 agent's ingest tool runs the same code. ``build`` starts a release from your papers alone.
 ``verify`` compares a release with a reference chunk by chunk (paper, offsets, text hash), so
@@ -49,12 +49,10 @@ BASE_KB = research._PRODUCT_KNOWLEDGEBASE
 RELEASE_INDEX = "index.json.gz"
 RELEASE_MANIFEST = research._RELEASE_MANIFEST
 SHIPPED = research._SHIPPED_CORPUS_DIR
-#: The answer gate: 5th percentile of query_idf_coverage, calibrated 2026-09-09 against the
-#: private benchmark. Nobody can recalibrate it without that benchmark, so it ships as is. The
-#: served search has not applied it since 2026-10-08 (research.literature_gate_on).
+#: The floor of the optional gate (research.literature_gate_on): the 5th percentile of query_idf_coverage over the
+#: questions of a private benchmark. It cannot be worked out again without them, so it ships as is.
 ABSTENTION = {"statistic": "query_idf_coverage", "percentile": 5, "floor": 0.3698406656908355}
-#: The measured standing of the BGE10 configuration: better than MiniLM at every depth, and
-#: still below the pre-registered served floor (196 of 228 against 206 at k=5).
+#: What each release records of the BGE10 configuration: its recall stayed below the floor set for it in advance.
 BGE_STATUS = "exploratory-below-floor"
 _METADATA_KEYS = ("title", "source", "url", "doi", "year")
 

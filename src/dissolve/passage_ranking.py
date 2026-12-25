@@ -1,4 +1,4 @@
-"""How the literature search ranks passages: word scores, their mix with the vector scores, and the fusion of two orders.
+"""How the literature search ranks passages: word scores, their mix with vector scores, and the fusion of two orders.
 
 Word scores are BM25 over the passages, with a small lexicon that lets an abbreviation find the full name and the other
 way round. Every order here is part of the answer: terms are added, and equal scores kept, in a fixed order.
@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
-
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
@@ -42,7 +41,8 @@ def _chunk_body_text(chunk: Mapping[str, Any]) -> str:
 
 
 def chunk_sparse_corpus(chunk: Mapping[str, Any]) -> str:
-    """C7c: rank on rebound when present. Official body-only scores do not use this."""
+    """The text a passage is ranked and embedded on: for a table, its caption and footnotes too (``body_plus_rebound``).
+    What a search returns is the passage's own text."""
     rebound = str(chunk.get("body_plus_rebound") or "").strip()
     if rebound:
         return rebound

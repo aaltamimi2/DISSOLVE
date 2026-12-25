@@ -1,4 +1,9 @@
-"""Bounded scholarly, patent, and portable literature-corpus capabilities."""
+"""The five literature tools, and what they search: the served corpus release and the libraries of the user.
+
+This file holds the pins of the corpus and its encoder, the loading and checking of the served release, ingest, the
+query encoder, the search itself and the tools. The parts it uses have files of their own: document_parse.py,
+literature_sources.py, passage_ranking.py, pair_reranker.py and strict_check.py. corpus.py builds the releases.
+"""
 
 from __future__ import annotations
 
@@ -46,10 +51,9 @@ _REFUSE_RULE_SPARSE_GATED = "sparse_gated"
 _PRODUCT_KNOWLEDGEBASE = "t5-indexed-unsealed"
 _ENV_BGE10_MANIFEST = "DISSOLVE_BGE10_MANIFEST"
 _ENV_CORPUS_DIR = "DISSOLVE_CORPUS_DIR"
-#: The served corpus search no longer applies the lexical answer gate (owner, 2026-10-08). On the paper's benchmark the
-#: gate refused 72 of 376 answerable questions and caught 5 of 50 unanswerable ones, while the answering model, told to
-#: answer only from the passages, declined 83 of 84 unsupported questions. The search returns the ranked passages with
-#: ANSWER_RULE and the agent declines; DISSOLVE_LITERATURE_GATE=on serves the gate again, as configuration R3 ran it.
+#: DISSOLVE_LITERATURE_GATE=on refuses a query whose words the corpus covers too little (the release's abstention
+#: floor). It is off by default: it turned away far more questions the corpus answers than questions it does not, and a
+#: model that is told ANSWER_RULE declines the latter itself.
 _ENV_LITERATURE_GATE = "DISSOLVE_LITERATURE_GATE"
 ANSWER_RULE = (
     "Answer only from these passages. If they do not establish every element the question asks for, say that the "
@@ -441,7 +445,7 @@ def _load_bge10_product_index() -> dict[str, Any]:
 
 
 def _load_index(knowledgebase: str) -> dict[str, Any]:
-    """The product knowledgebase is the served BGE10 release; any other name is a library under DISSOLVE_RESEARCH_HOME."""
+    """The product knowledgebase is the served release; any other name is a library under DISSOLVE_RESEARCH_HOME."""
     if _is_product_knowledgebase(knowledgebase):
         return _load_bge10_product_index()
     path = _index_path(knowledgebase)
@@ -476,9 +480,8 @@ _ENCODERS_LOCK = threading.Lock()
 
 
 def _held_encoder(library: Any, selected: str) -> Any:
-    """One encoder per model for the life of the process. Every search used to build a new SentenceTransformer, and
-    each copy stayed in memory until the garbage collector ran. A different library object (a test's stand-in) gets
-    its own encoder."""
+    """One encoder per model for the life of the process: each is hundreds of MB, and a second copy would stay in memory
+    until the garbage collector runs. A different library object (a test's stand-in) gets its own encoder."""
     model_type = library.SentenceTransformer
     with _ENCODERS_LOCK:
         held = _ENCODERS.get((model_type, selected))
@@ -499,7 +502,7 @@ def _held_encoder(library: Any, selected: str) -> Any:
 #: The query encoder a host without torch uses: the pinned BGE revision's own ONNX export (onnx/model.onnx), its
 #: weights quantized to int8 by onnxruntime 1.23.2 quantize_dynamic(QInt8), which gives identical bytes on every run.
 #: DISSOLVE_BGE_ONNX_INT8 names that file; it is hash-checked before first use and refused if it differs. Only the
-#: query is encoded this way; the served chunk vectors stay the full-precision ones, the pair recall was measured on.
+#: query is encoded this way; the served chunk vectors stay the full-precision ones.
 _ENV_BGE_ONNX_INT8 = "DISSOLVE_BGE_ONNX_INT8"
 BGE_ONNX_FP32_SHA256 = "9bc579acdba21c253c62a9bf866891355a63ffa3442b52c8a37d75b2ccb91848"
 BGE_ONNX_INT8_SHA256 = "520f3e21f4be0c8683013523608b22396648827e5d3e7b721149c9fdb8d8068d"
@@ -788,10 +791,9 @@ def _rerank_mode(index: Mapping[str, Any], mode: str) -> str:
     return "off"
 
 
-#: A search returns each chunk whole. The excerpt used to stop at 600 characters, which cut 1,676 of the 1,841 then served
-#: chunks, so a table cell or a number later in a returned chunk never reached the model (review of 2026-09-26). The
-#: longest served chunk is 7,579 characters; this bound only keeps an outsized parser block in a grown corpus from
-#: flooding the context, and a row it cuts says so (excerpt_complete false).
+#: A search returns each chunk whole, so that no table cell or number late in it is kept from the model. The longest
+#: shipped chunk is 7,579 characters; this bound only keeps an outsized parser block in a grown corpus from flooding the
+#: context, and a row it cuts says so (excerpt_complete false).
 EXCERPT_LIMIT = 8_000
 
 
@@ -897,15 +899,15 @@ def _search_index(
 
 
 def literature_gate_on() -> bool:
-    """True where DISSOLVE_LITERATURE_GATE=on: the search refuses below the floor, as the paper's served R3 did."""
+    """True where DISSOLVE_LITERATURE_GATE=on: the search refuses below the floor."""
     return os.getenv(_ENV_LITERATURE_GATE, "").strip().casefold() in {"on", "1", "true", "yes"}
 
 
-#: DISSOLVE_LITERATURE_ENGINE=rag90 serves the 89-paper Sol design (rag90-final-v1-r03-sol) for hybrid, non-strict searches
-#: of the corpus it was built on. Unset, the served hybrid ranking is unchanged.
+#: DISSOLVE_LITERATURE_ENGINE=rag90 serves the 89-paper Sol design (rag90-final-v1-r03-sol) for hybrid, non-strict
+#: searches of the corpus it was built on. Unset, the served hybrid ranking is unchanged.
 _ENV_LITERATURE_ENGINE = "DISSOLVE_LITERATURE_ENGINE"
 RAG90_ENGINE_ID = "rag90-final-v1-r03-sol"
-#: The benchmark compares designs at equal text, not equal passage counts: 1,400 characters per requested passage.
+#: The RAG-90 design fills a budget of text, not a number of passages: 1,400 characters per passage asked for.
 RAG90_CHARS_PER_PASSAGE = 1_400
 
 
@@ -1089,8 +1091,7 @@ def search_literature_corpus(
     )
 
 
-#: The acceptance observer's export depth. Contract v3 §7 asks for one depth-50 ranked trace per question, with the
-#: reported depths sliced from it; the served tool keeps its own cap of 20 and is not changed by this.
+#: How deep the observer below records a ranking. The search tool has its own cap of 20.
 OBSERVER_DEPTH = 50
 OBSERVER_SCHEMA = "dissolve.search-observation.v1"
 
@@ -1103,11 +1104,10 @@ def observe_search_ranking(
 ) -> dict[str, Any]:
     """Record what `search_literature_corpus` ranked, to `top_k`, with its gate decision and component scores.
 
-    This is the acceptance observer of FINAL_RAG_EVALUATION_CONTRACT v3 §2. It resolves the index and the rerank mode
-    exactly as the public tool does and then calls the one ranking function the tool calls, so it holds no ranking,
-    no encoder and no threshold of its own. The gate is read, not applied: `ranked_chunk_ids` is the ranking before
-    the gate. With DISSOLVE_LITERATURE_GATE=on (the paper's served R3) the served ranking is that same list when
-    `gated` is false and empty when it is true; by default (since 2026-10-08) the tool serves the list either way.
+    For evaluating the search from outside. It resolves the index and the rerank mode as the tool does and calls the
+    ranking function the tool calls, so it holds no ranking, no encoder and no threshold of its own. The gate is read,
+    not applied: `ranked_chunk_ids` is the ranking before the gate. With DISSOLVE_LITERATURE_GATE=on the tool serves
+    that list when `gated` is false and nothing when it is true; by default it serves the list either way.
 
     It returns identifiers, scores and digests. The query itself never appears in the result.
     """

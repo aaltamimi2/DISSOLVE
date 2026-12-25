@@ -16,7 +16,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-
 _PARSED_DOCUMENT_SCHEMA = "dissolve.parsed-document.v1"
 _CANONICAL_DOCUMENT_SCHEMA = "dissolve.canonical-document.v1"
 _PARSED_BLOCK_KINDS = {
@@ -61,7 +60,7 @@ _PARSE_QUALITY_FLAGS = {
 
 
 class LiteratureContractError(ValueError):
-    """Typed offline literature-contract failure."""
+    """A refusal of the literature code, with its code and the details a tool reports."""
 
     def __init__(self, code: str, message: str, **details: Any) -> None:
         super().__init__(message)
@@ -221,7 +220,7 @@ def _table_grid_text(
 
 
 def _docling_bridge(document: Any, *, version: str) -> dict[str, Any]:
-    """Convert a DoclingDocument into the small backend-neutral bridge."""
+    """A DoclingDocument as the items and tables ``_normalize_parser_bridge`` reads."""
     iterate = getattr(document, "iterate_items", None)
     if not callable(iterate):
         raise LiteratureContractError(
@@ -249,9 +248,7 @@ def _docling_bridge(document: Any, *, version: str) -> dict[str, Any]:
                 "column_count": column_count,
                 "cells": cells,
             })
-            # Tables must enter the item list. The previous `continue` stored
-            # structure only in tables[] and dropped the item, so a later
-            # text/chunk path could not see thermodynamic cells.
+            # A table is an item as well, so that its cells are part of the text that is chunked and searched.
             text = _table_grid_text(
                 cells, table_id=table_id, page=page,
                 row_count=row_count, column_count=column_count,
@@ -376,7 +373,9 @@ def _parsed_blocks(document: Mapping[str, Any], items: Iterable[Any]) -> list[di
     headings: list[str] = []
     blocks: list[dict[str, Any]] = []
     block_ids: set[str] = set()
-    for raw in sorted(items, key=lambda item: (int(_object_value(item, "order", 0)), str(_object_value(item, "id", "")))):
+    for raw in sorted(items, key=lambda item: (
+        int(_object_value(item, "order", 0)), str(_object_value(item, "id", "")),
+    )):
         label = _enum_text(_object_value(raw, "label", "other"))
         kind = _DOCLING_BLOCK_KINDS.get(label, label if label in _PARSED_BLOCK_KINDS else "other")
         text = str(_object_value(raw, "text", ""))
@@ -404,7 +403,7 @@ def _parsed_blocks(document: Mapping[str, Any], items: Iterable[Any]) -> list[di
             "text": text, "confidence": confidence,
             "caption_ref": _object_value(raw, "caption_ref"),
             "footnote_refs": list(_object_value(raw, "footnote_refs", []) or []),
-            # Recorded at fill time. Filled section_path alone cannot recover this.
+            # Whether section_path came from the parser or from the headings above can only be told here.
             _HEADING_FILL_KEY: "parser_supplied" if supplied_path else "inherited_from_stack",
         })
     return blocks
@@ -565,12 +564,10 @@ def parse_experiment_document(
     parsed_at: str | None = None,
     asset_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """One-paper experiment parse. The cascade does not cascade.
+    """Parse one acquired document with the parser that ``backend`` names, ``docling`` or ``pypdf``.
 
-    ``backend`` is required: ``docling`` or ``pypdf``. There is no default, and
-    there is no fallback flag. A Docling failure raises; it does not call
-    DeepDoc or ``_pypdf_bridge``. ``pypdf`` is the named step-3 control arm
-    (``fallback_reason=explicit_control_arm``), never a failure path.
+    There is no default and no fallback: a Docling failure raises and never reaches pypdf. A pypdf parse carries
+    ``fallback_reason=explicit_control_arm``, so that it cannot pass for a Docling one.
     """
     requested = str(backend or "").casefold()
     if requested not in _EXPERIMENT_PARSE_BACKENDS:
@@ -635,7 +632,7 @@ def _canonical_kind(kind: Any) -> str:
 
 
 def _copy_parser_block_fields(block: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy parser keys. No allowlist. Drop production section_path and fill stamps."""
+    """The parser's fields of ``block`` that JSON can hold, without those the canonical document sets itself."""
     copied: dict[str, Any] = {}
     for key, value in block.items():
         if key in _CANONICAL_DROP_KEYS:
@@ -653,10 +650,10 @@ def build_canonical_document(
     *,
     parse_metrics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One-paper canonical document. Offsets into already-normalized canonical_text.
+    """The canonical document of one paper: its repaired text, and each block and table with its place in that text.
 
-    Repair every block and cell string first, then concatenate with ``\\n\\n``
-    and assign ``char_start``/``char_end``.
+    Every block and cell is repaired first; ``char_start`` and ``char_end`` count in the repaired text, whose blocks are
+    joined with ``\\n\\n``.
     """
     if not isinstance(parsed, Mapping):
         raise LiteratureContractError(
@@ -767,7 +764,7 @@ def _is_footnote_marker(text: str) -> bool:
 
 
 def _caption_needs_continuation(text: str) -> bool:
-    """Stub `Table N` or a truncated table label. Not a complete caption sentence."""
+    """True for a bare `Table N`, a cut-off label, or a caption that does not end as a sentence."""
     stripped = " ".join(str(text or "").split())
     if not stripped:
         return True
@@ -782,10 +779,8 @@ def _caption_needs_continuation(text: str) -> bool:
 def rebound_blocks_for_table(
     canonical: Mapping[str, Any], table: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Caption, orphan continuation, and following footnotes. Not the table body.
-
-    Chunk-level association. Does not rewrite parser `caption_ref` / `unbound`.
-    """
+    """The blocks that belong to ``table``, in text order: its caption, the rest of a caption the parser cut off, and the
+    footnotes that follow. The document itself is not changed."""
     blocks = list(canonical.get("blocks") or [])
     table_id = str(table.get("table_id") or "")
     by_index = {str(block.get("block_id")): i for i, block in enumerate(blocks)}
