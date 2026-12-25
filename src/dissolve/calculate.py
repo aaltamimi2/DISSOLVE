@@ -9,9 +9,10 @@ numbers or whole columns of a stored result, so a curve is never retyped.
 from __future__ import annotations
 
 import math
+import operator
 import re
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
-from typing import Any, Literal, Optional
+from typing import Any, Literal, NamedTuple, Optional
 
 from .contracts import tool_error, tool_success
 from .session import current_tool_session, handle_rows, load_handle
@@ -31,6 +32,15 @@ _FILTER = {
 _ROUND = {
     "round": "a to the given decimals", "round_down_to_step": "largest multiple of step not above a",
     "round_up_to_step": "smallest multiple of step not below a", "round_to_step": "nearest multiple of step to a",
+}
+_APPLY = {
+    "difference": operator.sub, "ratio": operator.truediv, "sum": operator.add, "product": operator.mul,
+    "percent_change": lambda a, b: 100.0 * (a - b) / b, "absolute": lambda a, _b: abs(a),
+}
+_COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operator.le}
+_KEEPS = {"keep_above": ">", "keep_at_least": ">=", "keep_below": "<", "keep_at_most": "<="}
+_STEP_ROUNDING = {
+    "round_down_to_step": ROUND_FLOOR, "round_up_to_step": ROUND_CEILING, "round_to_step": ROUND_HALF_EVEN,
 }
 _WHERE = re.compile(r"^\s*([A-Za-z_][\w.]*)\s*(>=|<=|!=|=|>|<)\s*(.+?)\s*$")
 
@@ -84,7 +94,7 @@ def _keep(row: dict[str, Any], conditions: list[tuple[str, str, str]]) -> bool:
             left, right = float(cell), float(text)
         except (TypeError, ValueError):
             return False
-        if not {">": left > right, "<": left < right, ">=": left >= right, "<=": left <= right}[op]:
+        if not _COMPARE[op](left, right):
             return False
     return True
 
@@ -127,8 +137,133 @@ def _from_handle(name: str, source: str, where: Optional[list[str]], label_colum
 
 def _step_round(value: float, step: float, mode: str) -> float:
     q = Decimal(str(value)) / Decimal(str(step))
-    how = {"round_down_to_step": ROUND_FLOOR, "round_up_to_step": ROUND_CEILING, "round_to_step": ROUND_HALF_EVEN}[mode]
-    return float(q.to_integral_value(rounding=how) * Decimal(str(step)))
+    return float(q.to_integral_value(rounding=_STEP_ROUNDING[mode]) * Decimal(str(step)))
+
+
+class _Side(NamedTuple):
+    """The values of a or b, their labels when they have any, and where they came from."""
+    values: list[float]
+    labels: Optional[list[str]]
+    source: Any
+
+
+def _read_side(
+    name: str, direct: Any, source: Optional[str], where: Optional[list[str]], label_columns: list[str],
+) -> Optional[_Side]:
+    if direct is not None and source:
+        raise _Refuse("two_sources", f"Give {name} or {name}_from, not both.")
+    if source:
+        side = _Side(*_from_handle(name, source, where, label_columns))
+    elif direct is not None:
+        if where:
+            raise _Refuse("where_without_source", f"{name}_where narrows {name}_from; {name} was typed in.")
+        items = direct if isinstance(direct, (list, tuple)) else [direct]
+        side = _Side([_number(v, f"{name}[{i}]") for i, v in enumerate(items)], None, "typed in the call")
+    else:
+        return None
+    if not side.values:
+        raise _Refuse("empty_input", f"{name} holds no value.")
+    if len(side.values) > _MAX_VALUES:
+        raise _Refuse("too_many_values", f"{name} holds {len(side.values)} values; the limit is {_MAX_VALUES}.")
+    return side
+
+
+def _with_typed_labels(side: _Side, labels: list[str]) -> _Side:
+    return side._replace(labels=[str(x) for x in labels]) if len(side.values) == len(labels) else side
+
+
+def _b_in_order_of_a(a: _Side, b: _Side) -> list[float]:
+    if len(set(a.labels)) != len(a.labels) or len(set(b.labels)) != len(b.labels):
+        raise _Refuse("labels_not_unique", "labels_from does not tell the rows apart; add a column to it "
+                      "(for example 'solvent,temperature_c') or narrow a_where and b_where.")
+    if set(a.labels) != set(b.labels):
+        raise _Refuse("labels_do_not_match", "a and b do not cover the same labels.",
+                      only_in_a=sorted(set(a.labels) - set(b.labels))[:20],
+                      only_in_b=sorted(set(b.labels) - set(a.labels))[:20])
+    at = dict(zip(b.labels, b.values))
+    return [at[label] for label in a.labels]
+
+
+def _pair(a: _Side, b: _Side) -> tuple[list[float], list[float], Optional[list[str]]]:
+    """a and b at one length, and the rows' labels. Two columns of stored results that carry labels are paired by
+    them, never by position."""
+    av, bv = a.values, b.values
+    stored = isinstance(a.source, dict) and isinstance(b.source, dict)
+    if stored and a.labels and b.labels and len(av) > 1 and len(bv) > 1:
+        bv = _b_in_order_of_a(a, b)
+    n = max(len(av), len(bv))
+    if len(av) not in (1, n) or len(bv) not in (1, n):
+        raise _Refuse("length_mismatch", f"a holds {len(av)} values and b holds {len(bv)}; they must match in "
+                      "length, or one of them must be a single value.")
+    labels = next((side.labels for side in (a, b) if side.labels and len(side.labels) == n), None)
+    return (av * n if len(av) == 1 else av), (bv * n if len(bv) == 1 else bv), labels
+
+
+# One function per family of operations. ``names`` holds a label per value, or None for a lone value without one;
+# ``common`` holds the fields every answer starts with.
+
+
+def _elementwise(
+    operation: str, av: list[float], bv: Optional[list[float]], names: list[Optional[str]], common: dict[str, Any],
+) -> str:
+    rows = []
+    for x, y, name in zip(av, bv or [None] * len(av), names):
+        if operation in ("ratio", "percent_change") and y == 0:
+            raise _Refuse("division_by_zero", f"b is zero{f' at {name}' if name else ''}.")
+        rows.append({"label": name, "a": x, **({"b": y} if bv else {}), "value": _clean(_APPLY[operation](x, y))})
+    return _vector_or_scalar(common, _ELEMENTWISE[operation], rows)
+
+
+def _rounded(
+    operation: str, av: list[float], names: list[Optional[str]], common: dict[str, Any],
+    decimals: Optional[int], step: Optional[float],
+) -> str:
+    if operation == "round":
+        if decimals is None or isinstance(decimals, bool) or not -6 <= int(decimals) <= 12:
+            raise _Refuse("missing_input", "round needs decimals (an integer from -6 to 12).")
+        values = [round(x, int(decimals)) for x in av]
+        formula = f"a rounded to {int(decimals)} decimals"
+    else:
+        if step is None or isinstance(step, bool) or not float(step) > 0:
+            raise _Refuse("missing_input", f"{operation} needs a step greater than zero.")
+        values = [_step_round(x, float(step), operation) for x in av]
+        formula = f"{_ROUND[operation]} (step {float(step):g})"
+    rows = [{"label": name, "a": x, "value": _clean(value)} for name, x, value in zip(names, av, values)]
+    return _vector_or_scalar(common, formula, rows)
+
+
+def _reduced(operation: str, av: list[float], names: list[Optional[str]], common: dict[str, Any]) -> str:
+    formula = _REDUCE[operation]
+    if operation == "count":
+        return tool_success(TOOL, display=f"count = {len(av)}", **common, formula=formula, result=len(av))
+    if operation == "total":
+        total = _clean(math.fsum(av))
+        return tool_success(TOOL, display=f"total = {total:g}", **common, formula=formula, result=total)
+    best = min(av) if operation == "min" else max(av)
+    at = [name for name, x in zip(names, av) if x == best and name is not None]
+    return tool_success(TOOL, display=f"{operation} = {best:g}" + (f" at {', '.join(at)}" if at else ""), **common,
+                        formula=formula, result=best, at_labels=at, tied=len(at) > 1)
+
+
+def _filtered(
+    operation: str, av: list[float], names: list[Optional[str]], common: dict[str, Any],
+    threshold: Optional[float], upper: Optional[float],
+) -> str:
+    if threshold is None or isinstance(threshold, bool):
+        raise _Refuse("missing_input", f"{operation} needs threshold.")
+    low = float(threshold)
+    if operation == "keep_between":
+        if upper is None or isinstance(upper, bool) or float(upper) < low:
+            raise _Refuse("missing_input", "keep_between needs upper, not below threshold.")
+        kept, condition = [low <= x <= float(upper) for x in av], f"{low:g} <= a <= {float(upper):g}"
+    else:
+        meets = _COMPARE[_KEEPS[operation]]
+        kept, condition = [meets(x, low) for x in av], _FILTER[operation].replace("threshold", f"{low:g}")
+    rows = [{"label": "1" if name is None else name, "value": x} for name, x, keep in zip(names, av, kept) if keep]
+    return tool_success(
+        TOOL, display=f"{len(rows)} of {len(av)} values meet {condition}", **common, formula=condition,
+        kept_count=len(rows), dropped_count=len(av) - len(rows), kept_labels=[row["label"] for row in rows][:200],
+        rows=rows)
 
 
 def calculate(
@@ -159,121 +294,37 @@ def calculate(
         # an empty list is "not given", as an empty text already is: some models write every unused argument so
         a, b, labels = (None if isinstance(v, (list, tuple)) and not v else v for v in (a, b, labels))
         label_columns = [c.strip() for c in str(labels_from or "").split(",") if c.strip()]
-        sources: dict[str, Any] = {}
-        sides: dict[str, tuple[list[float], Optional[list[str]]]] = {}
-        for name, direct, source, where in (("a", a, a_from, a_where), ("b", b, b_from, b_where)):
-            if direct is not None and source:
-                raise _Refuse("two_sources", f"Give {name} or {name}_from, not both.")
-            if source:
-                values, side_labels, sources[name] = _from_handle(name, source, where, label_columns)
-            elif direct is not None:
-                if where:
-                    raise _Refuse("where_without_source", f"{name}_where narrows {name}_from; {name} was typed in.")
-                items = direct if isinstance(direct, (list, tuple)) else [direct]
-                values = [_number(v, f"{name}[{i}]") for i, v in enumerate(items)]
-                side_labels, sources[name] = None, "typed in the call"
-            else:
-                continue
-            if not values:
-                raise _Refuse("empty_input", f"{name} holds no value.")
-            if len(values) > _MAX_VALUES:
-                raise _Refuse("too_many_values", f"{name} holds {len(values)} values; the limit is {_MAX_VALUES}.")
-            sides[name] = (values, side_labels)
-        if "a" not in sides:
+        sides = {"a": _read_side("a", a, a_from, a_where, label_columns),
+                 "b": _read_side("b", b, b_from, b_where, label_columns)}
+        side_a, side_b = sides["a"], sides["b"]
+        if side_a is None:
             raise _Refuse("missing_input", "a (or a_from) is required.")
         two = operation in _ELEMENTWISE and operation != "absolute"
-        if two and "b" not in sides:
+        if two and side_b is None:
             raise _Refuse("missing_input", f"{operation} needs b (or b_from) as well as a.")
-        if not two and "b" in sides:
+        if not two and side_b is not None:
             raise _Refuse("unused_input", f"{operation} works on a alone; leave b out.")
-        av, alabels = sides["a"]
-        bv, blabels = sides.get("b", ([], None))
         if labels is not None:
             if label_columns:
                 raise _Refuse("two_sources", "Give labels or labels_from, not both.")
-            if len(labels) != max(len(av), len(bv)):
-                raise _Refuse("length_mismatch", f"{len(labels)} labels for {max(len(av), len(bv))} values.")
-            alabels = [str(x) for x in labels] if len(av) == len(labels) else alabels
-            blabels = [str(x) for x in labels] if len(bv) == len(labels) else blabels
-        if two:
-            if alabels and blabels and len(av) > 1 and len(bv) > 1 and "b" in sources and isinstance(sources["b"], dict) \
-                    and isinstance(sources["a"], dict):
-                # two columns of stored results: pair them by label, never by position
-                if len(set(alabels)) != len(alabels) or len(set(blabels)) != len(blabels):
-                    raise _Refuse("labels_not_unique", "labels_from does not tell the rows apart; add a column to it "
-                                  "(for example 'solvent,temperature_c') or narrow a_where and b_where.")
-                if set(alabels) != set(blabels):
-                    raise _Refuse("labels_do_not_match", "a and b do not cover the same labels.",
-                                  only_in_a=sorted(set(alabels) - set(blabels))[:20],
-                                  only_in_b=sorted(set(blabels) - set(alabels))[:20])
-                at = dict(zip(blabels, bv))
-                bv = [at[label] for label in alabels]
-            n = max(len(av), len(bv))
-            if len(av) not in (1, n) or len(bv) not in (1, n):
-                raise _Refuse("length_mismatch", f"a holds {len(av)} values and b holds {len(bv)}; they must match in "
-                              "length, or one of them must be a single value.")
-            row_labels = alabels if alabels and len(alabels) == n else blabels if blabels and len(blabels) == n else None
-            av, bv = (av * n if len(av) == 1 else av), (bv * n if len(bv) == 1 else bv)
-        else:
-            n, row_labels = len(av), alabels
-        row_labels = row_labels or ([str(i + 1) for i in range(n)] if n > 1 else None)
-
-        def label(i: int) -> Optional[str]:
-            return row_labels[i] if row_labels else None
-
-        common = {"operation": operation, "evidence_class": EVIDENCE_CLASS, "inputs": sources, "n_values": n,
+            longest = max(len(side.values) for side in sides.values() if side)
+            if len(labels) != longest:
+                raise _Refuse("length_mismatch", f"{len(labels)} labels for {longest} values.")
+            side_a = _with_typed_labels(side_a, labels)
+            side_b = side_b and _with_typed_labels(side_b, labels)
+        av, bv, names = _pair(side_a, side_b) if two else (side_a.values, None, side_a.labels)
+        n = len(av)
+        names = names or ([str(i + 1) for i in range(n)] if n > 1 else [None])
+        common = {"operation": operation, "evidence_class": EVIDENCE_CLASS,
+                  "inputs": {name: side.source for name, side in sides.items() if side}, "n_values": n,
                   "note": "Arithmetic on the values supplied; it is exactly as right as they are."}
         if operation in _ELEMENTWISE:
-            rows = []
-            for i in range(n):
-                x, y = av[i], (bv[i] if two else None)
-                if operation in ("ratio", "percent_change") and y == 0:
-                    raise _Refuse("division_by_zero", f"b is zero{f' at {label(i)}' if label(i) else ''}.")
-                value = {"difference": lambda: x - y, "ratio": lambda: x / y, "sum": lambda: x + y,
-                         "product": lambda: x * y, "percent_change": lambda: 100.0 * (x - y) / y,
-                         "absolute": lambda: abs(x)}[operation]()
-                rows.append({"label": label(i), "a": x, **({"b": y} if two else {}), "value": _clean(value)})
-            return _vector_or_scalar(common, _ELEMENTWISE[operation], rows)
+            return _elementwise(operation, av, bv, names, common)
         if operation in _ROUND:
-            if operation == "round":
-                if decimals is None or isinstance(decimals, bool) or not -6 <= int(decimals) <= 12:
-                    raise _Refuse("missing_input", "round needs decimals (an integer from -6 to 12).")
-                rows = [{"label": label(i), "a": x, "value": _clean(round(x, int(decimals)))} for i, x in enumerate(av)]
-                formula = f"a rounded to {int(decimals)} decimals"
-            else:
-                if step is None or isinstance(step, bool) or not float(step) > 0:
-                    raise _Refuse("missing_input", f"{operation} needs a step greater than zero.")
-                rows = [{"label": label(i), "a": x, "value": _clean(_step_round(x, float(step), operation))}
-                        for i, x in enumerate(av)]
-                formula = f"{_ROUND[operation]} (step {float(step):g})"
-            return _vector_or_scalar(common, formula, rows)
+            return _rounded(operation, av, names, common, decimals, step)
         if operation in _REDUCE:
-            if operation == "count":
-                return tool_success(TOOL, display=f"count = {n}", **common, formula=_REDUCE[operation], result=n)
-            if operation == "total":
-                total = _clean(math.fsum(av))
-                return tool_success(TOOL, display=f"total = {total:g}", **common, formula=_REDUCE[operation], result=total)
-            best = min(av) if operation == "min" else max(av)
-            at = [label(i) for i, x in enumerate(av) if x == best] if row_labels else []
-            return tool_success(
-                TOOL, display=f"{operation} = {best:g}" + (f" at {', '.join(at)}" if at else ""), **common,
-                formula=_REDUCE[operation], result=best, at_labels=at, tied=len(at) > 1)
-        if threshold is None or isinstance(threshold, bool):
-            raise _Refuse("missing_input", f"{operation} needs threshold.")
-        low = float(threshold)
-        if operation == "keep_between":
-            if upper is None or isinstance(upper, bool) or float(upper) < low:
-                raise _Refuse("missing_input", "keep_between needs upper, not below threshold.")
-            test, condition = (lambda x: low <= x <= float(upper)), f"{low:g} <= a <= {float(upper):g}"
-        else:
-            test = {"keep_above": lambda x: x > low, "keep_at_least": lambda x: x >= low,
-                    "keep_below": lambda x: x < low, "keep_at_most": lambda x: x <= low}[operation]
-            condition = _FILTER[operation].replace("threshold", f"{low:g}")
-        rows = [{"label": label(i) if row_labels else "1", "value": x} for i, x in enumerate(av) if test(x)]
-        return tool_success(
-            TOOL, display=f"{len(rows)} of {n} values meet {condition}", **common, formula=condition,
-            kept_count=len(rows), dropped_count=n - len(rows), kept_labels=[row["label"] for row in rows][:200],
-            rows=rows)
+            return _reduced(operation, av, names, common)
+        return _filtered(operation, av, names, common, threshold, upper)
     except _Refuse as refusal:
         return tool_error(TOOL, refusal.message, error_code=refusal.code, **refusal.data)
 
