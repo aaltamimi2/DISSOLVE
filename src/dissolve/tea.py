@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 from . import tea_polymer_parameters, tea_sweep_store, tea_worker
 from . import thermodynamics as thermo
 from .contracts import parse_tool_result, tool_error, tool_success
-from .session import candidate_evidence, current_tool_session, handle_rows, load_handle
+from .session import current_tool_session, handle_rows, load_handle
 from .thermodynamics import _InputError, _polymer_ambiguity_detail
 
 # --- tea_contracts: Closed registry vocabulary for admitted TEA/LCA record selection.
@@ -8464,342 +8464,6 @@ def _composition(
     return resolved
 
 
-def _stored_candidate_screen(state: Any) -> Optional[dict[str, Any]]:
-    """Recover a typed screening basis without promoting it to a process route."""
-    compact = getattr(state, "last_result", None) if state else None
-    if compact:
-        try:
-            observation = json.loads(compact)
-        except (TypeError, json.JSONDecodeError):
-            observation = {}
-        if observation.get("contract") == "tool.observation.v1":
-            facts = observation.get("relevant_facts") or {}
-            source_tool = str(observation.get("tool") or facts.get("tool_name") or "")
-            if source_tool == "screen_precipitation_order":
-                rows = [
-                    dict(row) for row in facts.get("candidate_solvents") or []
-                    if isinstance(row, dict) and row.get("solvent")
-                ]
-                if not rows and isinstance(facts.get("recommended_condition"), dict):
-                    rows = [dict(facts["recommended_condition"])]
-                if rows:
-                    return {
-                        "source_tool": source_tool,
-                        "target_product": facts.get("first_polymer"),
-                        "other_polymers": [
-                            value for value in (facts.get("second_polymer"),)
-                            if value
-                        ],
-                        "temperature_min_c": facts.get("temperature_min_c"),
-                        "temperature_max_c": facts.get("temperature_max_c"),
-                        "strict_maximum": facts.get("strict_maximum"),
-                        "precipitation_threshold_wt_pct": facts.get("precipitation_threshold_wt_pct"),
-                        "min_dissolution_solubility_wt_pct": facts.get("min_dissolution_solubility_wt_pct"),
-                        "candidate_conditions": rows,
-                    }
-    # Candidate shape is a harness routing concern. This engine consumes any
-    # bound rows only when their actual fields establish the screening basis it
-    # needs; otherwise the ordinary basis-gap path declines them.
-    rows, candidate_source = candidate_evidence(state)
-    rows = [row for row in rows if row.get("solvent")]
-    constraints = dict(getattr(state, "last_screen_constraints", None) or {})
-    target = next((
-        row.get("dissolved_polymer") or row.get("target_polymer")
-        or row.get("first_polymer")
-        for row in rows
-        if row.get("dissolved_polymer") or row.get("target_polymer")
-        or row.get("first_polymer")
-    ), None) or constraints.get("target_polymer")
-    others = list(dict.fromkeys(
-        str(polymer)
-        for row in rows for polymer in row.get("retained_polymers") or []
-        if polymer
-    )) or list(dict.fromkeys(
-        str(row["second_polymer"])
-        for row in rows if row.get("second_polymer")
-    )) or list(constraints.get("other_polymers") or [])
-    if rows and target:
-        return {
-            "source_tool": (candidate_source or {}).get("source_tool")
-            or "screen_polymer_separation",
-            "target_product": target,
-            "other_polymers": others,
-            "temperature_min_c": getattr(state, "temperature_min_c", None),
-            "temperature_max_c": getattr(state, "temperature_max_c", None),
-            "strict_maximum": getattr(state, "strict_maximum", None),
-            "candidate_conditions": rows,
-        }
-    prior = dict(getattr(state, "last_tea", None) or {})
-    rows = [
-        dict(row) for row in prior.get("candidate_conditions") or []
-        if isinstance(row, dict) and row.get("solvent")
-    ]
-    if prior.get("route_source") != "typed_session_candidate_screen" or not rows:
-        return None
-    return {
-        "source_tool": "screen_precipitation_order",
-        "target_product": prior.get("target_product"),
-        "other_polymers": list(prior.get("other_polymers") or []),
-        "temperature_min_c": getattr(state, "temperature_min_c", None),
-        "temperature_max_c": getattr(state, "temperature_max_c", None),
-        "strict_maximum": getattr(state, "strict_maximum", None),
-        "candidate_conditions": rows,
-    }
-
-
-def _candidate_tea_basis_gap(
-    state: Any,
-    basis: dict[str, Any],
-    *,
-    processing_capacity_mt_per_yr: Optional[float],
-    product_capacity_mt_per_yr: Optional[float],
-    energy_case: Optional[str],
-    product_quality_intent: Optional[str],
-    requested_metrics: Sequence[str],
-) -> str:
-    """Describe why a scientific screen is not yet a costable process basis."""
-    tool = "evaluate_stored_route_tea_lca"
-    prior = dict(getattr(state, "last_tea", None) or {})
-    if processing_capacity_mt_per_yr is None and product_capacity_mt_per_yr is None:
-        prior_capacity = prior.get("requested_capacity_mt_per_yr")
-        if prior.get("requested_capacity_basis") == "recovered_product":
-            product_capacity_mt_per_yr = prior_capacity
-        elif prior.get("requested_capacity_basis") == "total_feed":
-            processing_capacity_mt_per_yr = prior_capacity
-    if product_quality_intent is None:
-        product_quality_intent = prior.get("product_quality_intent")
-    if energy_case is None:
-        energy_case = prior.get("energy_case")
-    if processing_capacity_mt_per_yr is not None and product_capacity_mt_per_yr is not None:
-        return tool_error(
-            tool,
-            "Supply either total-feed capacity or recovered-product capacity, not both.",
-            error_code="conflicting_capacity_basis",
-        )
-    try:
-        capacity = _finite(
-            product_capacity_mt_per_yr
-            if product_capacity_mt_per_yr is not None
-            else processing_capacity_mt_per_yr,
-            "requested_capacity_mt_per_yr",
-        ) if (
-            product_capacity_mt_per_yr is not None
-            or processing_capacity_mt_per_yr is not None
-        ) else None
-        if capacity is not None and capacity <= 0:
-            raise ValueError("requested capacity must be positive")
-    except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_route_basis")
-
-    quality_intent = str(product_quality_intent or "").strip() or None
-    if quality_intent:
-        quality_words = " ".join(filter(None, re.split(r"[_\s-]+", quality_intent)))
-        quality_intent = (
-            "food-grade intent"
-            if quality_words.casefold() in {"food grade", "food grade intent"}
-            else quality_words
-        )
-    if quality_intent and len(quality_intent) > 120:
-        return tool_error(
-            tool, "product_quality_intent must be at most 120 characters",
-            error_code="invalid_route_basis",
-        )
-    target = str(basis.get("target_product") or "").strip() or None
-    cached_targets = sorted({
-        str(row["config"].get("target_plastic"))
-        for row in _records() if row.get("config", {}).get("target_plastic")
-    })
-    target_records = [
-        row for row in _records()
-        if target and _key(row["config"].get("target_plastic")) == _key(target)
-    ]
-    candidate_rows = []
-    missing_prices = []
-    for row in basis.get("candidate_conditions") or []:
-        solvent = str(row.get("solvent") or "")
-        assumption = _solvent_assumption(solvent)
-        pair_record = _record_for_pair(target, solvent) if target else None
-        if assumption is None:
-            missing_prices.append(solvent)
-        candidate_rows.append({
-            key: value for key, value in {
-                "solvent": solvent,
-                "dissolution_temperature_c": (
-                    row.get("dissolution_temperature_c")
-                    if row.get("dissolution_temperature_c") is not None
-                    else row.get("temperature_c")
-                ),
-                "dissolution_solubilities_wt_pct": row.get("dissolution_solubilities_wt_pct"),
-                "target_solubility_wt_pct": row.get("target_solubility_pct"),
-                "max_off_target_solubility_wt_pct": row.get("max_off_target_solubility_pct"),
-                "selectivity_percentage_points": row.get("selectivity_pct"),
-                "first_polymer": row.get("first_polymer"),
-                "first_precipitation_proxy_c": row.get("first_precipitation_proxy_c"),
-                "second_polymer": row.get("second_polymer"),
-                "second_precipitation_proxy_c": row.get("second_precipitation_proxy_c"),
-                "crossing_temperatures_c": (
-                    row.get("crossing_temperatures_c")
-                    or row.get("cooling_window_c")
-                ),
-                "recovery_window_c": row.get("recovery_window_c"),
-                "solvent_price_usd_per_kg": (
-                    assumption.get("price_usd_per_kg") if assumption else None
-                ),
-                "exact_target_solvent_cache_record_available": bool(pair_record) and not stored_results_off(),
-            }.items() if value is not None
-        })
-
-    if set(requested_metrics) == {"gwp"}:
-        lca_candidates = [{
-            key: row[key] for key in (
-                "solvent", "dissolution_temperature_c",
-                "exact_target_solvent_cache_record_available",
-            ) if key in row
-        } for row in candidate_rows]
-        return tool_error(
-            tool,
-            "No defensible process-GWP ranking can be calculated from the stored candidate screen.",
-            error_code="insufficient_candidate_lca_basis",
-            analysis_type="candidate_lca_basis_gap",
-            requested_metrics=list(requested_metrics),
-            can_estimate_msp=False,
-            can_estimate_gwp=False,
-            can_rank_gwp=False,
-            lowest_gwp_solvent=None,
-            route_source="typed_session_candidate_screen",
-            candidate_source_tool=basis.get("source_tool"),
-            target_product=target,
-            other_polymers=list(basis.get("other_polymers") or []),
-            temperature_min_c=basis.get("temperature_min_c"),
-            temperature_max_c=basis.get("temperature_max_c"),
-            candidate_count=len(candidate_rows),
-            candidate_conditions=lca_candidates,
-            target_cache_record_count=len(target_records),
-            cached_target_polymers=cached_targets,
-            missing_basis_codes=[
-                "comparative_functional_unit", "system_boundary",
-                "solvent_production_lci", "solvent_recovery_disposal_lci",
-                "solvent_loading", "solvent_makeup_recycle_loss",
-                "process_energy_case", "target_process_evidence",
-                "feed_recovery_product_basis",
-            ],
-            missing_process_inputs=[
-                "Define one comparative functional unit and life-cycle system boundary.",
-                "Supply candidate-specific solvent-production and recovery/disposal life-cycle inventories.",
-                "Define solvent loading, makeup, recycle efficiency, and process losses for every candidate.",
-                "Define the process energy case and exact feed, recovery, and product basis.",
-                f"Generate exact {target or 'target-polymer'} process evidence for each candidate; do not substitute records for other polymer/solvent pairs.",
-            ],
-            process_data_gaps=[
-                "The current evidence establishes thermodynamic and safety screening, not comparative process life-cycle impacts.",
-                "The admitted process cache has no exact target/candidate records for this comparison.",
-            ],
-            warnings=[
-                "No GWP value or lowest-GWP solvent was calculated.",
-                "G-score, Hansen RED, flash/GHS/exposure evidence, and records for other polymer/solvent pairs cannot substitute for process LCA.",
-            ],
-        )
-
-    contaminant = dict(getattr(state, "last_contaminant", None) or {})
-    unsupported = list(contaminant.get("unsupported_contaminants") or [])
-    material_basis = "/".join(filter(None, (
-        target, *[str(item) for item in basis.get("other_polymers") or []]
-    ))) or "target/off-target"
-    missing = []
-    missing_codes = []
-    if len(candidate_rows) > 1:
-        missing.append("Select one screened candidate solvent as the process basis.")
-        missing_codes.append("candidate_selection")
-    missing.append(
-        "Define an exact collection/precipitation setpoint, solvent loading, residence time, and solvent recycle/loss; the screen supplies only loading-dependent proxy crossings."
-    )
-    missing_codes.extend((
-        "exact_collection_setpoint", "solvent_loading", "residence_time",
-        "solvent_recycle_loss",
-    ))
-    if not getattr(state, "feed_mass_fractions", None):
-        missing.append(
-            f"Supply the {material_basis} feed composition and total-feed throughput."
-        )
-        missing_codes.extend(("feed_composition", "total_feed_throughput"))
-    if product_capacity_mt_per_yr is not None:
-        missing.append(
-            f"Supply a validated {target or 'target-product'} recovery yield to convert recovered-product capacity to total-feed throughput."
-        )
-        missing_codes.append("product_recovery_yield")
-    if not energy_case:
-        missing.append("Select an energy case for the process evaluation.")
-        missing_codes.append("energy_case")
-    if not target_records:
-        missing.append(
-            f"Generate target-specific process-simulation evidence; the admitted TEA cache has no {target or 'requested-polymer'} record."
-        )
-        missing_codes.append("target_process_evidence")
-    if missing_prices:
-        missing.append(
-            "Supply an admitted solvent-price basis for: "
-            + ", ".join(dict.fromkeys(missing_prices)) + "."
-        )
-        missing_codes.append("solvent_price")
-    if unsupported:
-        missing.append(
-            "Define and cost contaminant-removal or wash unit operations for: "
-            + ", ".join(unsupported) + "."
-        )
-        missing_codes.append("contaminant_removal_cost")
-    if quality_intent:
-        missing.append(
-            f"Validate product purity and decontamination against the requested {quality_intent} specification."
-        )
-        missing_codes.append("product_quality_validation")
-    return tool_error(
-        tool,
-        "No defensible MSP can be calculated from the stored candidate screen.",
-        error_code="uncostable_candidate_screen",
-        analysis_type="tea_route_basis_gap",
-        can_estimate_msp=False,
-        route_source="typed_session_candidate_screen",
-        candidate_source_tool=basis.get("source_tool"),
-        target_product=target,
-        other_polymers=list(basis.get("other_polymers") or []),
-        requested_capacity_mt_per_yr=capacity,
-        requested_capacity_basis=(
-            "recovered_product" if product_capacity_mt_per_yr is not None
-            else "total_feed" if processing_capacity_mt_per_yr is not None
-            else "unspecified"
-        ),
-        energy_case=_energy_case_token(energy_case) if energy_case else None,
-        product_quality_intent=quality_intent,
-        product_quality_validation="not_modeled",
-        temperature_min_c=basis.get("temperature_min_c"),
-        temperature_max_c=basis.get("temperature_max_c"),
-        strict_maximum=basis.get("strict_maximum"),
-        precipitation_threshold_wt_pct=basis.get("precipitation_threshold_wt_pct"),
-        min_dissolution_solubility_wt_pct=basis.get("min_dissolution_solubility_wt_pct"),
-        candidate_count=len(candidate_rows),
-        candidate_conditions=candidate_rows,
-        target_cache_record_count=len(target_records),
-        cached_target_polymers=cached_targets,
-        unsupported_contaminants=unsupported,
-        supported_families=list(contaminant.get("supported_families") or []),
-        missing_basis_codes=missing_codes,
-        missing_process_inputs=missing,
-        process_data_gaps=[
-            "The current scientific result is a precipitation-order screen, not a complete process route.",
-            "The admitted process cache contains no target-specific simulation evidence for this product.",
-            "Recovery, product purity, contaminant removal, and integrated-facility performance are not established.",
-        ],
-        warnings=[
-            "No MSP, TCI, AOC, or GWP value was calculated.",
-            "Do not substitute the direct-scenario defaults or a different target polymer as an economic analog.",
-            *(
-                ["The requested product-quality intent is an objective, not validated product performance."]
-                if quality_intent else []
-            ),
-        ],
-    )
-
-
 def _live_process_model_targets() -> tuple[str, ...]:
     return tea_polymer_parameters.live_grid_targets()
 
@@ -8946,23 +8610,6 @@ def _unsupported_live_target_feed_error(
         process_data_gaps=process_data_gaps,
         warnings=warnings,
     )
-
-
-def _remember_last_tea_envelope(raw: str) -> str:
-    """Bind a TEA gap payload onto the active session, if one exists.
-
-    The candidate-basis gap checks read `getattr(state, "last_tea")`.
-    Without this write, the CLI path never stores the gap even when a
-    session is bound.
-    """
-    record = current_tool_session()
-    if record is None:
-        return raw
-    payload = json.loads(raw)
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if isinstance(data, dict):
-        record["last_tea"] = copy.deepcopy(data)
-    return raw
 
 
 def _feed_tea_basis_gap(
@@ -9134,7 +8781,7 @@ def _feed_tea_basis_gap(
                     "below" if stage < ranges[0] else
                     "above" if stage > ranges[-1] else "within"
                 )
-        return _remember_last_tea_envelope(tool_error(
+        return tool_error(
             tool,
             "The requested scales can be checked against stage-cache coverage, but no integrated economies-of-scale or emissions-intensity result can be calculated without a complete route.",
             error_code="uncostable_feed_scale_basis",
@@ -9173,8 +8820,8 @@ def _feed_tea_basis_gap(
                 "Do not infer economies of scale or an emissions-intensity trend from cache-range coverage.",
                 "PE and polyethylene are read as LDPE (owner rule); HDPE is used only when named.",
             ],
-        ))
-    return _remember_last_tea_envelope(tool_error(
+        )
+    return tool_error(
         tool,
         "No defensible MSP, capital cost, or operating cost can be calculated from this feed request alone.",
         error_code="uncostable_initial_feed_basis",
@@ -9214,7 +8861,7 @@ def _feed_tea_basis_gap(
             "No MSP, TCI, AOC, or GWP value was calculated.",
             "PE and polyethylene are read as LDPE (owner rule); HDPE is used only when named.",
         ],
-    ))
+    )
 
 
 @_requires_live_tea
@@ -9236,21 +8883,14 @@ def evaluate_stored_route_tea_lca(
     compare_route_variants: bool = False,
     confirm_live_tea: Optional[bool] = None,
 ) -> str:
-    """Evaluate every dissolution stage from the exact route in typed session state.
+    """Evaluate every dissolution stage of the stored route that evaluate_process(mode="route") bound.
 
-    The route or current candidate screen is deliberately not a model argument:
-    this tool consumes typed session state, preventing a follow-up from silently
-    re-deriving solvents and setpoints. It returns a bounded basis gap when a
-    candidate comparison lacks process evidence. An initial feed without a
-    route returns an unresolved process-basis gap. Supply one or more
-    `comparison_capacities_mt_per_yr` to compare the same route across scales;
-    the first processing capacity remains the baseline and the last comparison
-    becomes the durable basis for downstream optimization. A request to choose
-    products by value returns a typed portfolio-basis gap until the product
-    identities and value basis are supplied; the model never makes that choice.
-    confirm_live_tea applies here as on evaluate; omit is false.
-    engine_mode=live, or auto with a cache miss, refuses
-    live_tea_cost_confirmation_required until confirm_live_tea is true.
+    The route is not an argument, so a follow-up cannot silently re-derive its solvents and setpoints. A feed_polymers
+    list that names other polymers than the route returns a process-basis gap. One or more
+    `comparison_capacities_mt_per_yr` compare the same route across scales; the first processing capacity is the
+    baseline. A request to choose products by value returns a typed portfolio-basis gap: the model never makes that
+    choice. confirm_live_tea applies here as on evaluate; omit is false. engine_mode=live, or auto with a cache miss,
+    refuses live_tea_cost_confirmation_required until confirm_live_tea is true.
     """
     tool = "evaluate_stored_route_tea_lca"
     metrics = list(dict.fromkeys(
@@ -9266,33 +8906,7 @@ def evaluate_stored_route_tea_lca(
                 "requested_metrics must contain one or more of: msp, tci, aoc, gwp, energy.",
                 error_code="invalid_requested_metrics",
             )
-    state = current_tool_session()
-    override = _STORED_ROUTE_OVERRIDE.get()
-    if override is not None:
-        route = copy.deepcopy(override)
-        candidate_basis = None
-    else:
-        route = copy.deepcopy(getattr(state, "last_route", None)) if state else None
-        candidate_basis = _stored_candidate_screen(state) if state and not route else None
-    candidate_feed_matches = False
-    if candidate_basis:
-        candidate_labels = [
-            str(candidate_basis.get("target_product") or ""),
-            *(str(item) for item in candidate_basis.get("other_polymers") or []),
-        ]
-        try:
-            candidate_identities = set(_expand_polymers(
-                [item for item in candidate_labels if item], "candidate feed polymer",
-            ))
-            supplied_identities = set(_expand_polymers(
-                feed_polymers or [], "feed polymer",
-            ))
-            candidate_feed_matches = bool(
-                candidate_identities
-                and (not supplied_identities or supplied_identities == candidate_identities)
-            )
-        except ValueError:
-            candidate_feed_matches = False
+    route = _STORED_ROUTE_OVERRIDE.get()
     if compare_route_variants:
         # No tool stores an original/substituted route pair, so there is never a basis to compare.
         return tool_error(
@@ -9302,7 +8916,7 @@ def evaluate_stored_route_tea_lca(
             analysis_type="route_variant_tea_basis_gap",
             can_estimate_msp=False, can_estimate_gwp=False,
         )
-    if feed_polymers and route:
+    if feed_polymers:
         route_labels = [
             str(step.get("dissolved_polymer"))
             for step in route.get("steps") or []
@@ -9325,72 +8939,6 @@ def evaluate_stored_route_tea_lca(
                 energy_case=energy_case,
                 requested_metrics=metrics,
             )
-    elif (
-        feed_polymers or (feed_mass_fractions and not route)
-    ) and not candidate_feed_matches:
-        return _feed_tea_basis_gap(
-            feed_mass_fractions,
-            feed_polymers,
-            processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-            product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-            comparison_capacities_mt_per_yr=comparison_capacities_mt_per_yr,
-            energy_case=energy_case,
-            requested_metrics=metrics,
-        )
-    if not route:
-        if candidate_basis and candidate_feed_matches:
-            return _candidate_tea_basis_gap(
-                state,
-                candidate_basis,
-                processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-                product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-                energy_case=energy_case,
-                product_quality_intent=product_quality_intent,
-                requested_metrics=metrics,
-            )
-        prior_tea = dict(getattr(state, "last_tea", None) or {}) if state else {}
-        if (
-            comparison_capacities_mt_per_yr is not None
-            and not feed_mass_fractions
-            and prior_tea.get("analysis_type") in {
-                "tea_feed_basis_gap", "tea_feed_scale_basis_gap",
-            }
-        ):
-            feed_mass_fractions = dict(
-                prior_tea.get("requested_feed_mass_fractions") or {}
-            )
-            feed_polymers = list(prior_tea.get("requested_feed_polymers") or [])
-            if processing_capacity_mt_per_yr is None:
-                processing_capacity_mt_per_yr = prior_tea.get(
-                    "requested_capacity_mt_per_yr"
-                )
-            if energy_case is None:
-                energy_case = prior_tea.get("energy_case")
-        if feed_mass_fractions or feed_polymers:
-            return _feed_tea_basis_gap(
-                feed_mass_fractions,
-                feed_polymers,
-                processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-                product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-                comparison_capacities_mt_per_yr=comparison_capacities_mt_per_yr,
-                energy_case=energy_case,
-                requested_metrics=metrics,
-            )
-        candidate_basis = candidate_basis or _stored_candidate_screen(state)
-        if candidate_basis:
-            return _candidate_tea_basis_gap(
-                state,
-                candidate_basis,
-                processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-                product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-                energy_case=energy_case,
-                product_quality_intent=product_quality_intent,
-                requested_metrics=metrics,
-            )
-        return tool_error(
-            tool, "No stored separation route is available in this session.",
-            error_code="missing_stored_route",
-        )
     if not route.get("complete"):
         return tool_error(
             tool, "The stored separation route is incomplete and cannot define every TEA stage.",
@@ -9460,7 +9008,7 @@ def evaluate_stored_route_tea_lca(
                 else "total_feed" if processing_capacity_mt_per_yr is not None
                 else "unspecified"
             ),
-            feed_composition_available=bool(getattr(state, "feed_mass_fractions", None)),
+            feed_composition_available=False,
             target_products=[],
             value_ranking_available=False,
             exact_route_process_basis_available=False,
@@ -9691,31 +9239,13 @@ def evaluate_stored_route_tea_lca(
                 "The stored route does not establish recovery or an integrated-facility design, and designated-residue impacts are excluded.",
             ],
         )
-    if override is not None:
-        stored_composition = None
-        composition_source = "tool_argument"
-        supplied_composition = feed_mass_fractions
-    else:
-        stored_composition = (
-            getattr(state, "feed_mass_fractions", None) if state else None
-        )
-        composition_source = (
-            "typed_session_state" if stored_composition else "tool_argument"
-        )
-        supplied_composition = stored_composition or feed_mass_fractions
-    if not supplied_composition:
+    if not feed_mass_fractions:
         return tool_error(
             tool, "No stored feed composition is available for this route.",
             error_code="missing_feed_composition", consumed_route=route,
         )
     try:
-        composition = _composition(supplied_composition)
-        if stored_composition and feed_mass_fractions:
-            echoed = _composition(feed_mass_fractions)
-            if echoed != composition:
-                raise ValueError(
-                    "feed_mass_fractions conflicts with the stored route composition"
-                )
+        composition = _composition(feed_mass_fractions)
         capacity = _finite(feed_capacity, "processing_capacity_mt_per_yr")
         precipitation = _finite(selected_precipitation_c, "precipitation_temperature_c")
         if capacity <= 0:
@@ -10057,7 +9587,7 @@ def evaluate_stored_route_tea_lca(
             else "mixed_or_live"
         ),
         route_source="typed_session_state",
-        feed_composition_source=composition_source,
+        feed_composition_source="tool_argument",
         requested_metrics=metrics,
         route_signature=route_evidence_signature(route),
         consumed_route=route, feed_mass_fractions=composition,
