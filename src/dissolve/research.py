@@ -1094,9 +1094,113 @@ def _source_artifact(acquisition: Mapping[str, Any]) -> Mapping[str, Any]:
     return matches[0]
 
 
+def _parsed_blocks(document: Mapping[str, Any], items: Iterable[Any]) -> list[dict[str, Any]]:
+    """The parser's items in reading order, each with the headings it stands under."""
+    headings: list[str] = []
+    blocks: list[dict[str, Any]] = []
+    block_ids: set[str] = set()
+    for raw in sorted(items, key=lambda item: (int(_object_value(item, "order", 0)), str(_object_value(item, "id", "")))):
+        label = _enum_text(_object_value(raw, "label", "other"))
+        kind = _DOCLING_BLOCK_KINDS.get(label, label if label in _PARSED_BLOCK_KINDS else "other")
+        text = str(_object_value(raw, "text", ""))
+        if not text.strip():
+            continue
+        supplied_path = list(_object_value(raw, "section_path", []) or [])
+        if document.get("document_kind") == "patent" and any(
+            part.casefold().startswith("claim") for part in supplied_path
+        ):
+            kind = "claim"
+        level = max(1, int(_object_value(raw, "level", 1) or 1))
+        if kind == "heading":
+            headings = headings[:level - 1] + [text.strip()]
+        block_id = str(_object_value(raw, "id") or f"{document.get('document_id')}-B{len(blocks) + 1:05d}")
+        if block_id in block_ids:
+            raise LiteratureContractError(
+                "duplicate_parser_block_id", "Parser emitted a duplicate block identifier.",
+                block_id=block_id,
+            )
+        page, bbox, confidence = _provenance(raw)
+        block_ids.add(block_id)
+        blocks.append({
+            "block_id": block_id, "kind": kind, "reading_order": len(blocks),
+            "page": page, "bbox": bbox, "section_path": supplied_path or list(headings),
+            "text": text, "confidence": confidence,
+            "caption_ref": _object_value(raw, "caption_ref"),
+            "footnote_refs": list(_object_value(raw, "footnote_refs", []) or []),
+            # Recorded at fill time. Filled section_path alone cannot recover this.
+            _HEADING_FILL_KEY: "parser_supplied" if supplied_path else "inherited_from_stack",
+        })
+    return blocks
+
+
+def _parsed_cell(raw: Any, block_ids: set[str]) -> dict[str, Any]:
+    try:
+        row = int(_object_value(raw, "row", 0))
+        column = int(_object_value(raw, "column", 0))
+        row_end = _object_value(raw, "row_end")
+        column_end = _object_value(raw, "column_end")
+        row_span = int(_object_value(raw, "row_span") or (int(row_end) - row if row_end is not None else 1))
+        column_span = int(
+            _object_value(raw, "column_span") or (int(column_end) - column if column_end is not None else 1)
+        )
+    except (TypeError, ValueError) as error:
+        raise LiteratureContractError(
+            "invalid_table_cell_coordinates", "Table-cell coordinates and spans must be integers."
+        ) from error
+    if min(row, column) < 0 or min(row_span, column_span) < 1:
+        raise LiteratureContractError(
+            "invalid_table_cell_coordinates", "Table-cell coordinates and spans are out of bounds."
+        )
+    refs = list(_object_value(raw, "block_refs", []) or [])
+    if not set(refs) <= block_ids:
+        raise LiteratureContractError(
+            "unknown_table_block_reference", "Table cell references an unknown parsed block.",
+            block_refs=refs,
+        )
+    return {
+        "row": row, "column": column, "row_span": row_span, "column_span": column_span,
+        "is_header": bool(_object_value(raw, "is_header", False)),
+        "text": str(_object_value(raw, "text", "")), "block_refs": refs,
+    }
+
+
+def _parsed_table(raw: Any, table_id: str, block_ids: set[str]) -> dict[str, Any]:
+    """One table; ``grid_complete`` says whether its cells fill its rows and columns exactly."""
+    cells = [_parsed_cell(cell, block_ids) for cell in _object_value(raw, "cells", []) or []]
+    if not cells:
+        raise LiteratureContractError(
+            "empty_parsed_table", "A parsed table must contain at least one cell.", table_id=table_id,
+        )
+    row_count = int(_object_value(raw, "row_count") or max(cell["row"] + cell["row_span"] for cell in cells))
+    column_count = int(
+        _object_value(raw, "column_count") or max(cell["column"] + cell["column_span"] for cell in cells)
+    )
+    occupied = {
+        (row, column)
+        for cell in cells
+        for row in range(cell["row"], cell["row"] + cell["row_span"])
+        for column in range(cell["column"], cell["column"] + cell["column_span"])
+    }
+    caption_id = _object_value(raw, "caption_id")
+    if caption_id is not None and caption_id not in block_ids:
+        raise LiteratureContractError(
+            "unknown_table_caption_reference", "Parsed table references an unknown caption block.",
+            caption_block_id=caption_id,
+        )
+    return {
+        "table_id": table_id, "page": _object_value(raw, "page"),
+        "caption_block_id": caption_id, "row_count": row_count,
+        "column_count": column_count, "cells": cells,
+        "grid_complete": len(occupied) == row_count * column_count and all(
+            row < row_count and column < column_count for row, column in occupied
+        ),
+    }
+
+
 def _normalize_parser_bridge(
     acquisition: Mapping[str, Any], bridge: Mapping[str, Any], *, parsed_at: str | None,
 ) -> dict[str, Any]:
+    """The parsed document: a parser's blocks and tables, checked and in one shape whichever parser read the file."""
     document = acquisition.get("document") or {}
     library_id, document_id = acquisition.get("library_id"), document.get("document_id")
     if acquisition.get("schema") != "dissolve.acquire.v1" or not library_id or not document_id:
@@ -1125,126 +1229,27 @@ def _normalize_parser_bridge(
             "undisclosed_parser_fallback",
             "Fallback parser output requires a non-empty fallback_reason."
         )
-    quality_flags = sorted(set(str(item) for item in bridge.get("quality_flags") or []))
-    unknown_flags = set(quality_flags) - _PARSE_QUALITY_FLAGS
+    quality_flags = {str(item) for item in bridge.get("quality_flags") or []}
+    unknown_flags = quality_flags - _PARSE_QUALITY_FLAGS
     if unknown_flags:
         raise LiteratureContractError(
             "unknown_parse_quality_flag", "Parser emitted unsupported quality flags.",
             quality_flags=sorted(unknown_flags),
         )
 
-    current_sections: list[str] = []
-    blocks: list[dict[str, Any]] = []
-    block_ids: set[str] = set()
-    items = sorted(
-        list(bridge.get("items") or []),
-        key=lambda item: (int(_object_value(item, "order", len(blocks))), str(_object_value(item, "id", ""))),
-    )
-    for raw in items:
-        label = _enum_text(_object_value(raw, "label", "other"))
-        kind = _DOCLING_BLOCK_KINDS.get(label, label if label in _PARSED_BLOCK_KINDS else "other")
-        text = str(_object_value(raw, "text", ""))
-        if not text.strip():
-            continue
-        if document.get("document_kind") == "patent" and (
-            kind == "claim" or any(part.casefold().startswith("claim") for part in _object_value(raw, "section_path", []) or [])
-        ):
-            kind = "claim"
-        level = max(1, int(_object_value(raw, "level", 1) or 1))
-        supplied_path = list(_object_value(raw, "section_path", []) or [])
-        if kind == "heading":
-            current_sections = current_sections[:level - 1] + [text.strip()]
-        section_path = supplied_path or list(current_sections)
-        block_id = str(_object_value(raw, "id") or f"{document_id}-B{len(blocks) + 1:05d}")
-        if block_id in block_ids:
-            raise LiteratureContractError(
-                "duplicate_parser_block_id", "Parser emitted a duplicate block identifier.",
-                block_id=block_id,
-            )
-        page, bbox, confidence = _provenance(raw)
-        block_ids.add(block_id)
-        blocks.append({
-            "block_id": block_id, "kind": kind, "reading_order": len(blocks),
-            "page": page, "bbox": bbox, "section_path": section_path,
-            "text": text, "confidence": confidence,
-            "caption_ref": _object_value(raw, "caption_ref"),
-            "footnote_refs": list(_object_value(raw, "footnote_refs", []) or []),
-            # Recorded at fill time. Filled section_path alone cannot recover this.
-            _HEADING_FILL_KEY: "parser_supplied" if supplied_path else "inherited_from_stack",
-        })
-
-    tables: list[dict[str, Any]] = []
-    table_ids: set[str] = set()
+    blocks = _parsed_blocks(document, bridge.get("items") or [])
+    block_ids = {block["block_id"] for block in blocks}
+    tables: dict[str, dict[str, Any]] = {}
     for index, raw in enumerate(bridge.get("tables") or [], 1):
         table_id = str(_object_value(raw, "id") or f"{document_id}-T{index:05d}")
-        if table_id in table_ids:
+        if table_id in tables:
             raise LiteratureContractError(
                 "duplicate_parser_table_id", "Parser emitted a duplicate table identifier.",
                 table_id=table_id,
             )
-        cells = []
-        for raw_cell in _object_value(raw, "cells", []) or []:
-            try:
-                row = int(_object_value(raw_cell, "row", 0))
-                column = int(_object_value(raw_cell, "column", 0))
-                row_end = _object_value(raw_cell, "row_end")
-                column_end = _object_value(raw_cell, "column_end")
-                row_span = int(_object_value(raw_cell, "row_span") or (
-                    int(row_end) - row if row_end is not None else 1
-                ))
-                column_span = int(_object_value(raw_cell, "column_span") or (
-                    int(column_end) - column if column_end is not None else 1
-                ))
-            except (TypeError, ValueError) as error:
-                raise LiteratureContractError(
-                    "invalid_table_cell_coordinates", "Table-cell coordinates and spans must be integers."
-                ) from error
-            if min(row, column) < 0 or min(row_span, column_span) < 1:
-                raise LiteratureContractError(
-                    "invalid_table_cell_coordinates", "Table-cell coordinates and spans are out of bounds."
-                )
-            refs = list(_object_value(raw_cell, "block_refs", []) or [])
-            if not set(refs) <= block_ids:
-                raise LiteratureContractError(
-                    "unknown_table_block_reference", "Table cell references an unknown parsed block.",
-                    block_refs=refs,
-                )
-            cells.append({
-                "row": row, "column": column, "row_span": row_span,
-                "column_span": column_span,
-                "is_header": bool(_object_value(raw_cell, "is_header", False)),
-                "text": str(_object_value(raw_cell, "text", "")), "block_refs": refs,
-            })
-        if not cells:
-            raise LiteratureContractError(
-                "empty_parsed_table", "A parsed table must contain at least one cell.", table_id=table_id,
-            )
-        row_count = int(_object_value(raw, "row_count") or max(cell["row"] + cell["row_span"] for cell in cells))
-        column_count = int(_object_value(raw, "column_count") or max(cell["column"] + cell["column_span"] for cell in cells))
-        occupied = {
-            (row, column)
-            for cell in cells
-            for row in range(cell["row"], cell["row"] + cell["row_span"])
-            for column in range(cell["column"], cell["column"] + cell["column_span"])
-        }
-        grid_complete = len(occupied) == row_count * column_count and all(
-            row < row_count and column < column_count for row, column in occupied
-        )
-        if not grid_complete and "table_grid_incomplete" not in quality_flags:
-            quality_flags.append("table_grid_incomplete")
-            quality_flags.sort()
-        caption_id = _object_value(raw, "caption_id")
-        if caption_id is not None and caption_id not in block_ids:
-            raise LiteratureContractError(
-                "unknown_table_caption_reference", "Parsed table references an unknown caption block.",
-                caption_block_id=caption_id,
-            )
-        table_ids.add(table_id)
-        tables.append({
-            "table_id": table_id, "page": _object_value(raw, "page"),
-            "caption_block_id": caption_id, "row_count": row_count,
-            "column_count": column_count, "cells": cells, "grid_complete": grid_complete,
-        })
+        tables[table_id] = _parsed_table(raw, table_id, block_ids)
+        if not tables[table_id]["grid_complete"]:
+            quality_flags.add("table_grid_incomplete")
 
     attachments = [
         dict(item) for item in acquisition.get("artifacts") or []
@@ -1255,8 +1260,8 @@ def _normalize_parser_bridge(
         "document_id": document_id, "source_sha256": source["sha256"],
         "parser_backend": backend, "parser_version": str(bridge.get("version") or "unknown"),
         "fallback_reason": str(fallback_reason) if fallback_reason else None,
-        "blocks": blocks, "tables": tables, "attachments": attachments,
-        "quality_flags": quality_flags,
+        "blocks": blocks, "tables": list(tables.values()), "attachments": attachments,
+        "quality_flags": sorted(quality_flags),
         "parsed_at": parsed_at or str(bridge.get("parsed_at") or _now()),
     }
 
@@ -1387,9 +1392,9 @@ def build_canonical_document(
             "Canonical envelope requires parse_metrics.wall_s and parse_metrics.peak_rss_bytes.",
         )
 
-    tables_in = [copy.deepcopy(table) for table in (parsed.get("tables") or [])]
+    tables = [copy.deepcopy(table) for table in (parsed.get("tables") or [])]
     table_by_id: dict[str, dict[str, Any]] = {}
-    for table in tables_in:
+    for table in tables:
         table_id = str(table.get("table_id") or "")
         if not table_id:
             raise LiteratureContractError(
@@ -1399,87 +1404,54 @@ def build_canonical_document(
             cell["text"] = _repair_text(str(cell.get("text") or ""))
         table_by_id[table_id] = table
 
-    repaired_blocks: list[tuple[dict[str, Any], str]] = []
-    for block in parsed.get("blocks") or []:
-        fill = block.get(_HEADING_FILL_KEY)
-        if fill not in {"parser_supplied", "inherited_from_stack"}:
+    blocks: list[dict[str, Any]] = []
+    table_spans: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for raw_block in parsed.get("blocks") or []:
+        if raw_block.get(_HEADING_FILL_KEY) not in {"parser_supplied", "inherited_from_stack"}:
             raise LiteratureContractError(
                 "missing_heading_fill_stamp",
                 "Canonical build requires heading origin stamped at fill time.",
-                block_id=block.get("block_id"),
+                block_id=raw_block.get("block_id"),
             )
-        kind = _canonical_kind(block.get("kind"))
-        if kind == "table":
-            table = table_by_id.get(str(block.get("block_id") or ""))
-            if table is None:
-                text = _repair_text(str(block.get("text") or ""))
-            else:
-                text = _repair_text(_table_grid_text(
-                    table.get("cells") or [],
-                    table_id=table.get("table_id"),
-                    page=table.get("page"),
-                    row_count=table.get("row_count"),
-                    column_count=table.get("column_count"),
-                ))
-        else:
-            text = _repair_text(str(block.get("text") or ""))
-        if not str(text).strip():
+        kind = _canonical_kind(raw_block.get("kind"))
+        block_id = str(raw_block.get("block_id") or "")
+        text = str(raw_block.get("text") or "")
+        if kind == "table" and block_id in table_by_id:
+            table = table_by_id[block_id]
+            text = _table_grid_text(
+                table.get("cells") or [], table_id=table.get("table_id"), page=table.get("page"),
+                row_count=table.get("row_count"), column_count=table.get("column_count"),
+            )
+        text = _repair_text(text)
+        if not text.strip():
             continue
-        repaired_blocks.append((dict(block), text))
-
-    parts: list[str] = []
-    canonical_blocks: list[dict[str, Any]] = []
-    table_spans: dict[str, tuple[int, int]] = {}
-    cursor = 0
-    for index, (raw_block, text) in enumerate(repaired_blocks):
-        if index:
-            parts.append("\n\n")
-            cursor += 2
-        char_start = cursor
-        parts.append(text)
-        cursor += len(text)
-        char_end = cursor
-        heading = list(raw_block.get("section_path") or [])
-        caption_ref = raw_block.get("caption_ref")
-        out_block = _copy_parser_block_fields(raw_block)
-        out_block.update({
-            "kind": _canonical_kind(raw_block.get("kind")),
+        char_start = cursor + 2 if blocks else 0  # after the "\n\n" between blocks
+        cursor = char_start + len(text)
+        blocks.append({
+            **_copy_parser_block_fields(raw_block),
+            "kind": kind,
             "text": text,
             "char_start": char_start,
-            "char_end": char_end,
-            "nearest_preceding_heading": heading,
+            "char_end": cursor,
+            "nearest_preceding_heading": list(raw_block.get("section_path") or []),
             "nearest_preceding_heading_origin": raw_block[_HEADING_FILL_KEY],
-            "caption_ref_origin": "bound" if caption_ref not in (None, "") else "unbound",
+            "caption_ref_origin": "bound" if raw_block.get("caption_ref") not in (None, "") else "unbound",
         })
-        canonical_blocks.append(out_block)
-        if out_block["kind"] == "table":
-            table_spans[str(out_block.get("block_id") or "")] = (char_start, char_end)
+        if kind == "table":
+            table_spans[block_id] = (char_start, cursor)
 
-    canonical_text = "".join(parts)
-    tables_out: list[dict[str, Any]] = []
-    for table in tables_in:
-        table_id = str(table.get("table_id") or "")
-        span = table_spans.get(table_id)
-        if span is None:
+    for table in tables:
+        table_id = str(table["table_id"])
+        if table_id not in table_spans:
             raise LiteratureContractError(
                 "table_block_missing",
                 "Every tables[] row must have exactly one kind=table block with the same id.",
                 table_id=table_id,
             )
-        table["char_start"] = span[0]
-        table["char_end"] = span[1]
-        tables_out.append(table)
+        table["char_start"], table["char_end"] = table_spans[table_id]
 
-    pages = 0
-    for block in canonical_blocks:
-        page = block.get("page")
-        if isinstance(page, int) and page > pages:
-            pages = page
-    for table in tables_out:
-        page = table.get("page")
-        if isinstance(page, int) and page > pages:
-            pages = page
-
+    pages = [item.get("page") for item in (*blocks, *tables)]
     return {
         "schema": _CANONICAL_DOCUMENT_SCHEMA,
         "source_pdf_sha256": str(parsed.get("source_sha256") or ""),
@@ -1487,10 +1459,10 @@ def build_canonical_document(
         "parser_version": parsed.get("parser_version"),
         "fallback_reason": parsed.get("fallback_reason"),
         "quality_flags": list(parsed.get("quality_flags") or []),
-        "pages": pages,
-        "canonical_text": canonical_text,
-        "blocks": canonical_blocks,
-        "tables": tables_out,
+        "pages": max([0, *(page for page in pages if isinstance(page, int))]),
+        "canonical_text": "\n\n".join(block["text"] for block in blocks),
+        "blocks": blocks,
+        "tables": tables,
         "attachments": [],
         "parse_metrics": {
             "wall_s": metrics["wall_s"],
@@ -2897,115 +2869,141 @@ def _expanded_query(query: str) -> str:
     return " ".join([query, *additions]).strip()
 
 
+_INSPECT = "inspect_literature_corpus"
+
+
+def _corpus_status() -> str:
+    """Every corpus on this machine: the served release, then the libraries."""
+    rows = []
+    served = _declared_bge10_manifest_path()
+    if served is not None and served.is_file():
+        try:
+            manifest = json.loads(served.read_text(encoding="utf-8"))
+            rows.append({
+                "knowledgebase": manifest.get("knowledgebase"), "documents": manifest.get("n_documents"),
+                "chunks": manifest.get("n_chunks"), "dense_index_available": True,
+                "index_path": str(served.parent / str(manifest.get("index_path") or "")), "served_release": True,
+            })
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            rows.append({"knowledgebase": _PRODUCT_KNOWLEDGEBASE, "error": "unreadable manifest", "index_path": str(served)})
+    root = _research_root()
+    for path in sorted(root.glob("*.json.gz")) if root.exists() else []:
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as handle:
+                item = json.load(handle)
+            rows.append({
+                "knowledgebase": item.get("knowledgebase"), "documents": len(item.get("documents") or []),
+                "chunks": len(item.get("chunks") or []), "dense_index_available": bool(item.get("dense")),
+                "index_path": str(path),
+            })
+        except (OSError, json.JSONDecodeError):
+            rows.append({"knowledgebase": path.stem, "error": "unreadable index", "index_path": str(path)})
+    return tool_success(
+        _INSPECT, display=_table(("Knowledgebase", "Documents", "Chunks", "Dense"), [
+            (row.get("knowledgebase"), row.get("documents", "—"), row.get("chunks", "—"), row.get("dense_index_available", "—")) for row in rows
+        ]), analysis_type="corpus_status", operation="status",
+        knowledgebase_count=len(rows), results=rows, corpus_root=str(root), corpus_schema=_INDEX_SCHEMA,
+    )
+
+
+def _chunk_quality(index: Mapping[str, Any]) -> str:
+    chunks = index["chunks"]
+    sizes = [len(item["text"]) for item in chunks]
+    duplicate_count = len(sizes) - len({item["sha256"] for item in chunks})
+    result = {
+        "chunk_count": len(chunks), "document_count": len(index["documents"]),
+        "minimum_chars": min(sizes), "median_chars": statistics.median(sizes), "maximum_chars": max(sizes),
+        "short_chunks": sum(value < 120 for value in sizes), "long_chunks": sum(value > 2_000 for value in sizes),
+        "duplicate_chunks": duplicate_count,
+    }
+    return tool_success(_INSPECT, analysis_type="corpus_chunk_quality", operation="chunk_quality",
+                        knowledgebase=index["knowledgebase"], result=result,
+                        warnings=["Chunk-length checks describe index structure, not retrieval relevance."])
+
+
+def _document_similarity(index: Mapping[str, Any]) -> str:
+    """The 20 pairs of documents that share the largest part of their words."""
+    by_document: dict[str, set[str]] = {}
+    titles: dict[str, str] = {}
+    for item in index["chunks"]:
+        by_document.setdefault(item["document_id"], set()).update(_tokens(item["text"]))
+        titles[item["document_id"]] = item.get("title") or item["document_id"]
+    pairs = []
+    ids = sorted(by_document)
+    for left_index, left_id in enumerate(ids):
+        for right_id in ids[left_index + 1:]:
+            union = by_document[left_id] | by_document[right_id]
+            score = len(by_document[left_id] & by_document[right_id]) / len(union) if union else 0.0
+            pairs.append({"left": titles[left_id], "right": titles[right_id], "token_jaccard": round(score, 6)})
+    pairs.sort(key=lambda item: (-item["token_jaccard"], item["left"], item["right"]))
+    return tool_success(_INSPECT, analysis_type="corpus_document_similarity", operation="document_similarity",
+                        knowledgebase=index["knowledgebase"], results=pairs[:20],
+                        similarity_basis="document token-set Jaccard, not semantic embedding")
+
+
+def _query_expansion(index: dict[str, Any], query: str) -> str:
+    """What the word search finds with a few abbreviations spelled out, against what it finds without."""
+    expanded = _expanded_query(query)
+    original = _search_index(index, query, 10, "sparse")
+    expanded_rows = _search_index(index, expanded, 10, "sparse")
+    original_ids = {row["chunk_id"] for row in original}
+    expanded_ids = {row["chunk_id"] for row in expanded_rows}
+    return tool_success(
+        _INSPECT, analysis_type="corpus_query_expansion", operation="query_expansion",
+        knowledgebase=index["knowledgebase"], query=query, expanded_query=expanded,
+        original_result_count=len(original), expanded_result_count=len(expanded_rows),
+        added_chunks=sorted(expanded_ids - original_ids), lost_chunks=sorted(original_ids - expanded_ids),
+        expansion_basis="transparent polymer-name aliases only",
+    )
+
+
+def _retrieval_comparison(index: dict[str, Any], query: str) -> str:
+    """The hybrid ranking, and how its vector scores go with the word scores of the word search."""
+    sparse = _search_index(index, query, 10, "sparse")
+    if not index.get("dense"):
+        return tool_success(
+            _INSPECT, analysis_type="corpus_retrieval_comparison", operation="retrieval_comparison",
+            knowledgebase=index["knowledgebase"], query=query, dense_index_available=False,
+            results=sparse, correlation=None,
+            warnings=["Dense-versus-sparse comparison is unavailable until an explicit dense index is built."],
+        )
+    hybrid = _search_index(index, query, 10, "hybrid")
+    sparse_by_id = {row["chunk_id"]: row["sparse_score"] for row in sparse}
+    common = [row for row in hybrid if row["chunk_id"] in sparse_by_id]
+    correlation = _correlation([sparse_by_id[row["chunk_id"]] for row in common], [row["dense_score"] for row in common])
+    return tool_success(
+        _INSPECT, analysis_type="corpus_retrieval_comparison", operation="retrieval_comparison",
+        knowledgebase=index["knowledgebase"], query=query, dense_index_available=True,
+        results=hybrid, correlation=correlation,
+        scoring_basis="0.55 dense + 0.40 BM25 + transparent section boost",
+    )
+
+
 def inspect_literature_corpus(
     operation: Literal["status", "chunk_quality", "retrieval_comparison", "query_expansion", "document_similarity"] = "status",
     knowledgebase: str = "user-library",
     query: Optional[str] = None,
 ) -> str:
     """Inspect corpus state and retrieval quality without manufacturing prose."""
-    tool = "inspect_literature_corpus"
+    tool = _INSPECT
     operation = str(operation or "").casefold()
     allowed = {"status", "chunk_quality", "retrieval_comparison", "query_expansion", "document_similarity"}
     if operation not in allowed:
         return tool_error(tool, f"Unknown diagnostic operation: {operation}.", error_code="unknown_diagnostic")
     if operation == "status":
-        rows = []
-        served = _declared_bge10_manifest_path()
-        if served is not None and served.is_file():
-            try:
-                manifest = json.loads(served.read_text(encoding="utf-8"))
-                rows.append({
-                    "knowledgebase": manifest.get("knowledgebase"), "documents": manifest.get("n_documents"),
-                    "chunks": manifest.get("n_chunks"), "dense_index_available": True,
-                    "index_path": str(served.parent / str(manifest.get("index_path") or "")), "served_release": True,
-                })
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                rows.append({"knowledgebase": _PRODUCT_KNOWLEDGEBASE, "error": "unreadable manifest", "index_path": str(served)})
-        root = _research_root()
-        for path in sorted(root.glob("*.json.gz")) if root.exists() else []:
-            try:
-                with gzip.open(path, "rt", encoding="utf-8") as handle:
-                    item = json.load(handle)
-                rows.append({
-                    "knowledgebase": item.get("knowledgebase"), "documents": len(item.get("documents") or []),
-                    "chunks": len(item.get("chunks") or []), "dense_index_available": bool(item.get("dense")),
-                    "index_path": str(path),
-                })
-            except (OSError, json.JSONDecodeError):
-                rows.append({"knowledgebase": path.stem, "error": "unreadable index", "index_path": str(path)})
-        return tool_success(
-            tool, display=_table(("Knowledgebase", "Documents", "Chunks", "Dense"), [
-                (row.get("knowledgebase"), row.get("documents", "—"), row.get("chunks", "—"), row.get("dense_index_available", "—")) for row in rows
-            ]), analysis_type="corpus_status", operation=operation,
-            knowledgebase_count=len(rows), results=rows, corpus_root=str(root), corpus_schema=_INDEX_SCHEMA,
-        )
+        return _corpus_status()
     try:
         index = _load_index(knowledgebase)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         return tool_error(tool, str(error), error_code="corpus_read_failed")
-    chunks = list(index.get("chunks") or [])
-    if not chunks:
+    if not index.get("chunks"):
         return tool_error(tool, "The requested knowledgebase is empty.", error_code="empty_corpus", knowledgebase=index["knowledgebase"])
     if operation == "chunk_quality":
-        sizes = [len(item["text"]) for item in chunks]
-        duplicate_count = len(sizes) - len({item["sha256"] for item in chunks})
-        result = {
-            "chunk_count": len(chunks), "document_count": len(index["documents"]),
-            "minimum_chars": min(sizes), "median_chars": statistics.median(sizes), "maximum_chars": max(sizes),
-            "short_chunks": sum(value < 120 for value in sizes), "long_chunks": sum(value > 2_000 for value in sizes),
-            "duplicate_chunks": duplicate_count,
-        }
-        return tool_success(tool, analysis_type="corpus_chunk_quality", operation=operation,
-                            knowledgebase=index["knowledgebase"], result=result,
-                            warnings=["Chunk-length checks describe index structure, not retrieval relevance."])
+        return _chunk_quality(index)
     if operation == "document_similarity":
-        by_document: dict[str, set[str]] = {}
-        titles: dict[str, str] = {}
-        for item in chunks:
-            by_document.setdefault(item["document_id"], set()).update(_tokens(item["text"]))
-            titles[item["document_id"]] = item.get("title") or item["document_id"]
-        pairs = []
-        ids = sorted(by_document)
-        for left_index, left_id in enumerate(ids):
-            for right_id in ids[left_index + 1:]:
-                union = by_document[left_id] | by_document[right_id]
-                score = len(by_document[left_id] & by_document[right_id]) / len(union) if union else 0.0
-                pairs.append({"left": titles[left_id], "right": titles[right_id], "token_jaccard": round(score, 6)})
-        pairs.sort(key=lambda item: (-item["token_jaccard"], item["left"], item["right"]))
-        return tool_success(tool, analysis_type="corpus_document_similarity", operation=operation,
-                            knowledgebase=index["knowledgebase"], results=pairs[:20],
-                            similarity_basis="document token-set Jaccard, not semantic embedding")
+        return _document_similarity(index)
     if not str(query or "").strip():
         return tool_error(tool, f"query is required for {operation}.", error_code="missing_query")
     if operation == "query_expansion":
-        expanded = _expanded_query(query or "")
-        original = _search_index(index, query or "", 10, "sparse")
-        expanded_rows = _search_index(index, expanded, 10, "sparse")
-        original_ids = {row["chunk_id"] for row in original}
-        expanded_ids = {row["chunk_id"] for row in expanded_rows}
-        return tool_success(
-            tool, analysis_type="corpus_query_expansion", operation=operation,
-            knowledgebase=index["knowledgebase"], query=query, expanded_query=expanded,
-            original_result_count=len(original), expanded_result_count=len(expanded_rows),
-            added_chunks=sorted(expanded_ids - original_ids), lost_chunks=sorted(original_ids - expanded_ids),
-            expansion_basis="transparent polymer-name aliases only",
-        )
-    sparse = _search_index(index, query or "", 10, "sparse")
-    if not index.get("dense"):
-        return tool_success(
-            tool, analysis_type="corpus_retrieval_comparison", operation=operation,
-            knowledgebase=index["knowledgebase"], query=query, dense_index_available=False,
-            results=sparse, correlation=None,
-            warnings=["Dense-versus-sparse comparison is unavailable until an explicit dense index is built."],
-        )
-    hybrid = _search_index(index, query or "", 10, "hybrid")
-    sparse_by_id = {row["chunk_id"]: row["sparse_score"] for row in sparse}
-    common = [row for row in hybrid if row["chunk_id"] in sparse_by_id]
-    correlation = _correlation([sparse_by_id[row["chunk_id"]] for row in common], [row["dense_score"] for row in common])
-    return tool_success(
-        tool, analysis_type="corpus_retrieval_comparison", operation=operation,
-        knowledgebase=index["knowledgebase"], query=query, dense_index_available=True,
-        results=hybrid, correlation=correlation,
-        scoring_basis="0.55 dense + 0.40 BM25 + transparent section boost",
-    )
-
+        return _query_expansion(index, query)
+    return _retrieval_comparison(index, query)
