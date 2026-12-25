@@ -1079,6 +1079,15 @@ class _ScenarioInputError(ValueError):
         self.details = details
 
 
+def _refusal(tool: str, error: Exception, error_code: str = "", **more: Any) -> str:
+    """The tool's answer to a refused input: the error's own code and details, or error_code when it has none."""
+    if isinstance(error, _InputError):
+        return tool_error(tool, str(error), error_code=error.code, **error.detail, **more)
+    if hasattr(error, "error_code"):
+        return tool_error(tool, str(error), error_code=error.error_code, **error.details, **more)
+    return tool_error(tool, str(error), error_code=error_code, **more)
+
+
 def _invalid_field(field: str, message: str, supplied: Any) -> _ScenarioInputError:
     """The error for one field whose supplied value the plant cannot run."""
     return _ScenarioInputError(message, error_code="invalid_scenario", field=field, supplied=supplied)
@@ -4703,18 +4712,8 @@ def _lookup_campaign_process_records(
             polymers = _expand_polymers(supplied_polymers, "target polymer")
         if solvent:
             resolved_solvent = _resolve_solvent(solvent)
-    except _ScenarioInputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        )
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
     except ValueError as error:
-        return tool_error(
-            tool, str(error), error_code="invalid_admitted_record_query",
-        )
+        return _refusal(tool, error, "invalid_admitted_record_query")
     try:
         payload = tea_ranking.consume_campaign_lookup(
             fingerprint=campaign_fingerprint,
@@ -4724,9 +4723,7 @@ def _lookup_campaign_process_records(
             allow_partial=allow_partial_campaign,
         )
     except tea_ranking.CampaignConsumeError as error:
-        return tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        )
+        return _refusal(tool, error)
     return tool_success(
         tool,
         analysis_type="campaign_process_records",
@@ -5533,9 +5530,7 @@ def evaluate_process(
     try:
         order = _screen_to_economics_order_token(screen_to_economics_order)
     except _ScenarioInputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        )
+        return _refusal(tool, error)
     if not token:
         return tool_error(
             tool,
@@ -5686,9 +5681,7 @@ def evaluate_process(
             if process_configs is not None:
                 _refuse_process_config_items(process_configs)
         except _ScenarioInputError as error:
-            return tool_error(
-                tool, str(error), error_code=error.error_code, **error.details,
-            )
+            return _refusal(tool, error)
         if process_config is not None and process_configs is not None:
             return tool_error(
                 tool,
@@ -5733,9 +5726,7 @@ def evaluate_process(
             try:
                 _refuse_process_config_ingest(process_config)
             except _ScenarioInputError as error:
-                return tool_error(
-                    tool, str(error), error_code=error.error_code, **error.details,
-                )
+                return _refusal(tool, error)
         forwarded = dict(kwargs)
         if process_config is not None:
             forwarded["scenario"] = process_config
@@ -5777,9 +5768,7 @@ def evaluate_process(
             kwargs.get("handle"), kwargs.get("row_id"),
         )
     except _ScenarioInputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        )
+        return _refusal(tool, error)
     if (
         "feed_mass_fractions" not in forwarded
         and isinstance(exact.get("feed_mass_fractions"), dict)
@@ -5922,10 +5911,8 @@ _SPECIFIC_VOLUME_AXIS = {
 }
 
 
-class DensityTableRefuse(Exception):
-    def __init__(self, error_code: str, message: str, **data: Any) -> None:
-        super().__init__(message)
-        self.error_code, self.message, self.data = error_code, message, data
+class DensityTableRefuse(_ScenarioInputError):
+    """The validated density table is missing, or is not the one pinned here."""
 
 
 @lru_cache(maxsize=1)
@@ -5935,7 +5922,9 @@ def _density_table() -> dict[str, Any]:
     import duckdb
     path = Path(os.environ.get("DISSOLVE_DENSITY_TABLE") or _DENSITY_TABLE_DEFAULT)
     if not path.is_file():
-        raise DensityTableRefuse("density_table_missing", f"validated density table missing at {path}", path=str(path))
+        raise DensityTableRefuse(
+            f"validated density table missing at {path}", error_code="density_table_missing", path=str(path),
+        )
     con = duckdb.connect(str(path), read_only=True)
     try:
         cols = [c[0] for c in con.execute("DESCRIBE density_validated").fetchall()]
@@ -5948,7 +5937,7 @@ def _density_table() -> dict[str, Any]:
     digest = hashlib.sha256(json.dumps([rows, meta], default=str, sort_keys=True).encode()).hexdigest()
     if digest != _DENSITY_TABLE_CONTENT_DIGEST:
         raise DensityTableRefuse(
-            "density_table_digest_mismatch", "validated density table content digest mismatch",
+            "validated density table content digest mismatch", error_code="density_table_digest_mismatch",
             path=str(path), digest=digest, expected=_DENSITY_TABLE_CONTENT_DIGEST,
         )
     by_key: dict[str, dict[str, Any]] = {}
@@ -6679,9 +6668,7 @@ def rank_landscape(
     try:
         order = _screen_to_economics_order_token(screen_to_economics_order)
     except _ScenarioInputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.error_code, **error.details,
-        )
+        return _refusal(tool, error)
     source_token = str(source or "process_rows").strip().casefold()
     operation_token = str(operation or "pareto_dominance").strip().casefold()
     grouping_token = str(
@@ -6988,12 +6975,7 @@ def evaluate_tea_lca_scenarios(
             scenarios, screening_shortlist, held_process_basis, handle, row_id,
         )
     except _ScenarioInputError as error:
-        return tool_error(
-            tool,
-            str(error),
-            error_code=error.error_code,
-            **error.details,
-        )
+        return _refusal(tool, error)
     if len(scenarios) > 20:
         return tool_error(
             tool, "At most 20 scenarios may run per call",
@@ -7005,20 +6987,8 @@ def evaluate_tea_lca_scenarios(
             _scenario_config(item, require_complete_twelve=True)
             for item in scenarios
         ]
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
-
-    except _ScenarioInputError as error:
-        return tool_error(
-            tool,
-            str(error),
-            error_code=error.error_code,
-            **error.details,
-        )
     except (TypeError, ValueError) as error:
-        return tool_error(tool, str(error), error_code="invalid_scenario")
+        return _refusal(tool, error, "invalid_scenario")
     refusal = _unconfirmed_live_tea_error(
         tool, configs, engine_mode, confirm_live_tea,
     )
@@ -7914,12 +7884,8 @@ def evaluate_stored_route_tea_lca(
         precipitation = _finite(selected_precipitation_c, "precipitation_temperature_c")
         if capacity <= 0:
             raise ValueError("processing_capacity_mt_per_yr must be positive")
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
     except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_route_basis")
+        return _refusal(tool, error, "invalid_route_basis")
     expected = {
         str(item.get("dissolved_polymer")) for item in route.get("steps") or []
         if item.get("dissolved_polymer")
@@ -8440,20 +8406,8 @@ def analyze_tea_sensitivity(
         )
         baseline = _scenario_config(scenario, require_complete_twelve=True)
         requested_values = [] if values is None else [_finite(value, field) for value in values]
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
-
-    except _ScenarioInputError as error:
-        return tool_error(
-            tool,
-            str(error),
-            error_code=error.error_code,
-            **error.details,
-        )
     except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_sensitivity_basis")
+        return _refusal(tool, error, "invalid_sensitivity_basis")
     if not requested_values:
         baseline_key = _key_without(baseline, field)
         requested_values = sorted({
