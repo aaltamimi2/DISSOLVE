@@ -75,7 +75,7 @@ def held_surfaces(monkeypatch, tmp_path):
     return artifacts
 
 
-# --- from test_contaminant_aliases.py: Commit F: table lookup + served identity. No query-time parser.
+# --- The table of names, CAS numbers and compound IDs
 _ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -339,7 +339,7 @@ def test_served_catalog_marks_only_cas_verified_as_identity_verified():
         assert row["pubchem_cid"] == "8343"
 
 
-# --- from test_contaminant_cli.py: v3 §8 commit 1: /contaminant CLI skin, not a solvents bind.
+# --- The /contaminant command
 def _app(tmp_path, monkeypatch, **kwargs):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     buf = io.StringIO()
@@ -687,7 +687,7 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     assert "dft=not_run" in ok
 
 
-# --- from test_contaminant_leftovers_cl1.py: CL-1: validate contaminant_mode before the empty-contaminants short-circuit.
+# --- Planner: what is refused, and that a plain plan stays plain
 _DEHP = "di-(2-ethylhexyl) phthalate (DEHP)"
 
 
@@ -738,7 +738,7 @@ def test_auto_without_contaminants_is_identical_to_unset():
     assert "contaminant_removal" not in unset and "wash" not in (unset.get("best_sequence") or [])
 
 
-# --- from test_contaminant_leftovers_cl2.py: CL-2: omit a wash that cannot run; publish positions_considered with reasons.
+# --- Planner: a wash is placed where it can run, or left out with its reasons
 _TRIPLE = ["LDPE", "PET", "EVOH"]
 
 
@@ -805,7 +805,7 @@ def test_the_rule_places_one_safe_wash_where_it_reaches_every_product():
         assert removal["wash"]["excluded"]["prior_product_not_covered"] > 0
 
 
-# --- from test_contaminant_leftovers_cl3.py: CL-3: unspecified_not_a_strap_basis stays; name whether leaching exists.
+# --- An unspecified miscibility is no basis for STRAP; the answer names the leaching basis
 _PFOA = "Perfluorooctanoic Acid"
 
 
@@ -850,7 +850,7 @@ def test_evaluator_path_carries_the_same_fields():
     assert payload["leaching_basis_solvents"]
 
 
-# --- from test_contaminant_planner_embed.py: v3 §8.3–§8.4: leaching embed plus STRAP stamp on remaining-polymer others.
+# --- Planner: STRAP judged at each stage, and the wash for a whole feed
 _PAIR = ["LDPE", "EVOH"]
 
 
@@ -1029,7 +1029,7 @@ def test_a_clashing_wash_is_excluded_and_never_refuses_the_plan(monkeypatch):
     assert all(item.get("step_kind") != "wash" for item in steps)
 
 
-# --- from test_contaminant_refusals.py: v1 hold-to 3 / v3 §6: distinct absence codes, including unspecified STRAP.
+# --- Each kind of missing data has its own refusal code
 def test_bfr_class_uses_family_code_not_junk_code():
     bfr = _data(C.screen_contaminant_leaching("LDPE", ["BFR"]))
     junk = _data(C.screen_contaminant_leaching("LDPE", ["xyzzy-not-a-contaminant"]))
@@ -1096,7 +1096,7 @@ def test_specified_rt_fallback_still_passes_strap():
     assert [item["miscibility_regime"] for item in row["contaminants"]] == ["rt"]
 
 
-# --- from test_cosmo_logp.py: ORCA_LOGP_SCOPE.v1 accept tests.
+# --- New partition coefficients from COSMO-RS
 COSMOBASE = cl.DEFAULT_COSMOBASE_SOLVENTS_DIR
 
 
@@ -2568,7 +2568,7 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(held_surface
     assert coverage["n_orca"] == 5
 
 
-# --- from test_campaign_basis.py: campaign_basis.v1 projection: held switches join without a campaign rerun.
+# --- What a TEA campaign held fixed, and requests that differ from it
 _PAIR_CAMPAIGN = tea_ranking.SHIPPED_CAMPAIGN / "run_definition.json"
 
 
@@ -2767,7 +2767,7 @@ def test_declared_switch_in_fixed_fields_is_held_not_stamped():
     assert result["mismatches"][0]["requested_value"] is False
 
 
-# --- from test_campaign_consume.py: Bind a registered campaign to lookup without ingesting JSONL into cache.
+# --- Looking up a registered TEA campaign without adding it to the cache
 _SEALED = tea_ranking.SHIPPED_CAMPAIGN
 
 

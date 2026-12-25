@@ -50,7 +50,7 @@ def _nothing_live(monkeypatch):
     assert commands == [] and hosts == []
 
 
-# --- from test_chem21_she.py: CHEM21 SH&E scorer and G-score-alternative rerank (spec v2).
+# --- CHEM21 scores and the screens that rank by them
 _GREEN_IDENT_QUERY = dict(
     feed_polymers=["LDPE", "PP"], target_polymer="LDPE", limit=3,
 )
@@ -575,7 +575,7 @@ def test_unknown_metric_still_refuses():
     assert out["success"] is False and out["error_code"] == "invalid_metric"
 
 
-# --- from test_pubchem_snapshot.py: PubChem snapshot cache and explicit CID fetch. Not a test_safety*.py inventory.
+# --- The PubChem snapshot and the explicit fetch by compound ID
 _SNAPSHOT = safety._SNAPSHOT_DEFAULT
 
 
@@ -866,7 +866,7 @@ def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
     assert os.path.expanduser(snap["path"]) == str(_SNAPSHOT)
 
 
-# --- from test_evaluate_safety_standing.py: evaluate / lookup comparison rows stamp safety_standing.
+# --- The safety standing on TEA lookup and evaluation rows
 
 
 def _record_by_label(label: str) -> dict:
@@ -1089,7 +1089,7 @@ def test_sensitivity_row_helper_copies_legal_standing():
     assert "excluded" not in skipped["safety_standing"]
 
 
-# --- from test_finish_wash_safe.py: v3 §8 commit 2: finish() is wash-safe. Fixture plus omitted-contaminants inertness.
+# --- A finished route with a wash step
 def _dissolution(polymer: str, solvent: str, temperature_c: float, **extra) -> dict:
     return {
         "dissolved_polymer": polymer,
@@ -1244,7 +1244,7 @@ def test_wash_selectivity_does_not_enter_bottlenecks():
     assert "wash" not in finished["solvent_mapping"]
 
 
-# --- from test_cli_safety.py: HAZARD_METHODS_CLI_SPEC.v1: /safety print-only copy, not a score rewrite.
+# --- The /safety command and the doctor's check of the published counts
 _ROOT = Path(__file__).resolve().parents[1]
 
 

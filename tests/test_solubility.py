@@ -34,7 +34,7 @@ def _nothing_live(monkeypatch):
     assert commands == [] and hosts == []
 
 
-# --- from test_lookup_parity.py: §10.1 lookup capability-parity on evaluate_process(mode=lookup).
+# --- Looking up stored TEA records
 _LOOKUP_METRIC_TOKENS = (
     "etox", "htc", "htnc", "electricity", "heating", "cooling", "energy",
 )
@@ -285,7 +285,7 @@ def test_record_form_is_echoed_and_does_not_reshape(monkeypatch):
     assert unknown.get("error_code") == "unknown_admitted_record_form"
 
 
-# --- from test_solvent_scope.py: `/solvents` toggle — first wiring slice against SOLVENTS_TOGGLE_SPEC.rev2.
+# --- The solvent scope: common or all, and the /solvents command
 
 
 def test_freeze_set_is_closed():
@@ -538,7 +538,7 @@ def test_resolve_solvent_stays_on_the_990():
         assert "n-methyl-2-pyrrolidinone" not in thermo.get_available_solvents()
 
 
-# --- from test_thermal_retirement.py: Accept tests for retiring the thermal estimator from the agent surface.
+# --- Thermal properties: measured values, and an estimate the agent does not offer
 # Spec omitted PSMILES; PET reconstruction is not unique.
 _HDPE_PSMILES = "[*]CC[*]"
 
