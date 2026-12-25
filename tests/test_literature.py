@@ -134,6 +134,23 @@ def test_a_weak_best_match_is_reported_as_low_confidence(monkeypatch, top_score,
     assert data["floor"] is None  # a floor comes from the index, and this one names none
 
 
+def test_the_expansion_diagnostic_shows_the_expansion_the_search_uses(monkeypatch):
+    texts = {"c-short": "dmso solvent", "c-long": "dimethyl sulfoxide solvent", "c-strap": "targeted recovery"}
+    index = _index([_chunk(chunk_id, text, section="other") for chunk_id, text in texts.items()])
+    monkeypatch.setattr(research, "_load_index", lambda knowledgebase: index)
+
+    def expansion(query: str) -> tuple:
+        data = parse_tool_result(research.inspect_literature_corpus("query_expansion", query=query))["data"]
+        served = {row["chunk_id"] for row in research._search_index(index, query, 10, "sparse")}
+        assert data["expanded_result_count"] == len(served) and set(data["added_chunks"]) <= served
+        return data["expanded_query"], data["original_result_count"], data["added_chunks"], data["lost_chunks"]
+
+    assert expansion("DMSO") == ("DMSO dimethyl sulfoxide dimethylsulfoxide", 1, ["c-long"], [])
+    assert expansion("dimethyl sulfoxide") == ("dimethyl sulfoxide dmso", 1, ["c-short"], [])
+    assert expansion("solvent") == ("solvent", 2, [], [])
+    assert expansion("strap") == ("strap", 0, [], [])  # not in the lexicon, so the search does not spell it out
+
+
 def test_a1l_search_defaults_and_ingest_home():
     search = inspect.signature(research.search_literature_corpus)
     assert search.parameters["knowledgebase"].default == "t5-indexed-unsealed"

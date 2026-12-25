@@ -38,8 +38,8 @@ from .pair_reranker import (
     PAIR_RERANK_MODE, PAIR_RERANKER_ID, PAIR_RERANKER_REVISION, WINDOW, pair_rerank_enabled, reorder_window,
 )
 from .passage_ranking import (
-    _HYBRID_DENSE_WEIGHT, _HYBRID_SPARSE_WEIGHT, Candidate, _abstention_floor, _boosted_ranking, _match_words,
-    _RankedCandidates, _tokens, _zscore_ranking, coverage_star, fuse_rrf60,
+    _HYBRID_DENSE_WEIGHT, _HYBRID_SPARSE_WEIGHT, Candidate, _abstention_floor, _bm25_query_tokens, _boosted_ranking,
+    _match_words, _RankedCandidates, _tokens, _zscore_ranking, coverage_star, fuse_rrf60,
 )
 from .strict_check import STRICT_DEPTHS, _strictly_verified
 
@@ -852,13 +852,14 @@ def _rank_candidates(
     w_sparse: float = _HYBRID_SPARSE_WEIGHT,
     rerank_mode: str = "off",
     apply_gate: bool = True,
+    expand: bool = True,
 ) -> _RankedCandidates:
     """Rank one query against one index, and record what the ranking rested on.
 
     With ``apply_gate`` a query below the floor stops before any ranking, as the served tool stops. The observer clears
-    it to record the ranking that the gate suppressed.
+    it to record the ranking that the gate suppressed. Without ``expand`` the words the lexicon adds are left out.
     """
-    found = _match_words(index, query)
+    found = _match_words(index, query, expand)
     if found.zero_hit_reason(gate=apply_gate):
         return found
     chunks, sparse_raw = found.chunks, found.sparse_raw
@@ -890,11 +891,12 @@ def _search_index(
     w_sparse: float = _HYBRID_SPARSE_WEIGHT,
     rerank_mode: str = "off",
     apply_gate: bool | None = None,
+    expand: bool = True,
 ) -> list[dict[str, Any]]:
     """Ranked rows to ``top_k``; the lexical gate applies as served (off unless DISSOLVE_LITERATURE_GATE=on)."""
     ranking = _rank_candidates(
         index, query, mode, w_dense=w_dense, w_sparse=w_sparse, rerank_mode=rerank_mode,
-        apply_gate=literature_gate_on() if apply_gate is None else apply_gate,
+        apply_gate=literature_gate_on() if apply_gate is None else apply_gate, expand=expand,
     )
     return _ranked_search_rows(index, ranking.ranked, top_k, ranking.coverage_by_id, floor=ranking.floor)
 
@@ -1171,16 +1173,6 @@ def _correlation(left: list[float], right: list[float]) -> float | None:
     return numerator / denominator if denominator else None
 
 
-def _expanded_query(query: str) -> str:
-    aliases = {
-        "ldpe": "low density polyethylene", "hdpe": "high density polyethylene",
-        "pet": "polyethylene terephthalate", "evoh": "ethylene vinyl alcohol",
-        "strap": "solvent targeted recovery precipitation",
-    }
-    additions = [phrase for token, phrase in aliases.items() if token in _tokens(query)]
-    return " ".join([query, *additions]).strip()
-
-
 _INSPECT = "inspect_literature_corpus"
 
 
@@ -1254,18 +1246,18 @@ def _document_similarity(index: Mapping[str, Any]) -> str:
 
 
 def _query_expansion(index: dict[str, Any], query: str) -> str:
-    """What the word search finds with a few abbreviations spelled out, against what it finds without."""
-    expanded = _expanded_query(query)
-    original = _search_index(index, query, 10, "sparse")
-    expanded_rows = _search_index(index, expanded, 10, "sparse")
+    """What the word search finds, against what it would find without the words that the lexicon adds to the query."""
+    added = _bm25_query_tokens(query)[len(_tokens(query)):]
+    original = _search_index(index, query, 10, "sparse", expand=False)
+    expanded_rows = _search_index(index, query, 10, "sparse")
     original_ids = {row["chunk_id"] for row in original}
     expanded_ids = {row["chunk_id"] for row in expanded_rows}
     return tool_success(
         _INSPECT, analysis_type="corpus_query_expansion", operation="query_expansion",
-        knowledgebase=index["knowledgebase"], query=query, expanded_query=expanded,
+        knowledgebase=index["knowledgebase"], query=query, expanded_query=" ".join([query, *added]).strip(),
         original_result_count=len(original), expanded_result_count=len(expanded_rows),
         added_chunks=sorted(expanded_ids - original_ids), lost_chunks=sorted(original_ids - expanded_ids),
-        expansion_basis="transparent polymer-name aliases only",
+        expansion_basis="polymer and solvent abbreviations and their full names, from the search's own lexicon",
     )
 
 

@@ -255,11 +255,11 @@ class _RankedCandidates:
         return None
 
 
-def _match_words(index: Mapping[str, Any], query: str) -> _RankedCandidates:
-    """A search before anything is ranked."""
+def _match_words(index: Mapping[str, Any], query: str, expand: bool = True) -> _RankedCandidates:
+    """A search before anything is ranked; without ``expand``, by the query's own words only."""
     chunks = list(index.get("chunks") or [])
     terms = _passage_terms(chunks)
-    sparse_raw = _query_sparse_raw(query, terms)
+    sparse_raw = _query_sparse_raw(query, terms) if expand else _bm25(_tokens(query), terms)
     coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
     return _RankedCandidates(chunks, sparse_raw, coverage_by_id, star, _abstention_floor(index))
 
