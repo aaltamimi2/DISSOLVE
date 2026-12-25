@@ -5696,10 +5696,11 @@ def _plant_success_with_null_msp(
     poison=None,
     msp=None,
 ):
-    real_run = tea._run
+    """The stored result comes back a success with this MSP, before _run refuses non-finite metrics."""
+    real_result = tea._cached_result
 
-    def planted(config, engine_mode, timeout_seconds):
-        result = copy.deepcopy(real_run(config, engine_mode, timeout_seconds))
+    def planted(config):
+        result = real_result(config)
         if poison is not None and not poison(config, result):
             return result
         planted_result = dict(result)
@@ -5715,7 +5716,7 @@ def _plant_success_with_null_msp(
             planted_result["error"] = error
         return planted_result
 
-    monkeypatch.setattr(tea, "_run", planted)
+    monkeypatch.setattr(tea, "_cached_result", planted)
 
 
 def _plant_success_with_null_gwp(monkeypatch, *, poison=None):
@@ -5976,10 +5977,10 @@ def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
     c1, sibling = _two_c1_records()
     cashflow_polymer = c1["config"]["target_plastic"]
     _forbid_live(monkeypatch)
-    real_run = tea._run
+    real_result = tea._cached_result
 
-    def planted(config, engine_mode, timeout_seconds):
-        result = copy.deepcopy(real_run(config, engine_mode, timeout_seconds))
+    def planted(config):
+        result = real_result(config)
         planted_result = dict(result)
         tea_block = dict(result.get("tea") or {})
         tea_block["msp_usd_per_kg"] = None
@@ -5995,7 +5996,7 @@ def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
             )
         return planted_result
 
-    monkeypatch.setattr(tea, "_run", planted)
+    monkeypatch.setattr(tea, "_cached_result", planted)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_configs=[

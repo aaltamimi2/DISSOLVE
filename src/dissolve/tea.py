@@ -4733,7 +4733,7 @@ def _cached_result(config: dict[str, Any]) -> dict[str, Any] | None:
             "engine_mode": "cache", "cache_match_status": "exact",
             "cache_record_label": f"core-grid:{tea_sweep_store.partition_id(key)}", "config": config,
         })
-        return _coerce_nonfinite_served_tea(stored)
+        return stored
     result = copy.deepcopy(record["result"])
     operations = result.get("operations") or {}
     if _record_energy_is_legacy(record):
@@ -4749,12 +4749,12 @@ def _cached_result(config: dict[str, Any]) -> dict[str, Any] | None:
         "engine_mode": "cache", "cache_match_status": "exact",
         "cache_record_label": record["label"], "config": config,
     })
-    return _coerce_nonfinite_served_tea(result)
+    return result
 
 
 def _run(config: dict[str, Any], engine_mode: str, timeout_seconds: int) -> dict[str, Any]:
     """auto serves the stored live result for exactly this configuration, else runs live; live always runs.
-    Neither answers unless live TEA works."""
+    Neither answers unless live TEA works, and neither succeeds without finite MSP, TCI and AOC."""
     mode = str(engine_mode or "auto").strip().casefold()
     if mode not in _ENGINE_MODES:
         return {"success": False, "error": "engine_mode must be auto or live", "error_type": "invalid_engine_mode"}
@@ -4762,7 +4762,7 @@ def _run(config: dict[str, Any], engine_mode: str, timeout_seconds: int) -> dict
     if blocker is not None:
         return {**blocker, "engine_mode": mode, "cache_match_status": "not_consulted", "config": config}
     if mode == "auto" and (cached := _cached_result(config)) is not None:
-        return cached
+        return _coerce_nonfinite_served_tea(cached)
     result = _live(config, timeout_seconds)
     result.update({
         "engine_mode": "live", "cache_match_status": "bypassed" if mode == "live" else "miss",
@@ -5145,8 +5145,7 @@ def _coerce_nonfinite_served_tea(result: dict[str, Any]) -> dict[str, Any]:
     """Refuse success when a served TEA metric is not finite.
 
     Bound to the metric, not to an input such as 100 wt%. Idempotent on
-    already-failed results. Parent-side counterpart of the worker refusal
-    so a mocked ``_run`` cannot resurrect the sort TypeError.
+    already-failed results. Parent-side counterpart of the worker refusal.
     """
     if not isinstance(result, dict) or result.get("success") is not True:
         return result
@@ -8034,13 +8033,7 @@ def evaluate_tea_lca_scenarios(
     )
     if refusal is not None:
         return refusal
-    results = []
-    for config in configs:
-        results.append(
-            _coerce_nonfinite_served_gwp(
-                _coerce_nonfinite_served_tea(_run(config, engine_mode, timeout))
-            )
-        )
+    results = [_coerce_nonfinite_served_gwp(_run(config, engine_mode, timeout)) for config in configs]
     labels = [str(item.get("label") or f"scenario-{index}") for index, item in enumerate(scenarios, 1)]
     rows = [_comparison_row(label, result) for label, result in zip(labels, results)]
     if field_origins is not None:
@@ -9045,9 +9038,9 @@ def evaluate_stored_route_tea_lca(
         except ValueError as error:
             return tool_error(tool, str(error), error_code="invalid_route_stage", stage=index)
         else:
-            result = _coerce_nonfinite_served_gwp(_coerce_nonfinite_served_tea(
+            result = _coerce_nonfinite_served_gwp(
                 _run(config, engine_mode, max(1, min(int(timeout_seconds), 600)))
-            ))
+            )
             if (
                 result.get("success") is not True
                 and allow_screening_estimate
@@ -9496,20 +9489,12 @@ def analyze_tea_sensitivity(
     )
     if refusal is not None:
         return refusal
-    results = [
-        _coerce_nonfinite_served_tea(
-            _run(
-                {**baseline, field: value},
-                engine_mode,
-                max(1, min(int(timeout_seconds), 600)),
-            )
-        )
-        for value in requested_values
-    ]
+    timeout = max(1, min(int(timeout_seconds), 600))
+    results = [_run(config, engine_mode, timeout) for config in sweep_configs]
     rows = []
-    for value, result in zip(requested_values, results):
+    for value, config, result in zip(requested_values, sweep_configs, results):
         measured = _metric(result, metric) if result.get("success") else None
-        run_config = dict(result.get("config") or {**baseline, field: value})
+        run_config = dict(result.get("config") or config)
         row = {
             "parameter": field, "value": value, "metric": metric,
             "metric_value": measured, "success": bool(result.get("success")),
