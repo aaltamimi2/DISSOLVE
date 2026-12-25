@@ -226,7 +226,6 @@ def record_tool_call(
     args: dict[str, Any],
     exact: Any = None,
     handle: str | None = None,
-    display: str | None = None,
     source_basis: str | None = None,
 ) -> None:
     """Append one call to the active turn.
@@ -534,25 +533,16 @@ def bind_handle_rows(record: dict[str, Any], handle: str) -> Iterator[None]:
 
 def candidate_evidence(
     context: dict[str, Any] | None,
-    accepted_shapes: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Rows a previous tool left behind, plus whatever it recorded about them.
 
-    Returns `(rows, source)`. `source` is passed through as stored — see the
-    module docstring on why shape gating is not done here. `accepted_shapes` is
-    accepted and honoured only when the stored source already carries a `shape`,
-    so a caller that relies on it still works and a caller that does not is
-    unaffected.
+    Returns copies of the rows, and `source` as stored.
     """
     if not context:
         return [], None
     rows = [dict(item) for item in (context.get("last_candidates") or [])]
     source = context.get("last_candidates_source")
-    source = dict(source) if isinstance(source, dict) else None
-    if accepted_shapes and source is not None and source.get("shape") is not None:
-        if source["shape"] not in accepted_shapes:
-            return [], source
-    return rows, source
+    return rows, dict(source) if isinstance(source, dict) else None
 
 
 def resolve_candidate_argument(

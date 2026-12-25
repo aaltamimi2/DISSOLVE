@@ -744,12 +744,10 @@ def _invoke(name, kwargs):
         return None, _refuse("tool_exception", error=f"{type(e).__name__}: {e}")
 
 def _emit(name, kwargs, out, exact, handle=None, display=None, source_basis=None):
+    # display is stored with the handle or inside exact, so it is not used here; the web app passes these by position
     rec = current_tool_session()
     if rec is not None:
-        record_tool_call(
-            rec, tool=name, args=kwargs, exact=exact, handle=handle,
-            display=display, source_basis=source_basis,
-        )
+        record_tool_call(rec, tool=name, args=kwargs, exact=exact, handle=handle, source_basis=source_basis)
         note_in_play(rec, kwargs)
         append_reported(rec, out)
     return out
@@ -844,9 +842,7 @@ def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
         rec = current_tool_session()
         stored = load_handle(rec, token) if rec is not None and token else None
         if stored is not None and out.get("available"):
-            return _emit(
-                name, kwargs, out, out, token, None, stored.get("source_basis"),
-            )
+            return _emit(name, kwargs, out, out, token, source_basis=stored.get("source_basis"))
         return _emit(name, kwargs, out, out)
     if name not in BY_NAME:
         out = _refuse("unknown_tool", name=name)
@@ -907,24 +903,24 @@ def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
     if err:
         return _emit(name, kwargs, err, err)
     parsed = {**parsed, "data": _bound_logs(parsed["data"])}
-    data, display = parsed["data"], parsed.get("display")
+    data = parsed["data"]
     if not data.get("success"):
         out = to_contract(parsed, None)
         if out.get("refusal") == "unknown_solvents" and not (data.get("near_miss_solvents") or data.get("suggested_solvents")):
             out["near_miss_solvents"] = _near_miss(data)
-        return _emit(name, kwargs, out, parsed, display=display)
+        return _emit(name, kwargs, out, parsed)
     basis = source_basis_for(name, data, call_kwargs)
     if not basis:
         out = _refuse("no_honest_basis", tool=name)
-        return _emit(name, kwargs, out, parsed, display=display)
+        return _emit(name, kwargs, out, parsed)
     guard = _ambiguous(call_kwargs, data)
     if guard:
-        return _emit(name, kwargs, guard, parsed, display=display, source_basis=basis)
-    payload = _issue_handle(record, name, basis, data, to_contract(parsed, basis), display)
+        return _emit(name, kwargs, guard, parsed, source_basis=basis)
+    payload = _issue_handle(record, name, basis, data, to_contract(parsed, basis), parsed.get("display"))
     handle = payload.get("handle") if payload.get("available") else None
     if handle:
-        return _emit(name, kwargs, payload, None, handle, None, basis)
-    return _emit(name, kwargs, payload, parsed, None, display, basis)
+        return _emit(name, kwargs, payload, None, handle, source_basis=basis)
+    return _emit(name, kwargs, payload, parsed, source_basis=basis)
 
 SYSTEM_PROMPT = """\
 You are DISSOLVE v12, a thermodynamic analysis agent. You have tools. You
