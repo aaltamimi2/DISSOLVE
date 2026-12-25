@@ -18,6 +18,7 @@ import sys
 import textwrap
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -2117,14 +2118,8 @@ def _wash_cited_basis(step: Mapping[str, Any]) -> tuple[list[str], dict[str, str
     return missing, cited
 
 
-def _refuse_wash_not_derived(
-    tool: str,
-    *,
-    stage: int,
-    step: Mapping[str, Any],
-    route: Mapping[str, Any],
-    position_zero: bool,
-) -> str:
+def _wash_not_derived(stage: int, step: Mapping[str, Any], route: Mapping[str, Any]) -> _ScenarioInputError:
+    position_zero = stage == 1
     missing, cited = _wash_cited_basis(step)
     message = (
         "A position-0 wash has no cited solvent-charge, vessel, residence, "
@@ -2132,8 +2127,7 @@ def _refuse_wash_not_derived(
         if position_zero else
         "A later-position wash is not stage-1 feed-basis TEA."
     )
-    return tool_error(
-        tool,
+    return _ScenarioInputError(
         message,
         error_code="stage_basis_not_derived",
         named_blocker="incomplete_stage_basis_grid",
@@ -3844,12 +3838,9 @@ def _would_start_live_child(config: dict[str, Any], engine_mode: str) -> bool:
     return _cache_index().get(key) is None and _sweep_lookup(key, decode=False) is None
 
 
-def _unconfirmed_live_tea_error(
-    tool: str,
-    configs: Sequence[dict[str, Any]],
-    engine_mode: str,
-    confirm_live_tea: Optional[bool],
-) -> str | None:
+def _refuse_unconfirmed_live_tea(
+    configs: Sequence[dict[str, Any]], engine_mode: str, confirm_live_tea: Optional[bool],
+) -> None:
     """Refuse before any child when live work is requested without confirm, or engine_mode is not auto or live.
 
     Applies to screening_shortlist, a scenarios list, a stored route,
@@ -3857,13 +3848,15 @@ def _unconfirmed_live_tea_error(
     """
     named_mode = str(engine_mode or "auto")
     if named_mode.strip().casefold() not in _ENGINE_MODES:
-        return tool_error(tool, "engine_mode must be auto or live", error_code="invalid_engine_mode", engine_mode=named_mode)
+        raise _ScenarioInputError(
+            "engine_mode must be auto or live", error_code="invalid_engine_mode", engine_mode=named_mode,
+        )
     live_flags = [
         _would_start_live_child(config, named_mode) for config in configs
     ]
     n_live = sum(1 for flag in live_flags if flag)
     if n_live <= 0 or confirm_live_tea is True:
-        return None
+        return
     seconds = _LIVE_TEA_SECONDS_PER_PAIR
     # A stored plant that matches the twelve but not the switches is never served; say which switch differs.
     other_plants = [
@@ -3871,8 +3864,7 @@ def _unconfirmed_live_tea_error(
         for config, flag in zip(configs, live_flags)
         if flag and (analog := _record_for_design_point(config)) is not None and (deltas := _flowsheet_switch_deltas(config))
     ]
-    return tool_error(
-        tool,
+    raise _ScenarioInputError(
         "live TEA children require confirm_live_tea=true",
         error_code="live_tea_cost_confirmation_required",
         engine_mode=named_mode,
@@ -5169,10 +5161,6 @@ _ROUTE_MODE_FORWARD = frozenset({
     "handle",
     "row_id",
 })
-_STORED_ROUTE_OVERRIDE: ContextVar[dict[str, Any] | None] = ContextVar(
-    "dissolve_stored_route_override",
-    default=None,
-)
 _LOOKUP_FILTER_FIELDS = frozenset({
     "target_polymer",
     "solvent",
@@ -5605,11 +5593,7 @@ def evaluate_process(
     elif token == "sensitivity":
         raw = analyze_tea_sensitivity(**request)
     else:
-        route = _STORED_ROUTE_OVERRIDE.set(request.pop("route"))
-        try:
-            raw = evaluate_stored_route_tea_lca(**request)
-        finally:
-            _STORED_ROUTE_OVERRIDE.reset(route)
+        raw = evaluate_stored_route_tea_lca(**request)
     return _evaluate_process_envelope(raw, screen_to_economics_order=order, plant_run=True, basis=basis)
 
 
@@ -6619,13 +6603,9 @@ def evaluate_tea_lca_scenarios(
             _scenario_config(item, require_complete_twelve=True)
             for item in scenarios
         ]
+        _refuse_unconfirmed_live_tea(configs, engine_mode, confirm_live_tea)
     except (TypeError, ValueError) as error:
         return _refusal(tool, error, "invalid_scenario")
-    refusal = _unconfirmed_live_tea_error(
-        tool, configs, engine_mode, confirm_live_tea,
-    )
-    if refusal is not None:
-        return refusal
     results = [_coerce_nonfinite_served_gwp(_run(config, engine_mode, timeout)) for config in configs]
     labels = [str(item.get("label") or f"scenario-{index}") for index, item in enumerate(scenarios, 1)]
     rows = [_comparison_row(label, result) for label, result in zip(labels, results)]
@@ -6730,10 +6710,6 @@ def _composition(
     return resolved
 
 
-def _live_process_model_targets() -> tuple[str, ...]:
-    return tea_polymer_parameters.live_grid_targets()
-
-
 def _classify_live_feed_polymers(
     names: Sequence[str],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -6783,94 +6759,167 @@ def _join_polymer_names(names: Sequence[str]) -> str:
     return ", ".join(items[:-1]) + f", and {items[-1]}"
 
 
-def _unsupported_live_target_feed_error(
+@dataclass(frozen=True)
+class _FeedRequest:
+    """A feed to be costed that names no route yet. fractions is empty when only the materials were named."""
+
+    polymers: list[str]
+    fractions: dict[str, float]
+    capacity: float | None
+    capacity_basis: str
+    energy_case: str | None
+    metrics: list[str]
+
+
+def _capacity_basis(processing_capacity: Any, product_capacity: Any) -> str:
+    if product_capacity is not None:
+        return "recovered_product"
+    return "total_feed" if processing_capacity is not None else "unspecified"
+
+
+def _positive_capacity(value: Any) -> float | None:
+    capacity = None if value is None else _finite(value, "requested_capacity_mt_per_yr")
+    if capacity is not None and capacity <= 0:
+        raise ValueError("requested capacity must be positive")
+    return capacity
+
+
+def _cached_target_polymers(energy_case: Optional[str] = None) -> list[str]:
+    """The polymers with a stored plant (of this energy case)."""
+    return sorted({
+        str(record["config"]["target_plastic"]) for record in _records()
+        if energy_case is None or str(record["config"].get("energy_case") or "").upper() == energy_case
+    })
+
+
+def _requested_feed(
+    feed_mass_fractions: Optional[dict[str, float]], feed_polymers: Optional[list[str]],
+) -> tuple[list[str], dict[str, float]]:
+    """The polymers of the feed and, when they were given, their mass fractions."""
+    if feed_mass_fractions:
+        feed: dict[str, float] = {}
+        for name, fraction in _composition(feed_mass_fractions, resolve_polymers=False).items():
+            # PE and polyethylene mean LDPE unless the user names HDPE, as expand_polymer_identity reads them below.
+            label = "LDPE" if thermo.resolve_polymer_identity(name) == "PE" else name
+            feed[label] = feed.get(label, 0.0) + fraction
+        return list(feed), feed
+    if not isinstance(feed_polymers, list) or not feed_polymers:
+        raise ValueError("Supply feed_polymers or feed_mass_fractions for a new feed-level request")
+    names: list[str] = []
+    for item in feed_polymers:
+        supplied = str(item).strip()
+        if not supplied:
+            continue
+        members = thermo.expand_polymer_identity(supplied) or (thermo.resolve_polymer_identity(supplied) or supplied,)
+        names.extend(name for name in members if name not in names)
+    if not names:
+        raise ValueError("feed_polymers must contain at least one material label")
+    return names, {}
+
+
+def _feed_scale_capacities(
+    comparison_capacities: Any, capacity: float | None, feed: Mapping[str, float],
+) -> list[float]:
+    if not feed:
+        raise ValueError("scale comparison requires feed mass fractions, not material labels alone")
+    if not isinstance(comparison_capacities, list) or capacity is None:
+        raise ValueError("scale comparison requires a baseline total-feed capacity and a list of comparison capacities")
+    capacities = list(dict.fromkeys([
+        capacity, *(_finite(value, "comparison_capacities_mt_per_yr") for value in comparison_capacities),
+    ]))
+    if not 2 <= len(capacities) <= 6 or any(value <= 0 for value in capacities):
+        raise ValueError("scale comparison requires two to six distinct positive capacities")
+    return capacities
+
+
+def _feed_basis_gap(
+    feed_mass_fractions: Optional[dict[str, float]],
+    feed_polymers: Optional[list[str]],
     *,
-    unrecognised: Sequence[str] = (),
-    unsupported: Sequence[str] = (),
-    feed_names: Sequence[str],
-    feed: dict[str, float],
-    requested_metrics: Sequence[str],
-    processing_capacity_mt_per_yr: Optional[float],
-    product_capacity_mt_per_yr: Optional[float],
-    capacity: Optional[float],
+    processing_capacity: Any,
+    product_capacity: Any,
+    comparison_capacities: Any,
     energy_case: Optional[str],
-) -> str:
+    metrics: list[str],
+) -> _ScenarioInputError:
+    """What is missing before a feed that is not the stored route's can be costed; no route is chosen for it."""
+    try:
+        names, fractions = _requested_feed(feed_mass_fractions, feed_polymers)
+        capacity = _positive_capacity(processing_capacity if product_capacity is None else product_capacity)
+        scale_capacities = (
+            None if comparison_capacities is None
+            else _feed_scale_capacities(comparison_capacities, capacity, fractions)
+        )
+    except ValueError as error:
+        return _ScenarioInputError(str(error), error_code="invalid_route_basis")
+    feed = _FeedRequest(
+        polymers=names,
+        fractions=fractions,
+        capacity=capacity,
+        capacity_basis=_capacity_basis(processing_capacity, product_capacity),
+        energy_case=_energy_case_token(energy_case) if energy_case else None,
+        metrics=metrics,
+    )
+    unrecognised, unmodelled = _classify_live_feed_polymers(names)
+    if unrecognised or unmodelled:
+        return _unsupported_feed(feed, unrecognised, unmodelled)
+    if scale_capacities:
+        return _feed_scale_gap(feed, scale_capacities)
+    return _feed_route_gap(feed)
+
+
+def _unsupported_feed(
+    feed: _FeedRequest, unrecognised: Sequence[str], unsupported: Sequence[str],
+) -> _ScenarioInputError:
     """Refuse a feed whose labels are unrecognised or have no live process model.
 
     Unrecognised names must not be worded as missing a process model.
     Recognised-but-unmodelled names keep the modelled-set refusal.
     """
-    unrecognised = tuple(unrecognised)
-    unsupported = tuple(unsupported)
+    targets = tea_polymer_parameters.live_grid_targets()
     sentences: list[str] = []
     process_data_gaps: list[str] = []
     missing_codes: list[str] = []
+    warnings = ["No MSP, TCI, AOC, or GWP value was calculated."]
     if unrecognised:
         named = _join_polymer_names(unrecognised)
         copula = "is" if len(unrecognised) == 1 else "are"
         noun = "identity" if len(unrecognised) == 1 else "identities"
         sentences.append(f"{named} {copula} not a recognised polymer {noun}.")
-        process_data_gaps.append(
-            f"No TEA/LCA process-model claim applies to {named}."
-        )
+        process_data_gaps.append(f"No TEA/LCA process-model claim applies to {named}.")
         missing_codes.append("recognised_polymer_identity")
+        warnings.append("Do not treat an unrecognised name as a polymer this system cannot cost.")
     if unsupported:
         named = _join_polymer_names(unsupported)
-        modelled = _join_polymer_names(_live_process_model_targets())
         verb = "has" if len(unsupported) == 1 else "have"
         sentences.append(
             f"{named} {verb} no live TEA process model, so completing a "
             "separation route and plant basis cannot produce TEA/LCA for this "
-            f"feed. Live process models exist only for {modelled}; LDPE and "
+            f"feed. Live process models exist only for {_join_polymer_names(targets)}; LDPE and "
             "HDPE share the PE process."
         )
-        process_data_gaps.append(
-            f"No additional process inputs can create a TEA/LCA model for {named}."
-        )
+        process_data_gaps.append(f"No additional process inputs can create a TEA/LCA model for {named}.")
         missing_codes.append("live_process_model")
-    warnings = [
-        "No MSP, TCI, AOC, or GWP value was calculated.",
-    ]
-    if unrecognised:
-        warnings.append(
-            "Do not treat an unrecognised name as a polymer this system cannot cost."
-        )
-    if unsupported:
-        warnings.append(
-            "Do not collect a route or plant basis as if that would enable this TEA."
-        )
-    cached_targets = sorted({
-        str(row["config"].get("target_plastic"))
-        for row in _records() if row.get("config", {}).get("target_plastic")
-    })
-    selected_energy_case = _energy_case_token(energy_case) if energy_case else None
-    return tool_error(
-        "evaluate_stored_route_tea_lca",
+        warnings.append("Do not collect a route or plant basis as if that would enable this TEA.")
+    return _ScenarioInputError(
         " ".join(sentences),
         error_code="uncostable_initial_feed_basis",
-        analysis_type=(
-            "tea_unrecognised_feed_polymer" if unrecognised
-            else "tea_unsupported_live_target"
-        ),
+        analysis_type="tea_unrecognised_feed_polymer" if unrecognised else "tea_unsupported_live_target",
         can_estimate_msp=False,
         can_estimate_gwp=False,
         estimate_quality="not_calculated",
         exact_cache_basis_available=False,
         route_source="requested_feed_without_route",
-        requested_feed_polymers=list(feed_names),
-        requested_feed_mass_fractions=dict(feed),
-        requested_capacity_mt_per_yr=capacity,
-        requested_capacity_basis=(
-            "recovered_product" if product_capacity_mt_per_yr is not None
-            else "total_feed" if processing_capacity_mt_per_yr is not None
-            else "unspecified"
-        ),
-        requested_metrics=list(requested_metrics),
-        energy_case=selected_energy_case,
-        cached_target_polymers=cached_targets,
+        requested_feed_polymers=feed.polymers,
+        requested_feed_mass_fractions=feed.fractions,
+        requested_capacity_mt_per_yr=feed.capacity,
+        requested_capacity_basis=feed.capacity_basis,
+        requested_metrics=feed.metrics,
+        energy_case=feed.energy_case,
+        cached_target_polymers=_cached_target_polymers(),
         unrecognised_feed_polymers=list(unrecognised),
         unsupported_live_targets=list(unsupported),
-        supported_live_targets=list(_live_process_model_targets()),
+        supported_live_targets=list(targets),
         missing_basis_codes=missing_codes,
         missing_process_inputs=[],
         process_data_gaps=process_data_gaps,
@@ -6878,217 +6927,113 @@ def _unsupported_live_target_feed_error(
     )
 
 
-def _feed_tea_basis_gap(
-    feed_mass_fractions: Optional[dict[str, float]],
-    feed_polymers: Optional[list[str]],
-    *,
-    processing_capacity_mt_per_yr: Optional[float],
-    product_capacity_mt_per_yr: Optional[float],
-    comparison_capacities_mt_per_yr: Optional[list[float]],
-    energy_case: Optional[str],
-    requested_metrics: Sequence[str],
-) -> str:
-    """Preserve an initial feed request without silently choosing its route."""
-    tool = "evaluate_stored_route_tea_lca"
-    if processing_capacity_mt_per_yr is not None and product_capacity_mt_per_yr is not None:
-        return tool_error(
-            tool,
-            "Supply either total-feed capacity or recovered-product capacity, not both.",
-            error_code="conflicting_capacity_basis",
-        )
-    try:
-        if feed_mass_fractions:
-            feed = {}
-            for name, fraction in _composition(feed_mass_fractions, resolve_polymers=False).items():
-                # Owner rule (2026-09-23): PE and polyethylene mean LDPE unless the user names HDPE, as the
-                # feed_polymers path below already reads them through expand_polymer_identity.
-                label = "LDPE" if thermo.resolve_polymer_identity(name) == "PE" else name
-                feed[label] = feed.get(label, 0.0) + fraction
-            feed_names = list(feed)
-        elif isinstance(feed_polymers, list) and feed_polymers:
-            feed = {}
-            feed_names = []
-            for item in feed_polymers:
-                supplied = str(item).strip()
-                if not supplied:
-                    continue
-                members = thermo.expand_polymer_identity(supplied)
-                identities = members or (
-                    thermo.resolve_polymer_identity(supplied) or supplied,
-                )
-                for identity in identities:
-                    if identity not in feed_names:
-                        feed_names.append(identity)
-            if not feed_names:
-                raise ValueError("feed_polymers must contain at least one material label")
-        else:
-            raise ValueError(
-                "Supply feed_polymers or feed_mass_fractions for a new feed-level request"
-            )
-        capacity_value = product_capacity_mt_per_yr if (
-            product_capacity_mt_per_yr is not None
-        ) else processing_capacity_mt_per_yr
-        capacity = _finite(capacity_value, "requested_capacity_mt_per_yr") if (
-            capacity_value is not None
-        ) else None
-        if capacity is not None and capacity <= 0:
-            raise ValueError("requested capacity must be positive")
-        scale_capacities = None
-        if comparison_capacities_mt_per_yr is not None:
-            if not feed:
-                raise ValueError(
-                    "scale comparison requires feed mass fractions, not material labels alone"
-                )
-            if not isinstance(comparison_capacities_mt_per_yr, list) or capacity is None:
-                raise ValueError(
-                    "scale comparison requires a baseline total-feed capacity and a list of comparison capacities"
-                )
-            scale_capacities = list(dict.fromkeys([
-                capacity,
-                *(
-                    _finite(value, "comparison_capacities_mt_per_yr")
-                    for value in comparison_capacities_mt_per_yr
-                ),
-            ]))
-            if (
-                len(scale_capacities) < 2 or len(scale_capacities) > 6
-                or any(value <= 0 for value in scale_capacities)
-            ):
-                raise ValueError(
-                    "scale comparison requires two to six distinct positive capacities"
-                )
-    except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_route_basis")
-
-    unrecognised, unmodelled = _classify_live_feed_polymers(feed_names)
-    if unrecognised or unmodelled:
-        return _unsupported_live_target_feed_error(
-            unrecognised=unrecognised,
-            unsupported=unmodelled,
-            feed_names=feed_names,
-            feed=feed,
-            requested_metrics=requested_metrics,
-            processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-            product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-            capacity=capacity,
-            energy_case=energy_case,
-        )
-
-    missing_codes = ["complete_separation_route", "solvent_selection",
-                     "dissolution_collection_setpoints", "recovery_product_basis"]
+def _missing_feed_inputs(feed: _FeedRequest) -> tuple[list[str], list[str]]:
+    """What a feed-level request still has to supply: the codes, and the sentences to ask for it."""
     missing = [
-        "Define a complete separation route and identify which feed polymer is dissolved at each stage.",
-        "Select the solvent and exact dissolution and collection setpoints for each stage.",
-        "Define recovery yields and the product basis needed to convert feed throughput into product economics.",
+        ("complete_separation_route",
+         "Define a complete separation route and identify which feed polymer is dissolved at each stage."),
+        ("solvent_selection",
+         "Select the solvent and exact dissolution and collection setpoints for each stage."),
+        ("dissolution_collection_setpoints", ""),
+        ("recovery_product_basis",
+         "Define recovery yields and the product basis needed to convert feed throughput into product economics."),
     ]
-    if not feed:
-        missing_codes.insert(0, "feed_composition")
-        missing.insert(
-            0,
-            "Supply the mass fraction of every named feed polymer; no composition was inferred.",
-        )
-    if capacity is None:
-        missing_codes.append("plant_capacity")
-        missing.append("Supply the plant capacity and state whether it is total feed or recovered product.")
-    if not energy_case:
-        missing_codes.append("energy_case")
-        missing.append("Select the process energy case.")
+    if not feed.fractions:
+        missing.insert(0, (
+            "feed_composition", "Supply the mass fraction of every named feed polymer; no composition was inferred.",
+        ))
+    if feed.capacity is None:
+        missing.append((
+            "plant_capacity", "Supply the plant capacity and state whether it is total feed or recovered product.",
+        ))
+    if not feed.energy_case:
+        missing.append(("energy_case", "Select the process energy case."))
+    return [code for code, _text in missing], [text for _code, text in missing if text]
 
-    cached_targets = sorted({
-        str(row["config"].get("target_plastic"))
-        for row in _records() if row.get("config", {}).get("target_plastic")
-    })
-    cache_lca_fields = {
-        str(key).casefold() for row in _records()
-        for key in (row.get("result", {}).get("lca") or {})
-    }
-    cache_energy_case_coverage = {
-        case: sorted({
-            str(row["config"].get("target_plastic"))
-            for row in _records()
-            if str(row.get("config", {}).get("energy_case") or "").upper() == case
-            and row.get("config", {}).get("target_plastic")
+
+def _stage_cache_coverage(capacity: float, stored: Sequence[float]) -> str:
+    if not stored:
+        return "no_record"
+    if capacity < stored[0]:
+        return "below"
+    return "above" if capacity > stored[-1] else "within"
+
+
+def _feed_scale_gap(feed: _FeedRequest, scale_capacities: Sequence[float]) -> _ScenarioInputError:
+    missing_codes, missing = _missing_feed_inputs(feed)
+    stored_capacities = {
+        polymer: sorted({
+            float(record["config"]["processing_capacity"]) for record in _records()
+            if _key(record["config"].get("target_plastic")) == _key(polymer)
+            and (
+                not feed.energy_case
+                or str(record["config"].get("energy_case") or "").upper() == feed.energy_case
+            )
         })
-        for case in _ENERGY_CASES
+        for polymer in sorted(set(feed.polymers))
     }
-    scope_available = all(any(
-        re.search(rf"scope[_ -]?{number}\b", key) for key in cache_lca_fields
-    ) for number in (1, 2))
-    selected_energy_case = _energy_case_token(energy_case) if energy_case else None
-    if scale_capacities:
-        candidate_targets = sorted(set(feed_names))
-        capacity_ranges = {
-            polymer: sorted({
-                float(row["config"]["processing_capacity"])
-                for row in _records()
-                if _key(row["config"].get("target_plastic")) == _key(polymer)
-                and (
-                    not selected_energy_case
-                    or str(row["config"].get("energy_case") or "").upper()
-                    == selected_energy_case
-                )
-            })
-            for polymer in candidate_targets
+    stage_capacities = {
+        f"{total:g}": {polymer: total * fraction for polymer, fraction in feed.fractions.items()}
+        for total in scale_capacities
+    }
+    coverage = {
+        total: {
+            polymer: _stage_cache_coverage(stages[polymer], stored)
+            for polymer, stored in stored_capacities.items()
         }
-        stage_capacities = {
-            f"{total:g}": {
-                polymer: total * fraction for polymer, fraction in feed.items()
-            }
-            for total in scale_capacities
-        }
-        coverage = {}
-        for total, stages in stage_capacities.items():
-            coverage[total] = {}
-            for polymer in candidate_targets:
-                ranges = capacity_ranges[polymer]
-                stage = stages.get(polymer, stages.get("PE"))
-                coverage[total][polymer] = (
-                    "no_record" if not ranges else
-                    "below" if stage < ranges[0] else
-                    "above" if stage > ranges[-1] else "within"
-                )
-        return tool_error(
-            tool,
-            "The requested scales can be checked against stage-cache coverage, but no integrated economies-of-scale or emissions-intensity result can be calculated without a complete route.",
-            error_code="uncostable_feed_scale_basis",
-            analysis_type="tea_feed_scale_basis_gap",
-            can_estimate_msp=False,
-            can_estimate_gwp=False,
-            can_compare_scale=False,
-            economies_of_scale_calculated=False,
-            emissions_intensity_change_calculated=False,
-            estimate_quality="not_calculated",
-            exact_cache_basis_available=False,
-            route_source="requested_feed_without_route",
-            requested_feed_polymers=feed_names,
-            requested_feed_mass_fractions=feed,
-            requested_capacity_mt_per_yr=capacity,
-            requested_capacity_basis="total_feed",
-            requested_scale_capacities_mt_per_yr=scale_capacities,
-            conditional_stage_capacities_mt_per_yr=stage_capacities,
-            cache_capacity_ranges_mt_per_yr=capacity_ranges,
-            conditional_cache_coverage=coverage,
-            requested_metrics=list(requested_metrics),
-            energy_case=selected_energy_case,
-            energy_case_description=_ENERGY_CASES.get(selected_energy_case),
-            available_cache_energy_cases=list(_ENERGY_CASES),
-            energy_case_descriptions=dict(_ENERGY_CASES),
-            can_compare_energy_cases=False,
-            missing_basis_codes=[*missing_codes, "integrated_scale_process_evidence"],
-            missing_process_inputs=missing,
-            scale_comparison_basis="conditional stage-cache coverage only",
-            process_data_gaps=[
-                "The stage capacities are feed-fraction arithmetic, not recovered-product throughput or an integrated process mass balance.",
-                "Being inside a cached stage-capacity range does not establish an exact record for the requested grade, route, solvent, setpoints, recovery, or product basis.",
-                "No MSP, GWP intensity, or total annual emissions value was calculated at either scale.",
-            ],
-            warnings=[
-                "Do not infer economies of scale or an emissions-intensity trend from cache-range coverage.",
-                "PE and polyethylene are read as LDPE (owner rule); HDPE is used only when named.",
-            ],
-        )
-    return tool_error(
-        tool,
+        for total, stages in stage_capacities.items()
+    }
+    return _ScenarioInputError(
+        "The requested scales can be checked against stage-cache coverage, but no integrated economies-of-scale or "
+        "emissions-intensity result can be calculated without a complete route.",
+        error_code="uncostable_feed_scale_basis",
+        analysis_type="tea_feed_scale_basis_gap",
+        can_estimate_msp=False,
+        can_estimate_gwp=False,
+        can_compare_scale=False,
+        economies_of_scale_calculated=False,
+        emissions_intensity_change_calculated=False,
+        estimate_quality="not_calculated",
+        exact_cache_basis_available=False,
+        route_source="requested_feed_without_route",
+        requested_feed_polymers=feed.polymers,
+        requested_feed_mass_fractions=feed.fractions,
+        requested_capacity_mt_per_yr=feed.capacity,
+        requested_capacity_basis="total_feed",
+        requested_scale_capacities_mt_per_yr=scale_capacities,
+        conditional_stage_capacities_mt_per_yr=stage_capacities,
+        cache_capacity_ranges_mt_per_yr=stored_capacities,
+        conditional_cache_coverage=coverage,
+        requested_metrics=feed.metrics,
+        energy_case=feed.energy_case,
+        energy_case_description=_ENERGY_CASES.get(feed.energy_case),
+        available_cache_energy_cases=list(_ENERGY_CASES),
+        energy_case_descriptions=dict(_ENERGY_CASES),
+        can_compare_energy_cases=False,
+        missing_basis_codes=[*missing_codes, "integrated_scale_process_evidence"],
+        missing_process_inputs=missing,
+        scale_comparison_basis="conditional stage-cache coverage only",
+        process_data_gaps=[
+            "The stage capacities are feed-fraction arithmetic, not recovered-product throughput or an integrated process mass balance.",
+            "Being inside a cached stage-capacity range does not establish an exact record for the requested grade, route, solvent, setpoints, recovery, or product basis.",
+            "No MSP, GWP intensity, or total annual emissions value was calculated at either scale.",
+        ],
+        warnings=[
+            "Do not infer economies of scale or an emissions-intensity trend from cache-range coverage.",
+            "PE and polyethylene are read as LDPE (owner rule); HDPE is used only when named.",
+        ],
+    )
+
+
+def _feed_route_gap(feed: _FeedRequest) -> _ScenarioInputError:
+    missing_codes, missing = _missing_feed_inputs(feed)
+    lca_fields = {
+        str(key).casefold() for record in _records() for key in (record.get("result", {}).get("lca") or {})
+    }
+    scopes_available = all(
+        any(re.search(rf"scope[_ -]?{number}\b", key) for key in lca_fields) for number in (1, 2)
+    )
+    return _ScenarioInputError(
         "No defensible MSP, capital cost, or operating cost can be calculated from this feed request alone.",
         error_code="uncostable_initial_feed_basis",
         analysis_type="tea_feed_basis_gap",
@@ -7096,25 +7041,21 @@ def _feed_tea_basis_gap(
         estimate_quality="not_calculated",
         exact_cache_basis_available=False,
         route_source="requested_feed_without_route",
-        requested_feed_polymers=feed_names,
-        requested_feed_mass_fractions=feed,
-        requested_capacity_mt_per_yr=capacity,
-        requested_capacity_basis=(
-            "recovered_product" if product_capacity_mt_per_yr is not None
-            else "total_feed" if processing_capacity_mt_per_yr is not None
-            else "unspecified"
-        ),
-        requested_metrics=list(requested_metrics),
-        energy_case=selected_energy_case,
-        cached_target_polymers=cached_targets,
+        requested_feed_polymers=feed.polymers,
+        requested_feed_mass_fractions=feed.fractions,
+        requested_capacity_mt_per_yr=feed.capacity,
+        requested_capacity_basis=feed.capacity_basis,
+        requested_metrics=feed.metrics,
+        energy_case=feed.energy_case,
+        cached_target_polymers=_cached_target_polymers(),
         available_cache_energy_cases=list(_ENERGY_CASES),
         energy_case_descriptions=dict(_ENERGY_CASES),
-        cache_energy_case_coverage=cache_energy_case_coverage,
+        cache_energy_case_coverage={case: _cached_target_polymers(case) for case in _ENERGY_CASES},
         can_compare_energy_cases=False,
-        cache_total_gwp_available="gwp_kg_co2e_per_kg" in cache_lca_fields,
-        scope_1_2_attribution_available=scope_available,
+        cache_total_gwp_available="gwp_kg_co2e_per_kg" in lca_fields,
+        scope_1_2_attribution_available=scopes_available,
         scope_attribution_data_gap=(
-            None if scope_available else
+            None if scopes_available else
             "The admitted cache has no sourced fields separating direct/on-site fuel emissions from purchased electricity."
         ),
         missing_basis_codes=missing_codes,
@@ -7130,8 +7071,731 @@ def _feed_tea_basis_gap(
     )
 
 
+def _route_products(route: Mapping[str, Any]) -> list[str]:
+    """The polymers a route separates: one per dissolution step, then what is left undissolved."""
+    dissolved = [
+        str(step["dissolved_polymer"]) for step in route.get("steps") or [] if step.get("dissolved_polymer")
+    ]
+    return dissolved + ([str(route["final_residue"])] if route.get("final_residue") else [])
+
+
+def _names_the_route_polymers(feed_polymers: list[str], route: Mapping[str, Any]) -> bool:
+    try:
+        supplied = set(_expand_polymers(feed_polymers, "feed polymer"))
+        of_route = {_resolve_polymer(name) for name in _route_products(route)}
+    except ValueError:
+        return False
+    return bool(of_route) and supplied == of_route
+
+
+def _product_portfolio_gap(
+    route: Mapping[str, Any],
+    product_count: Any,
+    selection_basis: str,
+    *,
+    processing_capacity: Any,
+    product_capacity: Any,
+    metrics: list[str],
+) -> _ScenarioInputError:
+    """Choosing products by their value: the typed answer is what a value ranking would need, never a choice."""
+    products = _route_products(route)
+    if (
+        isinstance(product_count, bool)
+        or not isinstance(product_count, int)
+        or not 1 <= product_count <= len(products)
+        or selection_basis != "highest_value"
+    ):
+        return _ScenarioInputError(
+            "Product selection requires a valid requested_product_count and product_selection_basis='highest_value'.",
+            error_code="invalid_product_selection_basis",
+        )
+    try:
+        capacity = _positive_capacity(processing_capacity if product_capacity is None else product_capacity)
+    except ValueError as error:
+        return _ScenarioInputError(str(error), error_code="invalid_route_basis")
+    return _ScenarioInputError(
+        "No defensible product-value ranking, MSP, or GWP estimate can be calculated from the stored thermodynamic route.",
+        error_code="uncostable_product_portfolio",
+        analysis_type="tea_route_portfolio_basis_gap",
+        can_estimate_msp=False,
+        can_estimate_gwp=False,
+        can_rank_product_value=False,
+        route_source="typed_session_state",
+        route_products=products,
+        requested_product_count=product_count,
+        product_selection_basis=selection_basis,
+        requested_metrics=metrics,
+        requested_capacity_mt_per_yr=capacity,
+        requested_capacity_basis=_capacity_basis(processing_capacity, product_capacity),
+        feed_composition_available=False,
+        target_products=[],
+        value_ranking_available=False,
+        exact_route_process_basis_available=False,
+        missing_basis_codes=[
+            "target_product_identity", "product_value_basis",
+            "feed_composition", "product_recovery_yields",
+            "product_capacity_allocation", "collection_product_basis",
+            "solvent_recycle_loss", "energy_case",
+            "route_product_process_evidence",
+        ],
+        missing_process_inputs=[
+            "Name the requested product polymers and define the comparable product-value or market-price basis; the thermodynamic route does not rank products by value.",
+            "Supply the full feed composition and per-polymer recovery yields needed to convert feed into recovered products.",
+            "State whether the requested recovered-product capacity is combined across products or applies to each product, then allocate that capacity.",
+            "Define route-stage collection, product specifications, solvent loading/recycle/loss, and the process energy case.",
+            "Generate route- and product-specific process evidence on one MSP and cradle-to-gate GWP basis.",
+        ],
+        process_data_gaps=[
+            "The stored route is a thermodynamic sequence, not an integrated process or product-value ranking.",
+            "No common product-specific MSP or cradle-to-gate GWP basis was evaluated.",
+        ],
+        warnings=[
+            "No polymers were selected as highest value.",
+            "No MSP, TCI, AOC, GWP, recovery, or landfill allocation was calculated.",
+        ],
+    )
+
+
+def _product_capacity_gap(
+    route: Mapping[str, Any], product_capacity: Any, product_quality_intent: Any,
+) -> _ScenarioInputError:
+    try:
+        capacity = _finite(product_capacity, "product_capacity_mt_per_yr")
+        if capacity <= 0:
+            raise ValueError("product_capacity_mt_per_yr must be positive")
+    except ValueError as error:
+        return _ScenarioInputError(str(error), error_code="invalid_route_basis")
+    return _ScenarioInputError(
+        "Recovered-product capacity cannot be converted to route feed throughput without a validated recovery basis.",
+        error_code="product_capacity_requires_recovery_basis",
+        analysis_type="tea_route_basis_gap",
+        can_estimate_msp=False,
+        route_source="typed_session_state",
+        requested_capacity_mt_per_yr=capacity,
+        requested_capacity_basis="recovered_product",
+        product_quality_intent=str(product_quality_intent or "").strip() or None,
+        product_quality_validation="not_modeled",
+        steps=list(route.get("steps") or []),
+        final_residue=route.get("final_residue"),
+        missing_process_inputs=["Supply a validated recovery yield or state total-feed throughput instead."],
+        warnings=["No MSP, TCI, AOC, or GWP value was calculated."],
+    )
+
+
+@dataclass(frozen=True)
+class _RoutePlant:
+    """What every stage of a costed route shares. defaulted holds the fields the caller left out, with the value used."""
+
+    route: dict[str, Any]
+    composition: dict[str, float]
+    capacity: float
+    energy_case: str
+    precipitation_c: float
+    metrics: list[str]
+    defaulted: dict[str, Any]
+
+    @property
+    def residue_fraction(self) -> float:
+        dissolved = {str(step["dissolved_polymer"]) for step in self.route.get("steps") or []}
+        return sum(fraction for polymer, fraction in self.composition.items() if polymer not in dissolved)
+
+
+def _route_plant(
+    route: dict[str, Any], feed_mass_fractions: Any, fields: Mapping[str, Any], defaulted: dict[str, Any],
+    metrics: list[str],
+) -> _RoutePlant:
+    if not feed_mass_fractions:
+        raise _ScenarioInputError(
+            "No stored feed composition is available for this route.",
+            error_code="missing_feed_composition", consumed_route=route,
+        )
+    try:
+        composition = _composition(feed_mass_fractions)
+        capacity = _finite(fields["processing_capacity_mt_per_yr"], "processing_capacity_mt_per_yr")
+        precipitation = _finite(fields["precipitation_temperature_c"], "precipitation_temperature_c")
+        if capacity <= 0:
+            raise ValueError("processing_capacity_mt_per_yr must be positive")
+    except _InputError:
+        raise
+    except ValueError as error:
+        raise _ScenarioInputError(str(error), error_code="invalid_route_basis") from None
+    expected = set(_route_products(route))
+    if set(composition) != expected:
+        raise _ScenarioInputError(
+            "Feed composition must cover exactly the polymers in the stored route.",
+            error_code="route_feed_mismatch", route_polymers=sorted(expected),
+            supplied_polymers=sorted(composition), consumed_route=route,
+        )
+    return _RoutePlant(
+        route=route,
+        composition=composition,
+        capacity=capacity,
+        energy_case=_energy_case_token(fields["energy_case"]),
+        precipitation_c=precipitation,
+        metrics=metrics,
+        defaulted=defaulted,
+    )
+
+
+@dataclass(frozen=True)
+class _RouteStage:
+    """One dissolution step on the feed that reaches it. The fractions are of the route's feed."""
+
+    index: int
+    step: dict[str, Any]
+    polymer: str
+    feed_fraction: float
+    entering_fraction: float
+    capacity: float
+    config: dict[str, Any] | None  # None when the solvent has no admitted price; unpriced then says so
+    unpriced: str = ""
+
+    @property
+    def target_mass_percent(self) -> float:
+        return round(100.0 * self.feed_fraction / self.entering_fraction, 10)
+
+
+def _route_stages(plant: _RoutePlant) -> list[_RouteStage]:
+    """The stages to run, in order. A stage whose solvent has no price ends the list: nothing after it can be costed."""
+    stages: list[_RouteStage] = []
+    remaining = dict(plant.composition)
+    for index, step in enumerate(plant.route.get("steps") or [], 1):
+        if _tea_route_step_kind(step) == "wash":
+            raise _wash_not_derived(index, step, plant.route)
+        polymer = str(step["dissolved_polymer"])
+        entering_fraction = sum(remaining.values())
+        stage = _RouteStage(
+            index=index,
+            step=step,
+            polymer=polymer,
+            feed_fraction=remaining.pop(polymer),
+            entering_fraction=entering_fraction,
+            capacity=round(plant.capacity * entering_fraction, 10),
+            config=None,
+        )
+        try:
+            config = _scenario_config({
+                "solvent": step["solvent"],
+                "target_polymer": polymer,
+                "target_mass_percent": stage.target_mass_percent,
+                "processing_capacity_mt_per_yr": stage.capacity,
+                "energy_case": plant.energy_case,
+                "dissolution_temp_c": step["temperature_c"],
+                "precipitation_temp_c": plant.precipitation_c,
+                **_stored_route_named_remainder(str(step["solvent"])),
+            })
+        except _MissingScenarioBasis as error:
+            stages.append(replace(stage, unpriced=str(error)))
+            break
+        except _ScenarioInputError as error:
+            raise _ScenarioInputError(
+                str(error), error_code=error.error_code, stage=index, **error.details,
+            ) from None
+        except ValueError as error:
+            raise _ScenarioInputError(str(error), error_code="invalid_route_stage", stage=index) from None
+        stages.append(replace(stage, config=config))
+    return stages
+
+
+def _unpriced_stage_result(stage: _RouteStage, plant: _RoutePlant) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error_type": "insufficient_surrogate_evidence",
+        "error": stage.unpriced,
+        "config": {
+            "target_plastic": stage.polymer,
+            "solvent": thermo.canonical_solvent_name(str(stage.step["solvent"])),
+            "energy_case": plant.energy_case,
+            "target_plastic_percent": stage.target_mass_percent,
+            "processing_capacity": stage.capacity,
+            "dissolution_temperature_c": stage.step["temperature_c"],
+            "precipitation_temperature_c": plant.precipitation_c,
+        },
+    }
+
+
+def _failed_route_fields(plant: _RoutePlant, rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """What a refusal says of the route it could not cost; the last row is the failed stage."""
+    return {
+        "route_source": "typed_session_state",
+        "route_signature": route_evidence_signature(plant.route),
+        "consumed_route": plant.route,
+        "feed_mass_fractions": plant.composition,
+        "processing_capacity_mt_per_yr": plant.capacity,
+        "requested_capacity_basis": "total_feed",
+        "energy_case": plant.energy_case,
+        "requested_metrics": plant.metrics,
+        "failed_stage": rows[-1],
+        "completed_stage_results": list(rows[:-1]),
+    }
+
+
+def _design_point_unavailable(
+    stage: _RouteStage, plant: _RoutePlant, rows: Sequence[dict[str, Any]], design_point: Mapping[str, Any],
+) -> _ScenarioInputError:
+    requested = design_point["requested_stage_basis"]
+    reference = design_point["example_reference_design_point"]
+    return _ScenarioInputError(
+        f"No admitted process record matches route stage {stage.index} at the feed-derived design point "
+        f"({requested['target_mass_percent']:g} wt%, {requested['processing_capacity_mt_per_yr']:g} MT/yr). "
+        f"A disclosed reference uses {reference['target_mass_percent']:g} wt% at "
+        f"{reference['processing_capacity_mt_per_yr']:g} MT/yr under {reference['energy_case']}, "
+        f"{reference['dissolution_temperature_c']:g} C dissolution, and "
+        f"{reference['precipitation_temperature_c']:g} C precipitation. It is a different design point for a "
+        "potentially different plant and was not used to cost or rank the route.",
+        error_code="route_stage_design_point_unavailable",
+        analysis_type="tea_route_design_point_gap",
+        can_estimate_msp=False,
+        can_estimate_gwp=False,
+        can_cost_route=False,
+        can_rank_route=False,
+        reference_evidence_role=_REFERENCE_DESIGN_POINT_ROLE,
+        requested_stage_basis={"stage": stage.index, **requested},
+        available_reference_design_points=design_point["available_reference_design_points"],
+        basis_differences=design_point["basis_differences"],
+        **_failed_route_fields(plant, rows),
+        missing_basis_codes=["exact_route_stage_design_point", "route_stage_process_evidence"],
+        missing_process_inputs=[
+            "Generate an admitted process record matching requested_stage_basis, or explicitly restate the "
+            "feed and capacity to an available reference design point.",
+            "Define stage solvent loading, collection and recovery, recycle loss, and product specification "
+            "on that same design point.",
+        ],
+        process_data_gaps=[
+            "A same-pair process record exists, but its process coordinates do not match the feed-derived route "
+            "stage.",
+            "Reference design points describe their own plant basis and cannot be substituted into this route "
+            "cost or ranking.",
+        ],
+        warnings=[
+            "No MSP, TCI, AOC, GWP, or energy value was calculated for the full route.",
+            "Restating the question to an available reference design point changes the plant basis being asked "
+            "about.",
+            "Completed earlier stage rows, if any, do not establish integrated-route economics.",
+        ],
+    )
+
+
+def _uncostable_stage(
+    stage: _RouteStage, plant: _RoutePlant, rows: Sequence[dict[str, Any]],
+) -> _ScenarioInputError:
+    polymer = stage.polymer
+    return _ScenarioInputError(
+        f"No defensible process basis is available for route stage {stage.index} ({polymer}).",
+        error_code="uncostable_route_stage",
+        analysis_type="tea_route_basis_gap",
+        can_estimate_msp=False,
+        can_estimate_gwp=False,
+        **_failed_route_fields(plant, rows),
+        missing_basis_codes=["route_stage_process_evidence", "exact_or_admitted_analog_process_basis"],
+        missing_process_inputs=[
+            f"Generate an admitted process record or validated analog basis for {polymer} in {stage.step['solvent']} at {stage.step['temperature_c']:g} C.",
+            "Define stage solvent loading, collection and recovery, recycle loss, and product specification on the same route basis.",
+        ],
+        process_data_gaps=[
+            "The thermodynamic route is complete, but a complete separation route is not itself a TEA/LCA process basis.",
+            f"The admitted cache has no process analog for {polymer}; records for other polymers are not substituted.",
+        ],
+        warnings=[
+            "No MSP, TCI, AOC, GWP, or energy value was calculated for the full route.",
+            "Completed earlier stage rows, if any, do not establish integrated-route economics.",
+        ],
+    )
+
+
+def _stage_failure(stage: _RouteStage, plant: _RoutePlant, rows: Sequence[dict[str, Any]]) -> _ScenarioInputError:
+    """Why the stage of the last row has no result, and with it the route."""
+    if rows[-1].get("error_type") not in {
+        "python_version", "surrogate_unavailable", "insufficient_surrogate_evidence",
+    }:
+        return _ScenarioInputError(
+            f"TEA stage {stage.index} ({stage.polymer}) could not be evaluated.",
+            error_code="route_stage_failed", failed_stage=rows[-1],
+            completed_stage_results=list(rows[:-1]), route_source="typed_session_state",
+            consumed_route=plant.route, live_engine=live_engine_status(),
+        )
+    design_point = None if stage.config is None else _reference_design_point_contract(stage.config)
+    if design_point is None:
+        return _uncostable_stage(stage, plant, rows)
+    return _design_point_unavailable(stage, plant, rows, design_point)
+
+
+def _estimate_evidence(rows: Sequence[dict[str, Any]]) -> dict[str, list[str]]:
+    """What the stages that were estimated rather than simulated rest on."""
+    estimated = [(row, row.get("estimate_basis") or {}) for row in rows]
+    return {
+        "analog_solvents": sorted({
+            str(basis["analog_solvent"]) for _row, basis in estimated if basis.get("analog_solvent")
+        }),
+        "extrapolated": [row["label"] for row, basis in estimated if basis.get("capacity_extrapolated")],
+        "no_temperature_adjustment": [
+            row["label"] for row, basis in estimated
+            if basis and not basis.get("temperature_adjustment_available")
+        ],
+    }
+
+
+def _estimate_limitations(
+    analog_solvents: Sequence[str], extrapolated: Sequence[str], no_temperature_adjustment: Sequence[str],
+) -> dict[str, Any]:
+    return {
+        "selected_route_solvents_directly_simulated": False,
+        "analog_solvents": analog_solvents,
+        "capacity_extrapolated_stages": extrapolated,
+        "uncertainty_interval_available": False,
+        "solvent_substitution_reflected_in_gwp": False,
+        "missing_temperature_adjustment_stages": no_temperature_adjustment,
+    }
+
+
+def _estimate_data_gaps(evidence: Mapping[str, Sequence[str]]) -> list[str]:
+    gaps = [
+        "Stage economics are cache-derived analog estimates, not simulations of the selected solvents or an integrated plant.",
+        "The screening estimator does not provide uncertainty or confidence intervals.",
+        "Solvent prices are adjusted from the V12-0 TEA assumptions table; solvent substitution is not reflected in estimated GWP.",
+    ]
+    if evidence["extrapolated"]:
+        gaps.append(
+            "Requested capacities are outside the cached scale range for: " + ", ".join(evidence["extrapolated"]) + "."
+        )
+    if evidence["no_temperature_adjustment"]:
+        gaps.append(
+            "No cached temperature sensitivity was available for: "
+            + ", ".join(evidence["no_temperature_adjustment"]) + "."
+        )
+    return gaps
+
+
+def _route_cache_status(modes: set[str]) -> str:
+    if modes == {"cache"}:
+        return "exact"
+    if modes == {"screening_estimate"}:
+        return "surrogate"
+    return "mixed_exact_and_surrogate" if "screening_estimate" in modes else "mixed_or_live"
+
+
+def _costed_route(
+    plant: _RoutePlant, rows: list[dict[str, Any]], results: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """The answer for a route whose every stage has a result."""
+    total_gwp = sum(float(row["modeled_stage_gwp_t_co2e_per_yr"]) for row in rows)
+    for row in rows:
+        row["modeled_stage_gwp_contribution_fraction"] = (
+            float(row["modeled_stage_gwp_t_co2e_per_yr"]) / total_gwp if total_gwp > 0 else 0.0
+        )
+    dissolved_fraction = sum(float(row["original_feed_mass_fraction"]) for row in rows)
+
+    def weighted(field: str) -> float:
+        return sum(
+            float(row[field]) * float(row["original_feed_mass_fraction"])
+            for row in rows
+        ) / dissolved_fraction
+
+    modes = [str(row["engine_mode"]) for row in rows]
+    uses_estimate = "screening_estimate" in modes
+    evidence = _estimate_evidence(rows)
+    dominant_gwp = max(rows, key=lambda row: float(row["modeled_stage_gwp_t_co2e_per_yr"]))
+    return {
+        "analysis_type": "multistage_route_tea_lca",
+        "engine_mode": modes[0] if len(set(modes)) == 1 else "mixed",
+        "cache_match_status": _route_cache_status(set(modes)),
+        "route_source": "typed_session_state",
+        "feed_composition_source": "tool_argument",
+        "requested_metrics": plant.metrics,
+        "route_signature": route_evidence_signature(plant.route),
+        "consumed_route": plant.route,
+        "feed_mass_fractions": plant.composition,
+        "processing_capacity_mt_per_yr": plant.capacity,
+        "energy_case": plant.energy_case,
+        "energy_case_description": _ENERGY_CASES.get(plant.energy_case),
+        "precipitation_temperature_c": plant.precipitation_c,
+        "field_origin": {
+            name: "default" if name in plant.defaulted else "supplied"
+            for name in ("processing_capacity_mt_per_yr", "energy_case", "precipitation_temperature_c")
+        },
+        **({"silently_defaulted": plant.defaulted} if plant.defaulted else {}),
+        "stage_results": rows,
+        "dissolution_stage_feed_fraction": dissolved_fraction,
+        "final_residue": plant.route.get("final_residue"),
+        "designated_residue_feed_fraction": plant.residue_fraction,
+        "total_stage_tci_usd": sum(float(row["tci_usd"]) for row in rows),
+        "total_stage_aoc_usd_per_yr": sum(float(row["aoc_usd_per_yr"]) for row in rows),
+        "mass_weighted_recovered_msp_usd_per_kg": weighted("msp_usd_per_kg"),
+        "mass_weighted_recovered_gwp_kg_co2e_per_kg": weighted("gwp_kg_co2e_per_kg"),
+        "modeled_dissolution_stage_gwp_t_co2e_per_yr": total_gwp,
+        "dominant_gwp_stage": {
+            key: dominant_gwp[key] for key in (
+                "stage", "polymer", "solvent",
+                "modeled_stage_product_mt_per_yr",
+                "gwp_kg_co2e_per_kg",
+                "modeled_stage_gwp_t_co2e_per_yr",
+                "modeled_stage_gwp_contribution_fraction",
+            )
+        },
+        "gwp_contribution_basis": (
+            "stage product mass from typed feed composition multiplied by stage GWP intensity; "
+            "excludes designated-residue impacts and does not establish recovery"
+        ),
+        "gwp_system_boundary": (
+            "cached process-model cradle-to-gate screen per modeled dissolution-stage product; "
+            "not a full product life cycle"
+        ),
+        "metric_units": _comparison_metric_units(rows),
+        "provenance": _provenance(modes),
+        "process_details": [
+            detail for row, result in zip(rows, results)
+            if (detail := _process_details(str(row["label"]), result)) is not None
+        ],
+        "process_data_gaps": [
+            *(
+                ["Cached corpus does not contain unit-level equipment sizes or full stream mass balances."]
+                if set(modes) == {"cache"} or uses_estimate else []
+            ),
+            *(_estimate_data_gaps(evidence) if uses_estimate else []),
+            *_lca_coverage_gaps(results),
+        ],
+        "estimate_quality": "screening_only" if uses_estimate else "exact_simulation_evidence",
+        "estimate_limitations": _estimate_limitations(**evidence) if uses_estimate else {},
+        "warnings": [
+            "The stored thermodynamic route supplies solvents and setpoints; it does not establish stage recovery or purity.",
+            "Summed TCI/AOC assume separate stage simulations and are not an integrated-facility design or cash flow.",
+            "Mass-weighted MSP/GWP cover modeled dissolved-stage products only; the final residue is not economically credited.",
+            (
+                "Screening estimates fit cache-derived capacity exponents and apply source-table solvent-price and available temperature adjustments."
+                if uses_estimate else
+                "Cached results are exact prior subprocess simulations, never interpolated process economics."
+            ),
+            "Cached energy intensities correct the legacy worker's annual-total/hourly-flow normalization error using 8,409.6 operating hours per year.",
+        ],
+    }
+
+
+def _route_scale_capacities(comparison_capacities: Any, feed_capacity: Any) -> list[float]:
+    if not isinstance(comparison_capacities, list):
+        raise _ScenarioInputError(
+            "comparison_capacities_mt_per_yr must be a list", error_code="invalid_scale_comparison",
+        )
+    try:
+        capacities = list(dict.fromkeys([
+            _finite(feed_capacity, "processing_capacity_mt_per_yr"),
+            *(_finite(value, "comparison_capacities_mt_per_yr") for value in comparison_capacities),
+        ]))
+    except ValueError as error:
+        raise _ScenarioInputError(str(error), error_code="invalid_scale_comparison") from None
+    if not 2 <= len(capacities) <= 6 or any(value <= 0 for value in capacities):
+        raise _ScenarioInputError(
+            "Scale comparison requires two to six distinct positive capacities.",
+            error_code="invalid_scale_comparison",
+        )
+    return capacities
+
+
+def _scale_rows(capacities: Sequence[float], answers: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The route at each capacity, with its change from the first."""
+    def measured(answer: Mapping[str, Any]) -> tuple[float, float, float]:
+        return (
+            float(answer["mass_weighted_recovered_msp_usd_per_kg"]),
+            float(answer["mass_weighted_recovered_gwp_kg_co2e_per_kg"]),
+            float(answer["modeled_dissolution_stage_gwp_t_co2e_per_yr"]),
+        )
+
+    baseline_msp, baseline_gwp, baseline_annual_gwp = measured(answers[0])
+    if min(baseline_msp, baseline_gwp, baseline_annual_gwp) <= 0:
+        raise _ScenarioInputError(
+            "Scale-comparison baseline metrics must be positive.", error_code="invalid_scale_baseline",
+        )
+    rows = []
+    for capacity, answer in zip(capacities, answers):
+        msp, gwp, annual_gwp = measured(answer)
+        rows.append({
+            "label": f"{capacity:g}-mt-per-yr",
+            "processing_capacity_mt_per_yr": capacity,
+            "engine_mode": answer["engine_mode"],
+            "cache_match_status": answer["cache_match_status"],
+            "estimate_quality": answer["estimate_quality"],
+            "provenance_class": {
+                "cache": "exact_cached_simulation",
+                "screening_estimate": "cache_derived_screening_estimate",
+            }.get(answer["engine_mode"], "mixed_exact_and_screening"),
+            "capacity_factor_from_baseline": capacity / capacities[0],
+            "msp_usd_per_kg": msp,
+            "msp_change_usd_per_kg_from_baseline": msp - baseline_msp,
+            "msp_change_percent_from_baseline": 100.0 * (msp / baseline_msp - 1.0),
+            "gwp_kg_co2e_per_kg": gwp,
+            "gwp_t_co2e_per_mt": gwp,
+            "gwp_change_t_co2e_per_mt_from_baseline": gwp - baseline_gwp,
+            "gwp_change_percent_from_baseline": 100.0 * (gwp / baseline_gwp - 1.0),
+            "modeled_dissolution_stage_gwp_t_co2e_per_yr": annual_gwp,
+            "annual_gwp_factor_from_baseline": annual_gwp / baseline_annual_gwp,
+        })
+    return rows
+
+
+def _compared_route_scales(
+    capacities: Sequence[float], answers: Sequence[dict[str, Any]], metrics: list[str],
+) -> dict[str, Any]:
+    """The answer for one route costed at several capacities; the last capacity is the selected one."""
+    scale_rows = _scale_rows(capacities, answers)
+    selected = answers[-1]
+    evidence = [_estimate_evidence(answer["stage_results"]) for answer in answers]
+    modes = [str(answer["engine_mode"]) for answer in answers]
+    estimate = any(answer["estimate_quality"] == "screening_only" for answer in answers)
+    return {
+        "analysis_type": "multistage_route_scale_comparison",
+        "engine_mode": modes[0] if len(set(modes)) == 1 else "mixed",
+        "cache_match_status": _route_cache_status(set(modes)),
+        "route_source": "typed_session_state",
+        "feed_composition_source": selected["feed_composition_source"],
+        "requested_metrics": metrics,
+        "route_signature": selected["route_signature"],
+        "consumed_route": selected["consumed_route"],
+        "feed_mass_fractions": selected["feed_mass_fractions"],
+        "processing_capacity_mt_per_yr": capacities[-1],
+        "scale_baseline_capacity_mt_per_yr": capacities[0],
+        "scale_selected_capacity_mt_per_yr": capacities[-1],
+        "energy_case": selected["energy_case"],
+        "energy_case_description": selected["energy_case_description"],
+        "stage_results": selected["stage_results"],
+        "scale_comparison_rows": scale_rows,
+        "scale_comparison_basis": (
+            "same stored route, typed feed composition, energy case, dissolution setpoints, "
+            "and precipitation setpoint at every capacity"
+        ),
+        "final_residue": selected["final_residue"],
+        "designated_residue_feed_fraction": selected["designated_residue_feed_fraction"],
+        "gwp_system_boundary": selected["gwp_system_boundary"],
+        "metric_units": {
+            **selected["metric_units"],
+            "gwp_t_co2e_per_mt": "t CO2e/metric ton modeled dissolution-stage product",
+        },
+        "provenance": selected["provenance"],
+        "process_data_gaps": list(dict.fromkeys(
+            str(gap) for answer in answers for gap in answer["process_data_gaps"]
+        )),
+        "estimate_quality": "screening_only" if estimate else "exact_simulation_evidence",
+        "estimate_limitations": _estimate_limitations(
+            sorted({solvent for item in evidence for solvent in item["analog_solvents"]}),
+            [
+                f"{capacity:g}:{label}"
+                for capacity, item in zip(capacities, evidence) for label in item["extrapolated"]
+            ],
+            sorted({label for item in evidence for label in item["no_temperature_adjustment"]}),
+        ) if estimate else {},
+        "warnings": [
+            "Scale changes use cache-derived capacity exponents and analog-solvent evidence; they are not measured scale-up data.",
+            "kg CO2e/kg product is numerically equal to t CO2e/metric ton product; total annual emissions can rise while this intensity falls.",
+            "The stored route does not establish recovery or an integrated-facility design, and designated-residue impacts are excluded.",
+        ],
+    }
+
+
+def _run_stage(
+    stage: _RouteStage, plant: _RoutePlant, engine_mode: str, timeout_seconds: int, allow_screening_estimate: bool,
+) -> dict[str, Any]:
+    if stage.config is None:
+        return _unpriced_stage_result(stage, plant)
+    result = _coerce_nonfinite_served_gwp(_run(stage.config, engine_mode, max(1, min(int(timeout_seconds), 600))))
+    if (
+        result.get("success") is not True
+        and allow_screening_estimate
+        and not stored_results_off()
+        and result.get("error_type") not in {
+            "invalid_engine_mode", "no_finite_gwp", *_NONFINITE_SERVED_TEA_ERROR_TYPES,
+        }
+    ):
+        return _screening_estimate(stage.config, result)
+    return result
+
+
+def _cost_route(
+    plant: _RoutePlant,
+    *,
+    engine_mode: str,
+    timeout_seconds: int,
+    allow_screening_estimate: bool,
+    confirm_live_tea: Optional[bool] = None,
+) -> dict[str, Any]:
+    stages = _route_stages(plant)
+    _refuse_unconfirmed_live_tea(
+        [stage.config for stage in stages if stage.config is not None], engine_mode, confirm_live_tea,
+    )
+    results: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    for stage in stages:
+        result = _run_stage(stage, plant, engine_mode, timeout_seconds, allow_screening_estimate)
+        results.append(result)
+        row = {
+            **_comparison_row(f"stage-{stage.index}-{stage.polymer}", result),
+            "stage": stage.index,
+            "original_feed_mass_fraction": stage.feed_fraction,
+            "entering_feed_mass_fraction": stage.entering_fraction,
+        }
+        rows.append(row)
+        if not result.get("success"):
+            raise _stage_failure(stage, plant, rows)
+        executed = _executed_stage_polymer(result)
+        if _key(executed) != _key(stage.polymer):
+            raise _ScenarioInputError(
+                "Executed stage identity does not match dissolved_polymer.",
+                error_code="stage_identity_mismatch",
+                stage=stage.index,
+                dissolved_polymer=stage.polymer,
+                executed_target_polymer=executed,
+                route_source="typed_session_state",
+                route_signature=route_evidence_signature(plant.route),
+                consumed_route=plant.route,
+                failed_stage=row,
+                completed_stage_results=rows[:-1],
+            )
+        row["modeled_stage_product_mt_per_yr"] = round(plant.capacity * stage.feed_fraction, 10)
+        row["modeled_stage_gwp_t_co2e_per_yr"] = (
+            row["modeled_stage_product_mt_per_yr"] * float(row["gwp_kg_co2e_per_kg"])
+        )
+    return _costed_route(plant, rows, results)
+
+
+def _cost_route_at_scale(
+    route: dict[str, Any], feed_mass_fractions: Any, fields: Mapping[str, Any], capacity: float, **run: Any,
+) -> dict[str, Any]:
+    """One capacity of a scale comparison. A stage that is not stored refuses for want of confirmation here, because
+    a confirmation of the comparison is not passed on."""
+    try:
+        plant = _route_plant(
+            route, feed_mass_fractions, {**fields, "processing_capacity_mt_per_yr": capacity}, {}, [],
+        )
+        return _cost_route(plant, **run)
+    except (_InputError, _ScenarioInputError) as error:
+        cause = parse_tool_result(_refusal("evaluate_stored_route_tea_lca", error))["data"]
+    raise _ScenarioInputError(
+        f"Stored-route scale evaluation failed at {capacity:g} mt/yr.",
+        error_code="route_scale_failed",
+        failed_capacity_mt_per_yr=capacity,
+        cause={
+            key: cause[key] for key in ("error", "error_code", "failed_stage", "live_engine")
+            if cause.get(key) is not None
+        },
+    )
+
+
+def _requested_route_metrics(requested_metrics: Optional[list[str]]) -> list[str]:
+    metrics = list(dict.fromkeys(
+        _REQUESTED_METRIC_ALIASES.get(token, token)
+        for metric in requested_metrics or []
+        if (token := str(metric).strip().casefold())
+    ))
+    if requested_metrics is not None and (
+        not metrics or any(metric not in {"msp", "tci", "aoc", "gwp", "energy"} for metric in metrics)
+    ):
+        raise _ScenarioInputError(
+            "requested_metrics must contain one or more of: msp, tci, aoc, gwp, energy.",
+            error_code="invalid_requested_metrics",
+        )
+    return metrics
+
+
 @_requires_live_tea
 def evaluate_stored_route_tea_lca(
+    route: dict[str, Any],
     feed_mass_fractions: Optional[dict[str, float]] = None,
     processing_capacity_mt_per_yr: Optional[float] = None,
     product_capacity_mt_per_yr: Optional[float] = None,
@@ -7149,789 +7813,75 @@ def evaluate_stored_route_tea_lca(
     compare_route_variants: bool = False,
     confirm_live_tea: Optional[bool] = None,
 ) -> str:
-    """Evaluate every dissolution stage of the stored route that evaluate_process(mode="route") bound.
+    """Evaluate every dissolution stage of the stored route that evaluate_process(mode="route") read from a handle.
 
-    The route is not an argument, so a follow-up cannot silently re-derive its solvents and setpoints. A feed_polymers
-    list that names other polymers than the route returns a process-basis gap. One or more
+    A feed_polymers list that names other polymers than the route returns a process-basis gap. One or more
     `comparison_capacities_mt_per_yr` compare the same route across scales; the first processing capacity is the
     baseline. A request to choose products by value returns a typed portfolio-basis gap: the model never makes that
     choice. confirm_live_tea applies here as on evaluate; omit is false. engine_mode=live, or auto with a cache miss,
     refuses live_tea_cost_confirmation_required until confirm_live_tea is true.
     """
     tool = "evaluate_stored_route_tea_lca"
-    metrics = list(dict.fromkeys(
-        _REQUESTED_METRIC_ALIASES.get(token, token)
-        for metric in requested_metrics or []
-        if (token := str(metric).strip().casefold())
-    ))
-    allowed_metrics = {"msp", "tci", "aoc", "gwp", "energy"}
-    if not metrics or any(metric not in allowed_metrics for metric in metrics):
-        if requested_metrics is not None:
-            return tool_error(
-                tool,
-                "requested_metrics must contain one or more of: msp, tci, aoc, gwp, energy.",
-                error_code="invalid_requested_metrics",
-            )
-    route = _STORED_ROUTE_OVERRIDE.get()
-    if compare_route_variants:
-        # No tool stores an original/substituted route pair, so there is never a basis to compare.
-        return tool_error(
-            tool,
-            "No stored original/substituted route pair is available for comparison.",
-            error_code="missing_route_variant_basis",
-            analysis_type="route_variant_tea_basis_gap",
-            can_estimate_msp=False, can_estimate_gwp=False,
-        )
-    if feed_polymers:
-        route_labels = [
-            str(step.get("dissolved_polymer"))
-            for step in route.get("steps") or []
-            if step.get("dissolved_polymer")
-        ] + ([str(route["final_residue"])] if route.get("final_residue") else [])
-        try:
-            supplied_identities = set(_expand_polymers(
-                feed_polymers, "feed polymer",
-            ))
-            route_identities = {_resolve_polymer(item) for item in route_labels}
-        except ValueError:
-            supplied_identities = route_identities = set()
-        if not route_identities or supplied_identities != route_identities:
-            return _feed_tea_basis_gap(
-                feed_mass_fractions,
-                feed_polymers,
-                processing_capacity_mt_per_yr=processing_capacity_mt_per_yr,
-                product_capacity_mt_per_yr=product_capacity_mt_per_yr,
-                comparison_capacities_mt_per_yr=comparison_capacities_mt_per_yr,
-                energy_case=energy_case,
-                requested_metrics=metrics,
-            )
-    if not route.get("complete"):
-        return tool_error(
-            tool, "The stored separation route is incomplete and cannot define every TEA stage.",
-            error_code="incomplete_stored_route", consumed_route=route,
-        )
-    if processing_capacity_mt_per_yr is not None and product_capacity_mt_per_yr is not None:
-        return tool_error(
-            tool,
-            "Supply either total-feed capacity or recovered-product capacity, not both.",
-            error_code="conflicting_capacity_basis",
-        )
+    given = {"processing_capacity": processing_capacity_mt_per_yr, "product_capacity": product_capacity_mt_per_yr}
     selection_basis = str(product_selection_basis or "").strip().casefold()
-    if requested_product_count is not None or selection_basis:
-        route_products = [
-            str(step["dissolved_polymer"]) for step in route.get("steps") or []
-            if step.get("dissolved_polymer")
-        ] + ([str(route["final_residue"])] if route.get("final_residue") else [])
-        if (
-            isinstance(requested_product_count, bool)
-            or not isinstance(requested_product_count, int)
-            or requested_product_count < 1
-            or requested_product_count > len(route_products)
-            or selection_basis != "highest_value"
-        ):
-            return tool_error(
-                tool,
-                "Product selection requires a valid requested_product_count and product_selection_basis='highest_value'.",
-                error_code="invalid_product_selection_basis",
-            )
-        capacity_value = (
-            product_capacity_mt_per_yr
-            if product_capacity_mt_per_yr is not None
-            else processing_capacity_mt_per_yr
-        )
-        try:
-            capacity = (
-                _finite(capacity_value, "requested_capacity_mt_per_yr")
-                if capacity_value is not None else None
-            )
-            if capacity is not None and capacity <= 0:
-                raise ValueError("requested capacity must be positive")
-        except ValueError as error:
-            return tool_error(tool, str(error), error_code="invalid_route_basis")
-        missing = [
-            "Name the requested product polymers and define the comparable product-value or market-price basis; the thermodynamic route does not rank products by value.",
-            "Supply the full feed composition and per-polymer recovery yields needed to convert feed into recovered products.",
-            "State whether the requested recovered-product capacity is combined across products or applies to each product, then allocate that capacity.",
-            "Define route-stage collection, product specifications, solvent loading/recycle/loss, and the process energy case.",
-            "Generate route- and product-specific process evidence on one MSP and cradle-to-gate GWP basis.",
-        ]
-        return tool_error(
-            tool,
-            "No defensible product-value ranking, MSP, or GWP estimate can be calculated from the stored thermodynamic route.",
-            error_code="uncostable_product_portfolio",
-            analysis_type="tea_route_portfolio_basis_gap",
-            can_estimate_msp=False,
-            can_estimate_gwp=False,
-            can_rank_product_value=False,
-            route_source="typed_session_state",
-            route_products=route_products,
-            requested_product_count=requested_product_count,
-            product_selection_basis=selection_basis,
-            requested_metrics=metrics,
-            requested_capacity_mt_per_yr=capacity,
-            requested_capacity_basis=(
-                "recovered_product" if product_capacity_mt_per_yr is not None
-                else "total_feed" if processing_capacity_mt_per_yr is not None
-                else "unspecified"
-            ),
-            feed_composition_available=False,
-            target_products=[],
-            value_ranking_available=False,
-            exact_route_process_basis_available=False,
-            missing_basis_codes=[
-                "target_product_identity", "product_value_basis",
-                "feed_composition", "product_recovery_yields",
-                "product_capacity_allocation", "collection_product_basis",
-                "solvent_recycle_loss", "energy_case",
-                "route_product_process_evidence",
-            ],
-            missing_process_inputs=missing,
-            process_data_gaps=[
-                "The stored route is a thermodynamic sequence, not an integrated process or product-value ranking.",
-                "No common product-specific MSP or cradle-to-gate GWP basis was evaluated.",
-            ],
-            warnings=[
-                "No polymers were selected as highest value.",
-                "No MSP, TCI, AOC, GWP, recovery, or landfill allocation was calculated.",
-            ],
-        )
-    if product_capacity_mt_per_yr is not None:
-        try:
-            product_capacity = _finite(product_capacity_mt_per_yr, "product_capacity_mt_per_yr")
-            if product_capacity <= 0:
-                raise ValueError("product_capacity_mt_per_yr must be positive")
-        except ValueError as error:
-            return tool_error(tool, str(error), error_code="invalid_route_basis")
-        return tool_error(
-            tool,
-            "Recovered-product capacity cannot be converted to route feed throughput without a validated recovery basis.",
-            error_code="product_capacity_requires_recovery_basis",
-            analysis_type="tea_route_basis_gap", can_estimate_msp=False,
-            route_source="typed_session_state",
-            requested_capacity_mt_per_yr=product_capacity,
-            requested_capacity_basis="recovered_product",
-            product_quality_intent=str(product_quality_intent or "").strip() or None,
-            product_quality_validation="not_modeled",
-            steps=list(route.get("steps") or []),
-            final_residue=route.get("final_residue"),
-            missing_process_inputs=[
-                "Supply a validated recovery yield or state total-feed throughput instead."
-            ],
-            warnings=["No MSP, TCI, AOC, or GWP value was calculated."],
-        )
-    # An omitted plant field takes the first-run sheet's default (20,000 t/yr, C1, the generic-factory 35 C
-    # precipitation, as evaluate does) and is reported as a default, never as a value the caller chose.
-    sheet_defaults = first_run_sheet_defaults(energy_case=_energy_case_token(energy_case or "C1"))
-    route_defaults = {
-        name: sheet_defaults[name]
-        for name, supplied in (
-            ("processing_capacity_mt_per_yr", processing_capacity_mt_per_yr),
-            ("energy_case", energy_case),
-            ("precipitation_temperature_c", precipitation_temperature_c),
-        )
-        if supplied is None
-    }
-    feed_capacity = (
-        sheet_defaults["processing_capacity_mt_per_yr"] if processing_capacity_mt_per_yr is None
-        else processing_capacity_mt_per_yr
-    )
-    selected_energy_case = _energy_case_token(energy_case or "C1")
-    selected_precipitation_c = (
-        sheet_defaults["precipitation_temperature_c"] if precipitation_temperature_c is None
-        else precipitation_temperature_c
-    )
-    if comparison_capacities_mt_per_yr is not None:
-        if not isinstance(comparison_capacities_mt_per_yr, list):
-            return tool_error(
-                tool, "comparison_capacities_mt_per_yr must be a list",
-                error_code="invalid_scale_comparison",
-            )
-        try:
-            requested = [
-                _finite(feed_capacity, "processing_capacity_mt_per_yr"),
-                *[
-                    _finite(value, "comparison_capacities_mt_per_yr")
-                    for value in comparison_capacities_mt_per_yr
-                ],
-            ]
-        except ValueError as error:
-            return tool_error(tool, str(error), error_code="invalid_scale_comparison")
-        capacities = list(dict.fromkeys(requested))
-        if len(capacities) < 2 or len(capacities) > 6 or any(value <= 0 for value in capacities):
-            return tool_error(
-                tool,
-                "Scale comparison requires two to six distinct positive capacities.",
-                error_code="invalid_scale_comparison",
-            )
-        scale_results = []
-        for capacity in capacities:
-            result = parse_tool_result(evaluate_stored_route_tea_lca(
-                feed_mass_fractions=feed_mass_fractions,
-                processing_capacity_mt_per_yr=capacity,
-                product_capacity_mt_per_yr=None,
-                comparison_capacities_mt_per_yr=None,
-                energy_case=selected_energy_case,
-                precipitation_temperature_c=selected_precipitation_c,
-                product_quality_intent=product_quality_intent,
-                engine_mode=engine_mode,
-                timeout_seconds=timeout_seconds,
-                allow_screening_estimate=allow_screening_estimate,
-            ))["data"]
-            if result.get("success") is not True:
-                return tool_error(
-                    tool, f"Stored-route scale evaluation failed at {capacity:g} mt/yr.",
-                    error_code="route_scale_failed", failed_capacity_mt_per_yr=capacity,
-                    cause={
-                        key: result.get(key) for key in (
-                            "error", "error_code", "failed_stage", "live_engine",
-                        ) if result.get(key) is not None
-                    },
-                )
-            scale_results.append(result)
-        baseline = scale_results[0]
-        baseline_msp = float(baseline["mass_weighted_recovered_msp_usd_per_kg"])
-        baseline_gwp = float(baseline["mass_weighted_recovered_gwp_kg_co2e_per_kg"])
-        baseline_annual_gwp = float(baseline["modeled_dissolution_stage_gwp_t_co2e_per_yr"])
-        if min(baseline_msp, baseline_gwp, baseline_annual_gwp) <= 0:
-            return tool_error(
-                tool, "Scale-comparison baseline metrics must be positive.",
-                error_code="invalid_scale_baseline",
-            )
-        scale_rows = []
-        for capacity, result in zip(capacities, scale_results):
-            msp = float(result["mass_weighted_recovered_msp_usd_per_kg"])
-            gwp = float(result["mass_weighted_recovered_gwp_kg_co2e_per_kg"])
-            annual_gwp = float(result["modeled_dissolution_stage_gwp_t_co2e_per_yr"])
-            scale_rows.append({
-                "label": f"{capacity:g}-mt-per-yr",
-                "processing_capacity_mt_per_yr": capacity,
-                "engine_mode": result.get("engine_mode"),
-                "cache_match_status": result.get("cache_match_status"),
-                "estimate_quality": result.get("estimate_quality"),
-                "provenance_class": (
-                    "exact_cached_simulation"
-                    if result.get("engine_mode") == "cache"
-                    else "cache_derived_screening_estimate"
-                    if result.get("engine_mode") == "screening_estimate"
-                    else "mixed_exact_and_screening"
-                ),
-                "capacity_factor_from_baseline": capacity / capacities[0],
-                "msp_usd_per_kg": msp,
-                "msp_change_usd_per_kg_from_baseline": msp - baseline_msp,
-                "msp_change_percent_from_baseline": 100.0 * (msp / baseline_msp - 1.0),
-                "gwp_kg_co2e_per_kg": gwp,
-                "gwp_t_co2e_per_mt": gwp,
-                "gwp_change_t_co2e_per_mt_from_baseline": gwp - baseline_gwp,
-                "gwp_change_percent_from_baseline": 100.0 * (gwp / baseline_gwp - 1.0),
-                "modeled_dissolution_stage_gwp_t_co2e_per_yr": annual_gwp,
-                "annual_gwp_factor_from_baseline": annual_gwp / baseline_annual_gwp,
-            })
-        selected = scale_results[-1]
-        analog_solvents = sorted({
-            str(basis["analog_solvent"])
-            for result in scale_results for row in result.get("stage_results") or []
-            if (basis := row.get("estimate_basis") or {}).get("analog_solvent")
-        })
-        extrapolated = [
-            f"{capacity:g}:{row['label']}"
-            for capacity, result in zip(capacities, scale_results)
-            for row in result.get("stage_results") or []
-            if (row.get("estimate_basis") or {}).get("capacity_extrapolated")
-        ]
-        missing_temperature = sorted({
-            str(row["label"])
-            for result in scale_results for row in result.get("stage_results") or []
-            if row.get("estimate_basis")
-            and not row["estimate_basis"].get("temperature_adjustment_available")
-        })
-        modes = [str(result.get("engine_mode")) for result in scale_results]
-        mode_set = set(modes)
-        estimate = any(result.get("estimate_quality") == "screening_only" for result in scale_results)
-        process_gaps = list(dict.fromkeys(
-            str(gap) for result in scale_results for gap in result.get("process_data_gaps") or []
-        ))
-        return tool_success(
-            tool, analysis_type="multistage_route_scale_comparison",
-            engine_mode=modes[0] if len(set(modes)) == 1 else "mixed",
-            cache_match_status=(
-                "exact" if mode_set == {"cache"}
-                else "surrogate" if mode_set == {"screening_estimate"}
-                else "mixed_exact_and_surrogate" if "screening_estimate" in mode_set
-                else "mixed_or_live"
-            ),
-            route_source="typed_session_state",
-            feed_composition_source=selected.get("feed_composition_source"),
-            requested_metrics=metrics,
-            route_signature=selected.get("route_signature"),
-            consumed_route=selected.get("consumed_route"),
-            feed_mass_fractions=selected.get("feed_mass_fractions"),
-            processing_capacity_mt_per_yr=capacities[-1],
-            scale_baseline_capacity_mt_per_yr=capacities[0],
-            scale_selected_capacity_mt_per_yr=capacities[-1],
-            energy_case=selected.get("energy_case"),
-            energy_case_description=selected.get("energy_case_description"),
-            stage_results=selected.get("stage_results"),
-            scale_comparison_rows=scale_rows,
-            scale_comparison_basis=(
-                "same stored route, typed feed composition, energy case, dissolution setpoints, "
-                "and precipitation setpoint at every capacity"
-            ),
-            final_residue=selected.get("final_residue"),
-            designated_residue_feed_fraction=selected.get("designated_residue_feed_fraction"),
-            gwp_system_boundary=selected.get("gwp_system_boundary"),
-            metric_units={
-                **selected.get("metric_units", {}),
-                "gwp_t_co2e_per_mt": "t CO2e/metric ton modeled dissolution-stage product",
-            },
-            provenance=selected.get("provenance"),
-            process_data_gaps=list(dict.fromkeys([
-                *process_gaps,
-            ])),
-            estimate_quality="screening_only" if estimate else "exact_simulation_evidence",
-            estimate_limitations=(
-                {
-                    "selected_route_solvents_directly_simulated": False,
-                    "analog_solvents": analog_solvents,
-                    "capacity_extrapolated_stages": extrapolated,
-                    "uncertainty_interval_available": False,
-                    "solvent_substitution_reflected_in_gwp": False,
-                    "missing_temperature_adjustment_stages": missing_temperature,
-                }
-                if estimate else {}
-            ),
-            warnings=[
-                "Scale changes use cache-derived capacity exponents and analog-solvent evidence; they are not measured scale-up data.",
-                "kg CO2e/kg product is numerically equal to t CO2e/metric ton product; total annual emissions can rise while this intensity falls.",
-                "The stored route does not establish recovery or an integrated-facility design, and designated-residue impacts are excluded.",
-            ],
-        )
-    if not feed_mass_fractions:
-        return tool_error(
-            tool, "No stored feed composition is available for this route.",
-            error_code="missing_feed_composition", consumed_route=route,
-        )
     try:
-        composition = _composition(feed_mass_fractions)
-        capacity = _finite(feed_capacity, "processing_capacity_mt_per_yr")
-        precipitation = _finite(selected_precipitation_c, "precipitation_temperature_c")
-        if capacity <= 0:
-            raise ValueError("processing_capacity_mt_per_yr must be positive")
-    except ValueError as error:
-        return _refusal(tool, error, "invalid_route_basis")
-    expected = {
-        str(item.get("dissolved_polymer")) for item in route.get("steps") or []
-        if item.get("dissolved_polymer")
-    }
-    if route.get("final_residue"):
-        expected.add(str(route["final_residue"]))
-    if set(composition) != expected:
-        return tool_error(
-            tool, "Feed composition must cover exactly the polymers in the stored route.",
-            error_code="route_feed_mismatch", route_polymers=sorted(expected),
-            supplied_polymers=sorted(composition), consumed_route=route,
-        )
-    remaining = dict(composition)
-    stage_configs: list[dict[str, Any]] = []
-    preview = dict(composition)
-    for index, step in enumerate(route.get("steps") or [], 1):
-        if _tea_route_step_kind(step) == "wash":
-            return _refuse_wash_not_derived(
-                tool,
-                stage=index,
-                step=step,
-                route=route,
-                position_zero=(index == 1),
+        metrics = _requested_route_metrics(requested_metrics)
+        if compare_route_variants:
+            # No tool stores an original/substituted route pair, so there is never a basis to compare.
+            raise _ScenarioInputError(
+                "No stored original/substituted route pair is available for comparison.",
+                error_code="missing_route_variant_basis",
+                analysis_type="route_variant_tea_basis_gap",
+                can_estimate_msp=False, can_estimate_gwp=False,
             )
-        polymer = str(step["dissolved_polymer"])
-        entering_fraction = sum(preview.values())
-        target_fraction = preview[polymer]
-        stage_capacity = round(capacity * entering_fraction, 10)
-        scenario = {
-            "solvent": step["solvent"], "target_polymer": polymer,
-            "target_mass_percent": round(100.0 * target_fraction / entering_fraction, 10),
-            "processing_capacity_mt_per_yr": stage_capacity,
-            "energy_case": selected_energy_case,
-            "dissolution_temp_c": step["temperature_c"],
-            "precipitation_temp_c": precipitation,
+        other_feed = bool(feed_polymers) and not _names_the_route_polymers(feed_polymers, route)
+        if not other_feed and not route.get("complete"):
+            raise _ScenarioInputError(
+                "The stored separation route is incomplete and cannot define every TEA stage.",
+                error_code="incomplete_stored_route", consumed_route=route,
+            )
+        if processing_capacity_mt_per_yr is not None and product_capacity_mt_per_yr is not None:
+            raise _ScenarioInputError(
+                "Supply either total-feed capacity or recovered-product capacity, not both.",
+                error_code="conflicting_capacity_basis",
+            )
+        if other_feed:
+            raise _feed_basis_gap(
+                feed_mass_fractions, feed_polymers, **given,
+                comparison_capacities=comparison_capacities_mt_per_yr, energy_case=energy_case, metrics=metrics,
+            )
+        if requested_product_count is not None or selection_basis:
+            raise _product_portfolio_gap(route, requested_product_count, selection_basis, **given, metrics=metrics)
+        if product_capacity_mt_per_yr is not None:
+            raise _product_capacity_gap(route, product_capacity_mt_per_yr, product_quality_intent)
+        # An omitted plant field takes the first-run sheet's default, as evaluate does, and is reported as a
+        # default, never as a value the caller chose.
+        fields = {
+            "processing_capacity_mt_per_yr": processing_capacity_mt_per_yr,
+            "energy_case": energy_case,
+            "precipitation_temperature_c": precipitation_temperature_c,
         }
-        try:
-            scenario.update(_stored_route_named_remainder(str(step["solvent"])))
-            stage_configs.append(_scenario_config(scenario))
-        except _MissingScenarioBasis:
-            break
-        except _ScenarioInputError as error:
-            return tool_error(
-                tool,
-                str(error),
-                error_code=error.error_code,
-                stage=index,
-                **error.details,
-            )
-        except ValueError as error:
-            return tool_error(tool, str(error), error_code="invalid_route_stage", stage=index)
-        preview.pop(polymer)
-    refusal = _unconfirmed_live_tea_error(
-        tool, stage_configs, engine_mode, confirm_live_tea,
-    )
-    if refusal is not None:
-        return refusal
-    results, rows = [], []
-    for index, step in enumerate(route.get("steps") or [], 1):
-        if _tea_route_step_kind(step) == "wash":
-            return _refuse_wash_not_derived(
-                tool,
-                stage=index,
-                step=step,
-                route=route,
-                position_zero=(index == 1),
-            )
-        polymer = str(step["dissolved_polymer"])
-        entering_fraction = sum(remaining.values())
-        target_fraction = remaining[polymer]
-        stage_capacity = round(capacity * entering_fraction, 10)
-        scenario = {
-            "solvent": step["solvent"], "target_polymer": polymer,
-            "target_mass_percent": round(100.0 * target_fraction / entering_fraction, 10),
-            "processing_capacity_mt_per_yr": stage_capacity,
-            "energy_case": selected_energy_case,
-            "dissolution_temp_c": step["temperature_c"],
-            "precipitation_temp_c": precipitation,
+        sheet_defaults = first_run_sheet_defaults(energy_case=_energy_case_token(energy_case or "C1"))
+        defaulted = {name: sheet_defaults[name] for name, value in fields.items() if value is None}
+        fields = {**fields, **defaulted, "energy_case": _energy_case_token(energy_case or "C1")}
+        run = {
+            "engine_mode": engine_mode,
+            "timeout_seconds": timeout_seconds,
+            "allow_screening_estimate": allow_screening_estimate,
         }
-        config = None
-        try:
-            scenario.update(_stored_route_named_remainder(str(step["solvent"])))
-            config = _scenario_config(scenario)
-        except _MissingScenarioBasis as error:
-            result = {
-                "success": False,
-                "error_type": "insufficient_surrogate_evidence",
-                "error": str(error),
-                "config": {
-                    "target_plastic": polymer,
-                    "solvent": thermo.canonical_solvent_name(str(step["solvent"])),
-                    "energy_case": selected_energy_case,
-                    "target_plastic_percent": scenario["target_mass_percent"],
-                    "processing_capacity": stage_capacity,
-                    "dissolution_temperature_c": step["temperature_c"],
-                    "precipitation_temperature_c": precipitation,
-                },
-            }
-        except _ScenarioInputError as error:
-            return tool_error(
-                tool,
-                str(error),
-                error_code=error.error_code,
-                stage=index,
-                **error.details,
+        if comparison_capacities_mt_per_yr is not None:
+            capacities = _route_scale_capacities(
+                comparison_capacities_mt_per_yr, fields["processing_capacity_mt_per_yr"],
             )
-        except ValueError as error:
-            return tool_error(tool, str(error), error_code="invalid_route_stage", stage=index)
+            answer = _compared_route_scales(capacities, [
+                _cost_route_at_scale(route, feed_mass_fractions, fields, capacity, **run) for capacity in capacities
+            ], metrics)
         else:
-            result = _coerce_nonfinite_served_gwp(
-                _run(config, engine_mode, max(1, min(int(timeout_seconds), 600)))
-            )
-            if (
-                result.get("success") is not True
-                and allow_screening_estimate
-                and not stored_results_off()
-                and result.get("error_type") not in {
-                    "invalid_engine_mode",
-                    "no_finite_gwp",
-                    *_NONFINITE_SERVED_TEA_ERROR_TYPES,
-                }
-            ):
-                result = _screening_estimate(config, result)
-        label = f"stage-{index}-{polymer}"
-        row = _comparison_row(label, result)
-        row.update({
-            "stage": index, "original_feed_mass_fraction": target_fraction,
-            "entering_feed_mass_fraction": entering_fraction,
-        })
-        results.append(result)
-        rows.append(row)
-        if not result.get("success"):
-            if result.get("error_type") in {
-                "python_version", "surrogate_unavailable",
-                "insufficient_surrogate_evidence",
-            }:
-                design_point = (
-                    _reference_design_point_contract(config)
-                    if config is not None else None
-                )
-                if design_point is not None:
-                    requested = design_point["requested_stage_basis"]
-                    reference = design_point[
-                        "example_reference_design_point"
-                    ]
-                    message = (
-                        "No admitted process record matches route stage "
-                        f"{index} at the feed-derived design point "
-                        f"({requested['target_mass_percent']:g} wt%, "
-                        f"{requested['processing_capacity_mt_per_yr']:g} "
-                        "MT/yr). A disclosed reference uses "
-                        f"{reference['target_mass_percent']:g} wt% at "
-                        f"{reference['processing_capacity_mt_per_yr']:g} "
-                        f"MT/yr under {reference['energy_case']}, "
-                        f"{reference['dissolution_temperature_c']:g} C "
-                        "dissolution, and "
-                        f"{reference['precipitation_temperature_c']:g} C "
-                        "precipitation. It is a different design point for a "
-                        "potentially different plant and was not used to cost "
-                        "or rank the route."
-                    )
-                    return tool_error(
-                        tool,
-                        message,
-                        error_code="route_stage_design_point_unavailable",
-                        analysis_type="tea_route_design_point_gap",
-                        can_estimate_msp=False,
-                        can_estimate_gwp=False,
-                        can_cost_route=False,
-                        can_rank_route=False,
-                        reference_evidence_role=(
-                            _REFERENCE_DESIGN_POINT_ROLE
-                        ),
-                        requested_stage_basis={
-                            "stage": index,
-                            **requested,
-                        },
-                        available_reference_design_points=design_point[
-                            "available_reference_design_points"
-                        ],
-                        basis_differences=design_point[
-                            "basis_differences"
-                        ],
-                        route_source="typed_session_state",
-                        route_signature=(
-                            route_evidence_signature(route)
-                        ),
-                        consumed_route=route,
-                        feed_mass_fractions=composition,
-                        processing_capacity_mt_per_yr=capacity,
-                        requested_capacity_basis="total_feed",
-                        energy_case=selected_energy_case,
-                        requested_metrics=metrics,
-                        failed_stage=row,
-                        completed_stage_results=rows[:-1],
-                        missing_basis_codes=[
-                            "exact_route_stage_design_point",
-                            "route_stage_process_evidence",
-                        ],
-                        missing_process_inputs=[
-                            "Generate an admitted process record matching "
-                            "requested_stage_basis, or explicitly restate the "
-                            "feed and capacity to an available reference "
-                            "design point.",
-                            "Define stage solvent loading, collection and "
-                            "recovery, recycle loss, and product specification "
-                            "on that same design point.",
-                        ],
-                        process_data_gaps=[
-                            "A same-pair process record exists, but its process "
-                            "coordinates do not match the feed-derived route "
-                            "stage.",
-                            "Reference design points describe their own plant "
-                            "basis and cannot be substituted into this route "
-                            "cost or ranking.",
-                        ],
-                        warnings=[
-                            "No MSP, TCI, AOC, GWP, or energy value was "
-                            "calculated for the full route.",
-                            "Restating the question to an available reference "
-                            "design point changes the plant basis being asked "
-                            "about.",
-                            "Completed earlier stage rows, if any, do not "
-                            "establish integrated-route economics.",
-                        ],
-                    )
-                return tool_error(
-                    tool,
-                    f"No defensible process basis is available for route stage {index} ({polymer}).",
-                    error_code="uncostable_route_stage",
-                    analysis_type="tea_route_basis_gap",
-                    can_estimate_msp=False,
-                    can_estimate_gwp=False,
-                    route_source="typed_session_state",
-                    route_signature=route_evidence_signature(route),
-                    consumed_route=route,
-                    feed_mass_fractions=composition,
-                    processing_capacity_mt_per_yr=capacity,
-                    requested_capacity_basis="total_feed",
-                    energy_case=selected_energy_case,
-                    requested_metrics=metrics,
-                    failed_stage=row,
-                    completed_stage_results=rows[:-1],
-                    missing_basis_codes=[
-                        "route_stage_process_evidence",
-                        "exact_or_admitted_analog_process_basis",
-                    ],
-                    missing_process_inputs=[
-                        f"Generate an admitted process record or validated analog basis for {polymer} in {step['solvent']} at {step['temperature_c']:g} C.",
-                        "Define stage solvent loading, collection and recovery, recycle loss, and product specification on the same route basis.",
-                    ],
-                    process_data_gaps=[
-                        "The thermodynamic route is complete, but a complete separation route is not itself a TEA/LCA process basis.",
-                        f"The admitted cache has no process analog for {polymer}; records for other polymers are not substituted.",
-                    ],
-                    warnings=[
-                        "No MSP, TCI, AOC, GWP, or energy value was calculated for the full route.",
-                        "Completed earlier stage rows, if any, do not establish integrated-route economics.",
-                    ],
-                )
-            return tool_error(
-                tool, f"TEA stage {index} ({polymer}) could not be evaluated.",
-                error_code="route_stage_failed", failed_stage=row,
-                completed_stage_results=rows[:-1], route_source="typed_session_state",
-                consumed_route=route, live_engine=live_engine_status(),
-            )
-        executed = _executed_stage_polymer(result)
-        if _key(executed) != _key(polymer):
-            return tool_error(
-                tool,
-                "Executed stage identity does not match dissolved_polymer.",
-                error_code="stage_identity_mismatch",
-                stage=index,
-                dissolved_polymer=polymer,
-                executed_target_polymer=executed,
-                route_source="typed_session_state",
-                route_signature=route_evidence_signature(route),
-                consumed_route=route,
-                failed_stage=row,
-                completed_stage_results=rows[:-1],
-            )
-        row["modeled_stage_product_mt_per_yr"] = round(capacity * target_fraction, 10)
-        row["modeled_stage_gwp_t_co2e_per_yr"] = (
-            row["modeled_stage_product_mt_per_yr"]
-            * float(row["gwp_kg_co2e_per_kg"])
-        )
-        remaining.pop(polymer)
-    dissolution_stage_fraction = sum(
-        float(row["original_feed_mass_fraction"]) for row in rows
-    )
-
-    def weighted(field: str) -> float:
-        return sum(
-            float(row[field]) * float(row["original_feed_mass_fraction"])
-            for row in rows
-        ) / dissolution_stage_fraction
-
-    modes = [str(row["engine_mode"]) for row in rows]
-    uses_estimate = "screening_estimate" in modes
-    all_estimated = set(modes) == {"screening_estimate"}
-    analog_solvents = sorted({
-        str(basis["analog_solvent"])
-        for row in rows
-        if (basis := row.get("estimate_basis") or {}).get("analog_solvent")
-    })
-    extrapolated_stages = [
-        row["label"] for row in rows
-        if (row.get("estimate_basis") or {}).get("capacity_extrapolated")
-    ]
-    missing_temperature_adjustment = [
-        row["label"] for row in rows
-        if row.get("estimate_basis")
-        and not row["estimate_basis"].get("temperature_adjustment_available")
-    ]
-    total_stage_gwp = sum(float(row["modeled_stage_gwp_t_co2e_per_yr"]) for row in rows)
-    for row in rows:
-        row["modeled_stage_gwp_contribution_fraction"] = (
-            float(row["modeled_stage_gwp_t_co2e_per_yr"]) / total_stage_gwp
-            if total_stage_gwp > 0 else 0.0
-        )
-    dominant_gwp = max(rows, key=lambda row: float(row["modeled_stage_gwp_t_co2e_per_yr"]))
-    return tool_success(
-        tool, analysis_type="multistage_route_tea_lca",
-        engine_mode=modes[0] if len(set(modes)) == 1 else "mixed",
-        cache_match_status=(
-            "exact" if set(modes) == {"cache"}
-            else "surrogate" if all_estimated
-            else "mixed_exact_and_surrogate" if uses_estimate
-            else "mixed_or_live"
-        ),
-        route_source="typed_session_state",
-        feed_composition_source="tool_argument",
-        requested_metrics=metrics,
-        route_signature=route_evidence_signature(route),
-        consumed_route=route, feed_mass_fractions=composition,
-        processing_capacity_mt_per_yr=capacity, energy_case=selected_energy_case,
-        energy_case_description=_ENERGY_CASES.get(selected_energy_case),
-        precipitation_temperature_c=precipitation,
-        field_origin={
-            name: "default" if name in route_defaults else "supplied"
-            for name in ("processing_capacity_mt_per_yr", "energy_case", "precipitation_temperature_c")
-        },
-        **({"silently_defaulted": dict(route_defaults)} if route_defaults else {}),
-        stage_results=rows,
-        dissolution_stage_feed_fraction=dissolution_stage_fraction,
-        final_residue=route.get("final_residue"),
-        designated_residue_feed_fraction=sum(remaining.values()),
-        total_stage_tci_usd=sum(float(row["tci_usd"]) for row in rows),
-        total_stage_aoc_usd_per_yr=sum(float(row["aoc_usd_per_yr"]) for row in rows),
-        mass_weighted_recovered_msp_usd_per_kg=weighted("msp_usd_per_kg"),
-        mass_weighted_recovered_gwp_kg_co2e_per_kg=weighted("gwp_kg_co2e_per_kg"),
-        modeled_dissolution_stage_gwp_t_co2e_per_yr=total_stage_gwp,
-        dominant_gwp_stage={
-            key: dominant_gwp[key] for key in (
-                "stage", "polymer", "solvent",
-                "modeled_stage_product_mt_per_yr",
-                "gwp_kg_co2e_per_kg",
-                "modeled_stage_gwp_t_co2e_per_yr",
-                "modeled_stage_gwp_contribution_fraction",
-            )
-        },
-        gwp_contribution_basis=(
-            "stage product mass from typed feed composition multiplied by stage GWP intensity; "
-            "excludes designated-residue impacts and does not establish recovery"
-        ),
-        gwp_system_boundary=(
-            "cached process-model cradle-to-gate screen per modeled dissolution-stage product; "
-            "not a full product life cycle"
-        ),
-        metric_units=_comparison_metric_units(rows),
-        provenance=_provenance(modes),
-        process_details=[
-            detail for row, result in zip(rows, results)
-            if (detail := _process_details(str(row["label"]), result)) is not None
-        ],
-        process_data_gaps=(
-            ["Cached corpus does not contain unit-level equipment sizes or full stream mass balances."]
-            if set(modes) == {"cache"} or uses_estimate else []
-        ) + ([
-            "Stage economics are cache-derived analog estimates, not simulations of the selected solvents or an integrated plant.",
-            "The screening estimator does not provide uncertainty or confidence intervals.",
-            "Solvent prices are adjusted from the V12-0 TEA assumptions table; solvent substitution is not reflected in estimated GWP.",
-        ] + ([
-            "Requested capacities are outside the cached scale range for: "
-            + ", ".join(extrapolated_stages) + "."
-        ] if extrapolated_stages else []) + ([
-            "No cached temperature sensitivity was available for: "
-            + ", ".join(missing_temperature_adjustment) + "."
-        ] if missing_temperature_adjustment else []) if uses_estimate else [])
-        + _lca_coverage_gaps(results),
-        estimate_quality="screening_only" if uses_estimate else "exact_simulation_evidence",
-        estimate_limitations=(
-            {
-                "selected_route_solvents_directly_simulated": False,
-                "analog_solvents": analog_solvents,
-                "capacity_extrapolated_stages": extrapolated_stages,
-                "uncertainty_interval_available": False,
-                "solvent_substitution_reflected_in_gwp": False,
-                "missing_temperature_adjustment_stages": missing_temperature_adjustment,
-            }
-            if uses_estimate else {}
-        ),
-        warnings=[
-            "The stored thermodynamic route supplies solvents and setpoints; it does not establish stage recovery or purity.",
-            "Summed TCI/AOC assume separate stage simulations and are not an integrated-facility design or cash flow.",
-            "Mass-weighted MSP/GWP cover modeled dissolved-stage products only; the final residue is not economically credited.",
-            (
-                "Screening estimates fit cache-derived capacity exponents and apply source-table solvent-price and available temperature adjustments."
-                if uses_estimate else
-                "Cached results are exact prior subprocess simulations, never interpolated process economics."
-            ),
-            "Cached energy intensities correct the legacy worker's annual-total/hourly-flow normalization error using 8,409.6 operating hours per year.",
-        ],
-    )
+            plant = _route_plant(route, feed_mass_fractions, fields, defaulted, metrics)
+            answer = _cost_route(plant, **run, confirm_live_tea=confirm_live_tea)
+    except (_InputError, _ScenarioInputError) as error:
+        return _refusal(tool, error)
+    return tool_success(tool, **answer)
 
 
 def _metric(row: dict[str, Any], metric: str) -> Optional[float]:
@@ -8054,11 +8004,10 @@ def analyze_tea_sensitivity(
     sweep_configs = [
         {**baseline, field: value} for value in requested_values
     ]
-    refusal = _unconfirmed_live_tea_error(
-        tool, sweep_configs, engine_mode, confirm_live_tea,
-    )
-    if refusal is not None:
-        return refusal
+    try:
+        _refuse_unconfirmed_live_tea(sweep_configs, engine_mode, confirm_live_tea)
+    except _ScenarioInputError as error:
+        return _refusal(tool, error)
     timeout = max(1, min(int(timeout_seconds), 600))
     results = [_run(config, engine_mode, timeout) for config in sweep_configs]
     rows = []

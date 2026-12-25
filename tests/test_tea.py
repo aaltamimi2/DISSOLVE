@@ -7944,10 +7944,10 @@ def test_pe_in_a_feed_is_ldpe():
     """B04-R4: the feed gap asked whether PE meant LDPE or HDPE, against the owner rule that PE is LDPE, and did not
     ask for "polyethylene"."""
     for name in ("PE", "polyethylene"):
-        payload = _data(tea._feed_tea_basis_gap(
-            {name: 0.6, "PET": 0.4}, None, processing_capacity_mt_per_yr=20000.0, product_capacity_mt_per_yr=None,
-            comparison_capacities_mt_per_yr=None, energy_case="C1", requested_metrics=["msp"],
-        ))
+        payload = tea._feed_basis_gap(
+            {name: 0.6, "PET": 0.4}, None, processing_capacity=20000.0, product_capacity=None,
+            comparison_capacities=None, energy_case="C1", metrics=["msp"],
+        ).details
         assert "LDPE" in payload["requested_feed_polymers"]
         assert name not in payload["requested_feed_polymers"]
         assert "polymer_grade" not in json.dumps(payload)
