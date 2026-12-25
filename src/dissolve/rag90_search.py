@@ -1,7 +1,7 @@
 """Literature search with the RAG-90 designs, packaged from their frozen candidates.
 
-The 89-paper Sol engine rag90-final-v1-r03-sol is the design research serves. ensemble-v4-r03-sol is its base without the focus packing,
-packaged for the paper's ablation and as the simpler design to serve. search(query, budget_chars, design) returns the
+The 89-paper Sol engine rag90-final-v1-r03-sol is the design the search tool uses where DISSOLVE_LITERATURE_ENGINE=rag90
+selects it. ensemble-v4-r03-sol is its base without the focus packing. search(query, budget_chars, design) returns the
 ids of the served corpus chunks (T5-...) to show the model: whole passages in rank order while they fit the character
 budget (7,000, 14,000 and 28,000 are the benchmark's B5, B10 and B20).
 
@@ -29,9 +29,9 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).with_name("data") / "rag90"
-DESIGNS = {"rag90-final-v1": "dissolve_rag90_final_v1", "ensemble-v4": "dissolve_rag90_ensemble_v4"}
+#: Each design and its folder under data/rag90/candidates.
+DESIGNS = {"rag90-final-v1": "rag90-final-v1-r03-sol", "ensemble-v4": "ensemble-v4-r03-sol"}
 DEFAULT_DESIGN = "rag90-final-v1"
-RUNTIME_DESIGNS = {"rag90-final-v1": "rag90-final-v1-r03-sol", "ensemble-v4": "ensemble-v4-r03-sol"}
 _LOCK = threading.Lock()
 _MODULES: dict[str, object] = {}
 _CHUNK_IDS: frozenset[str] | None = None
@@ -65,7 +65,7 @@ def chunk_ids() -> frozenset[str]:
     """The 4,432 chunk ids of the served 89-paper corpus; research refuses any other chunk set."""
     global _CHUNK_IDS
     if _CHUNK_IDS is None:
-        passages = ROOT / "candidates" / RUNTIME_DESIGNS[DEFAULT_DESIGN] / "passages.jsonl"
+        passages = ROOT / "candidates" / DESIGNS[DEFAULT_DESIGN] / "passages.jsonl"
         with passages.open(encoding="utf-8") as handle:
             ids = frozenset(json.loads(line)["id"] for line in handle if line.strip())
         if len(ids) != 4432:
@@ -82,7 +82,8 @@ def _module(design: str):
         if not (os.getenv("DISSOLVE_BGE_ONNX_INT8") or "").strip():
             raise RuntimeError("rag90 search needs DISSOLVE_BGE_ONNX_INT8, the pinned int8 BGE encoder")
         os.environ["DISSOLVE_RAG90_ROOT"] = str(ROOT)
-        spec = importlib.util.spec_from_file_location(DESIGNS[design], ROOT / "candidates" / RUNTIME_DESIGNS[design] / "search.py")
+        name = "dissolve_" + design.replace("-", "_")
+        spec = importlib.util.spec_from_file_location(name, ROOT / "candidates" / DESIGNS[design] / "search.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)

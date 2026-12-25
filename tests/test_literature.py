@@ -434,7 +434,7 @@ def test_1c_identity_patch_turns_c25_red(monkeypatch):
     assert honest_counts["soft_hyphen"] == 0
     assert honest_counts["temperatures"] >= 2
 
-    monkeypatch.setattr(research, "_m3_repair", lambda text: str(text))
+    monkeypatch.setattr(research, "_repair_text", lambda text: str(text))
     broken = research.build_canonical_document(copy.deepcopy(parsed))
     broken_counts = _glyph_counts(broken["canonical_text"])
     _assert_1a(broken)

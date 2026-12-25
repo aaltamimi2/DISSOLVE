@@ -74,7 +74,8 @@ def t5_spans(canonical: Mapping[str, Any], target: int = T5_TARGET) -> list[tupl
     """
     spans: list[tuple[int, int]] = []
     start = end = None
-    for block_start, block_end in _block_spans(canonical, nonempty=True):
+    blocks = [span for span in map(research._span, canonical.get("blocks") or []) if span and span[0] < span[1]]
+    for block_start, block_end in sorted(blocks):
         if start is not None and block_end - start > target:
             spans.append((start, end))
             start = None
@@ -89,13 +90,17 @@ def t5_spans(canonical: Mapping[str, Any], target: int = T5_TARGET) -> list[tupl
 def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[str, Any]]:
     """Index records for one paper: T5 spans stamped with page, section, kind and table rebound."""
     text = str(canonical.get("canonical_text") or "")
-    blocks = [block for block in canonical.get("blocks") or [] if _span(block)]
+    blocks = [block for block in canonical.get("blocks") or [] if research._span(block)]
+    tables = {
+        (int(table["char_start"]), int(table["char_end"])): table for table in canonical.get("tables") or []
+        if table.get("char_start") is not None and table.get("char_end") is not None
+    }
     rows = []
     for ordinal, (start, end) in enumerate(t5_spans(canonical), start=1):
         body = text[start:end]
         overlapping = sorted(
-            (block for block in blocks if _span(block)[0] < end and start < _span(block)[1]),
-            key=_span,
+            (block for block in blocks if research._span(block)[0] < end and start < research._span(block)[1]),
+            key=research._span,
         )
         first = overlapping[0] if overlapping else {}
         origin = first.get("nearest_preceding_heading_origin") if first else None
@@ -119,10 +124,10 @@ def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[
             "body": body,
             "token_estimate": max(1, math.ceil(len(body) / 4)),
         }
-        rebound = research.apply_table_rebound([{"body": body, "char_start": start, "char_end": end}], canonical)
-        extra = str(rebound[0].get("body_plus_rebound") or "")
-        if extra and extra != body:
-            row["body_plus_rebound"] = extra
+        table = tables.get((start, end))
+        rebound = "" if table is None else research.rebound_text(body, canonical, table)
+        if rebound and rebound != body:
+            row["body_plus_rebound"] = rebound
         rows.append(row)
     return rows
 
@@ -142,13 +147,17 @@ def build_index(
     """
     old = previous or {"chunks": [], "documents": [], "dense": None}
     known = {doc["sha256"] for doc in old["documents"]}
-    labels = metadata or {}
+
+    def labels(sha: str) -> dict[str, Any]:
+        given = (metadata or {}).get(sha) or {}
+        return {key: value for key, value in given.items() if key in _METADATA_KEYS and value is not None}
+
     new = []
     for sha, canonical in papers:
         if sha in known:
             continue
         for row in chunk_records(canonical, sha):
-            row.update({key: value for key, value in (labels.get(sha) or {}).items() if key in _METADATA_KEYS and value is not None})
+            row.update(labels(sha))
             new.append(row)
     chunks = list(old["chunks"]) + new
     shas = sorted(known | {sha for sha, _ in papers})
@@ -167,7 +176,7 @@ def build_index(
             "document_id": f"D{sha[:16]}", "sha256": sha, "title": "", "source": "", "parser_backend": "docling",
         })
         if sha not in earlier:
-            document.update({key: value for key, value in (labels.get(sha) or {}).items() if key in _METADATA_KEYS and value is not None})
+            document.update(labels(sha))
         documents.append(document)
     return {
         "schema": research._INDEX_SCHEMA,
@@ -308,18 +317,6 @@ def _write_gzip(path: Path, payload: Mapping[str, Any]) -> str:
     return _sha256(data)
 
 
-def _block_spans(canonical: Mapping[str, Any], *, nonempty: bool) -> list[tuple[int, int]]:
-    spans = [_span(block) for block in canonical.get("blocks") or []]
-    return sorted(span for span in spans if span and (span[1] > span[0] or not nonempty))
-
-
-def _span(block: Mapping[str, Any]) -> tuple[int, int] | tuple[()]:
-    try:
-        return int(block["char_start"]), int(block["char_end"])
-    except (KeyError, TypeError, ValueError):
-        return ()
-
-
 def _is_int(value: Any) -> bool:
     try:
         int(value)
@@ -341,7 +338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="papers: a CSV or JSON naming papers by SHA-256 with a title or DOI (repeatable)")
     parser.add_argument("--mailto", default=None, help="papers: contact address for the Crossref/OpenAlex polite pools")
     args = parser.parse_args(argv)
-    if (args.command in ("prefetch", "papers")) != (not args.paths):
+    if bool(args.paths) != (args.command in ("add", "build", "verify")):
         parser.error("prefetch and papers take no paths; add, build and verify need at least one")
     corpus = args.corpus or research._corpus_dir()
     if args.command == "papers":

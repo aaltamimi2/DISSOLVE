@@ -21,9 +21,9 @@ import unicodedata
 import zlib
 from array import array
 from collections import Counter
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Sequence
@@ -457,16 +457,22 @@ class _ArxivHTMLParser(HTMLParser):
     """Parse arXiv's structured search result cards without scraping prose."""
 
     def __init__(self) -> None:
-        super().__init__(); self.rows: list[dict[str, Any]] = []
-        self.row: Optional[dict[str, Any]] = None; self.field: Optional[str] = None
+        super().__init__()
+        self.rows: list[dict[str, Any]] = []
+        self.row: Optional[dict[str, Any]] = None
+        self.field: Optional[str] = None
         self.abstract_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
-        attributes = dict(attrs); classes = set((attributes.get("class") or "").split())
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
         if tag == "li" and "arxiv-result" in classes:
-            self.row = {key: [] for key in ("title", "authors", "abstract", "submitted")}; return
-        if self.row is None: return
-        if self.abstract_depth: self.abstract_depth += 1
+            self.row = {key: [] for key in ("title", "authors", "abstract", "submitted")}
+            return
+        if self.row is None:
+            return
+        if self.abstract_depth:
+            self.abstract_depth += 1
         if tag == "span" and "abstract-full" in classes:
             self.field, self.abstract_depth = "abstract", 1
         elif tag == "p":
@@ -475,26 +481,34 @@ class _ArxivHTMLParser(HTMLParser):
                           "submitted" if "is-size-7" in classes else None)
         elif tag == "a" and attributes.get("href"):
             href = str(attributes["href"])
-            if "/abs/" in href and not self.row.get("url"): self.row["url"] = href
-            if "/pdf/" in href and not self.row.get("pdf_url"): self.row["pdf_url"] = href
+            if "/abs/" in href and not self.row.get("url"):
+                self.row["url"] = href
+            if "/pdf/" in href and not self.row.get("pdf_url"):
+                self.row["pdf_url"] = href
 
     def handle_endtag(self, tag: str) -> None:
-        if self.row is None: return
+        if self.row is None:
+            return
         if self.abstract_depth:
             self.abstract_depth -= 1
-            if not self.abstract_depth: self.field = None
-        elif tag == "p": self.field = None
+            if not self.abstract_depth:
+                self.field = None
+        elif tag == "p":
+            self.field = None
         if tag == "li":
             text = {key: _clean(" ".join(self.row[key])) for key in ("title", "abstract", "submitted")}
             authors = [_clean(value, 120) for value in self.row["authors"]
                        if re.search(r"[A-Za-z]", value) and "authors:" not in value.casefold()]
             year = re.search(r"\b(?:19|20)\d{2}\b", text["submitted"])
-            self.rows.append(_citation_result(title=text["title"], source="arXiv", authors=authors,
-                year=year.group() if year else None, url=self.row.get("url"),
-                pdf_url=self.row.get("pdf_url"), abstract=text["abstract"])); self.row = None
+            self.rows.append(_citation_result(
+                title=text["title"], source="arXiv", authors=authors, year=year.group() if year else None,
+                url=self.row.get("url"), pdf_url=self.row.get("pdf_url"), abstract=text["abstract"],
+            ))
+            self.row = None
 
     def handle_data(self, data: str) -> None:
-        if self.row is not None and self.field and _clean(data): self.row[self.field].append(data)
+        if self.row is not None and self.field and _clean(data):
+            self.row[self.field].append(data)
 
 
 def _search_arxiv_html(query: str, limit: int) -> list[dict[str, Any]]:
@@ -822,7 +836,7 @@ _CANONICAL_STORED_KINDS = {
     "title", "heading", "paragraph", "list_item", "caption", "footnote",
     "formula", "table", "header", "footer", "other",
 }
-_M3_RULE_NAMES = (
+_TEXT_REPAIRS = (
     "white_bullet_to_degree",
     "strip_soft_hyphen",
     "elsevier_split_acute",
@@ -1310,18 +1324,11 @@ def parse_experiment_document(
             "Experiment parse backend must match the named backend argument.",
             requested=requested, produced=produced,
         )
-    parsed = _normalize_parser_bridge(acquisition, bridge, parsed_at=parsed_at)
-    if parsed.get("parser_backend") != requested:
-        raise LiteratureContractError(
-            "parser_identity_lie",
-            "Persisted parser_backend must match the named experiment backend.",
-            requested=requested, produced=parsed.get("parser_backend"),
-        )
-    return parsed
+    return _normalize_parser_bridge(acquisition, bridge, parsed_at=parsed_at)
 
 
-def _m3_repair(text: str) -> str:
-    """Closed M3 list, in order, once."""
+def _repair_text(text: str) -> str:
+    """The repairs named in _TEXT_REPAIRS, in that order, once."""
     repaired = str(text).replace("\u25e6", "\u00b0").replace("\u00ad", "")
     repaired = _SPLIT_ACUTE_RE.sub(lambda match: match.group(1) + "\u0301", repaired)
     repaired = unicodedata.normalize("NFC", repaired)
@@ -1389,7 +1396,7 @@ def build_canonical_document(
                 "missing_table_id", "A parsed table must carry table_id.",
             )
         for cell in table.get("cells") or []:
-            cell["text"] = _m3_repair(str(cell.get("text") or ""))
+            cell["text"] = _repair_text(str(cell.get("text") or ""))
         table_by_id[table_id] = table
 
     repaired_blocks: list[tuple[dict[str, Any], str]] = []
@@ -1405,9 +1412,9 @@ def build_canonical_document(
         if kind == "table":
             table = table_by_id.get(str(block.get("block_id") or ""))
             if table is None:
-                text = _m3_repair(str(block.get("text") or ""))
+                text = _repair_text(str(block.get("text") or ""))
             else:
-                text = _m3_repair(_table_grid_text(
+                text = _repair_text(_table_grid_text(
                     table.get("cells") or [],
                     table_id=table.get("table_id"),
                     page=table.get("page"),
@@ -1415,7 +1422,7 @@ def build_canonical_document(
                     column_count=table.get("column_count"),
                 ))
         else:
-            text = _m3_repair(str(block.get("text") or ""))
+            text = _repair_text(str(block.get("text") or ""))
         if not str(text).strip():
             continue
         repaired_blocks.append((dict(block), text))
@@ -1492,7 +1499,7 @@ def build_canonical_document(
         "parsed_at": parsed.get("parsed_at") or _now(),
         "normalization": {
             "applied_during_build": True,
-            "rules": list(_M3_RULE_NAMES),
+            "rules": list(_TEXT_REPAIRS),
             "post_pass": False,
         },
     }
@@ -1603,59 +1610,22 @@ def rebound_blocks_for_table(
     return associated
 
 
-def _body_plus_rebound_text(
-    body: str, canonical: Mapping[str, Any], table: Mapping[str, Any],
-) -> str:
-    table_start, table_end = int(table["char_start"]), int(table["char_end"])
+def rebound_text(body: str, canonical: Mapping[str, Any], table: Mapping[str, Any]) -> str:
+    """``body``, the text of ``table``, with the blocks that belong to the table before and after it."""
     before: list[str] = []
     after: list[str] = []
     for block in rebound_blocks_for_table(canonical, table):
-        text = str(block.get("text") or "")
-        try:
-            start, end = int(block["char_start"]), int(block["char_end"])
-        except (KeyError, TypeError, ValueError):
-            after.append(text)
-            continue
-        if end <= table_start:
-            before.append(text)
-        else:
-            after.append(text)
+        span = _span(block)
+        (before if span and span[1] <= int(table["char_start"]) else after).append(str(block.get("text") or ""))
     return _join_match_parts(*before, body, *after)
 
 
-def apply_table_rebound(
-    chunks: Sequence[Mapping[str, Any]],
-    canonical: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Attach rebound sidecars. Does not change char_start/char_end or body/text."""
-    tables_by_span = {
-        (int(table["char_start"]), int(table["char_end"])): table
-        for table in canonical.get("tables") or []
-        if table.get("char_start") is not None and table.get("char_end") is not None
-    }
-    attached: list[dict[str, Any]] = []
-    for chunk in chunks:
-        item = dict(chunk)
-        body = _chunk_body_text(item)
-        start, end = item.get("char_start"), item.get("char_end")
-        table = None
-        if start is not None and end is not None:
-            table = tables_by_span.get((int(start), int(end)))
-        if table is None:
-            item["rebound_block_ids"] = list(item.get("rebound_block_ids") or [])
-            item["body_plus_rebound"] = body
-            item.setdefault("footnotes", item.get("footnotes"))
-            attached.append(item)
-            continue
-        associated = rebound_blocks_for_table(canonical, table)
-        notes = _join_match_parts(
-            *(block.get("text") for block in associated if str(block.get("kind")) == "footnote")
-        )
-        item["rebound_block_ids"] = [str(block.get("block_id")) for block in associated]
-        item["footnotes"] = notes or None
-        item["body_plus_rebound"] = _body_plus_rebound_text(body, canonical, table)
-        attached.append(item)
-    return attached
+def _span(block: Mapping[str, Any]) -> tuple[int, int] | tuple[()]:
+    """Where ``block`` lies in the canonical text; () for a block that does not say."""
+    try:
+        return int(block["char_start"]), int(block["char_end"])
+    except (KeyError, TypeError, ValueError):
+        return ()
 
 
 def chunk_sparse_corpus(chunk: Mapping[str, Any]) -> str:
@@ -2231,61 +2201,25 @@ _LEXICON_KINDS = frozenset({
     "general_chemistry", "iupac_nomenclature", "engine_data_table",
 })
 _LEXICON_PATH = Path(__file__).resolve().parent / "data" / "lexicon.v1.json"
-_LEXICON_OVERRIDE: ContextVar[Sequence[Mapping[str, Any]] | None] = ContextVar(
-    "bm25_lexicon_override", default=None,
-)
-_LEXICON_CACHE: list[dict[str, Any]] | None = None
 
 
-def _validate_lexicon_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for item in entries:
+@lru_cache(maxsize=1)
+def _committed_lexicon() -> list[dict[str, Any]]:
+    """Abbreviations and the phrases they stand for. An entry whose source is evaluation material is refused."""
+    lexicon = []
+    for item in json.loads(_LEXICON_PATH.read_text(encoding="utf-8")).get("entries") or []:
         token = str(item.get("token") or "").strip().casefold()
-        expansions = [
-            str(phrase).strip() for phrase in (item.get("expansions") or [])
-            if str(phrase).strip()
-        ]
+        expansions = [str(phrase).strip() for phrase in item.get("expansions") or [] if str(phrase).strip()]
         provenance = item.get("provenance") or {}
-        kind = str(provenance.get("kind") or "").strip()
-        source = str(provenance.get("source") or "").strip()
+        source = str(provenance.get("source") or "").strip().casefold()
         if not token or not expansions:
             raise ValueError("lexicon_entry_incomplete")
-        if kind not in _LEXICON_KINDS:
+        if str(provenance.get("kind") or "").strip() not in _LEXICON_KINDS:
             raise ValueError("lexicon_kind_forbidden")
-        if not source or kind in {"gold", "error-analysis", "miss-id", "query", "needle"}:
+        if not source or any(marker in source for marker in ("gold", "error_analysis", "error-analysis", "needle")):
             raise ValueError("lexicon_source_forbidden")
-        folded_source = source.casefold()
-        if any(
-            marker in folded_source
-            for marker in ("gold", "error_analysis", "error-analysis", "needle")
-        ):
-            raise ValueError("lexicon_source_forbidden")
-        out.append({
-            "token": token,
-            "expansions": expansions,
-            "provenance": {"kind": kind, "source": source},
-        })
-    return out
-
-
-def load_lexicon_entries(path: Path | None = None) -> list[dict[str, Any]]:
-    target = Path(path or _LEXICON_PATH)
-    payload = json.loads(target.read_text(encoding="utf-8"))
-    return _validate_lexicon_entries(payload.get("entries") or [])
-
-
-def _committed_lexicon() -> list[dict[str, Any]]:
-    global _LEXICON_CACHE
-    if _LEXICON_CACHE is None:
-        _LEXICON_CACHE = load_lexicon_entries(_LEXICON_PATH)
-    return _LEXICON_CACHE
-
-
-def _active_lexicon() -> Sequence[Mapping[str, Any]]:
-    override = _LEXICON_OVERRIDE.get()
-    if override is not None:
-        return override
-    return _committed_lexicon()
+        lexicon.append({"token": token, "expansions": expansions})
+    return lexicon
 
 
 _EXPANSION_STOP = frozenset({
@@ -2296,70 +2230,40 @@ _EXPANSION_STOP = frozenset({
 
 
 def _bm25_query_tokens(query: str) -> list[str]:
-    """Query-side tokens for BM25. Document tokenizer `_tokens` is unchanged."""
-    tokens = list(_tokens(query))
-    present = set(tokens)
-    extra: list[str] = []
-    seen = set(present)
+    """The query's words, then what the lexicon adds: the telling words of an abbreviation's phrases if the query has
+    the abbreviation, and the abbreviation if it has one of the phrases."""
+    tokens = _tokens(query)
+    present, seen = set(tokens), set(tokens)
     folded_query = str(query or "").casefold()
-    for entry in _active_lexicon():
-        key = str(entry.get("token") or "").strip().casefold()
-        if not key:
-            continue
-        expansion_lists = [
-            _tokens(str(phrase)) for phrase in (entry.get("expansions") or [])
-        ]
-        hit_key = key in present
-        hit_expansion = False
-        for phrase, phrase_tokens in zip(entry.get("expansions") or [], expansion_lists):
-            phrase_folded = str(phrase).casefold()
-            if phrase_folded and phrase_folded in folded_query:
-                hit_expansion = True
-                break
-            if phrase_tokens and len(phrase_tokens) >= 2 and set(phrase_tokens) <= present:
-                hit_expansion = True
-                break
-        if not hit_key and not hit_expansion:
-            continue
-        if hit_key:
-            for phrase_tokens in expansion_lists:
-                for item in phrase_tokens:
-                    if item in seen:
-                        continue
-                    if len(item) < 6 or item in _EXPANSION_STOP:
-                        continue
-                    extra.append(item)
-                    seen.add(item)
-        if hit_expansion and key not in seen:
-            extra.append(key)
-            seen.add(key)
+
+    def asked(phrase: str) -> bool:
+        words = _tokens(phrase)
+        return phrase.casefold() in folded_query or len(words) >= 2 and present.issuperset(words)
+
+    extra: list[str] = []
+    for entry in _committed_lexicon():
+        added: list[str] = []
+        if entry["token"] in present:
+            words = [word for phrase in entry["expansions"] for word in _tokens(phrase)]
+            added = [word for word in words if len(word) >= 6 and word not in _EXPANSION_STOP]
+        elif any(map(asked, entry["expansions"])):
+            added = [entry["token"]]
+        for word in added:
+            if word not in seen:
+                seen.add(word)
+                extra.append(word)
     return tokens + extra
 
 
 def _query_sparse_raw(query: str, terms: _PassageTerms) -> list[float]:
-    """Production query-side BM25.
-
-    The lexicon helper is always called. Chunks that already match the raw
-    query keep their unexpanded BM25 scores. Expansion may open the sparse
-    gate on chunks that had raw score 0, without raising the sparse max
-    used to rank already-matching chunks.
-    """
-    expanded = _bm25_query_tokens(query)
-    raw_tokens = _tokens(query)
-    raw_scores = _bm25(raw_tokens, terms)
-    if expanded == raw_tokens:
-        return raw_scores
-    exp_scores = _bm25(expanded, terms)
-    raw_max = max(raw_scores, default=0.0)
-    fused: list[float] = []
-    for raw, exp in zip(raw_scores, exp_scores):
-        if raw > 0:
-            fused.append(raw)
-        elif exp > 0:
-            fused.append(min(exp, raw_max) if raw_max > 0 else exp)
-        else:
-            fused.append(0.0)
-    return fused
+    """The BM25 score of every passage. A passage that shares a word with the query as asked keeps that score; the words
+    the lexicon adds only let further passages in, at most level with the best of those."""
+    tokens, expanded = _tokens(query), _bm25_query_tokens(query)
+    scores = _bm25(tokens, terms)
+    if expanded == tokens:
+        return scores
+    best = max(scores, default=0.0) or math.inf
+    return [score or min(added, best) for score, added in zip(scores, _bm25(expanded, terms))]
 
 
 def _bm25(query_tokens: list[str], terms: _PassageTerms) -> list[float]:

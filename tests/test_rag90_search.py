@@ -84,7 +84,7 @@ def test_the_packaged_tree_has_no_absolute_paths_and_no_coverage_package():
 
 
 def test_both_designs_rank_the_same_passages_and_unknown_designs_are_refused():
-    passages = [rag90_search.ROOT / "candidates" / design / "passages.jsonl" for design in rag90_search.RUNTIME_DESIGNS.values()]
+    passages = [rag90_search.ROOT / "candidates" / design / "passages.jsonl" for design in rag90_search.DESIGNS.values()]
     assert len({path.read_bytes() for path in passages}) == 1
     with pytest.raises(ValueError, match="unknown rag90 design"):
         rag90_search.search("solvents for polystyrene", 7_000, design="combo-v3")
