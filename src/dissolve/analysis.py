@@ -1016,14 +1016,6 @@ def _correlation(x: list[float], y: list[float]) -> float:
     return numerator / denominator
 
 
-def _scipy_stats() -> Any | None:
-    try:
-        from scipy import stats
-        return stats
-    except ImportError:
-        return None
-
-
 def analyze_numeric_samples(
     series: dict[str, list[float]],
     analysis_type: Literal["summary", "correlation", "group_comparison", "regression"] = "summary",
@@ -1055,29 +1047,22 @@ def analyze_numeric_samples(
     except (TypeError, ValueError) as error:
         return tool_error(tool, str(error), error_code="invalid_statistical_input")
 
-    scipy_stats = _scipy_stats()
-    warnings = []
+    from scipy import stats
+
     summaries = []
     for name, values in data.items():
         mean = statistics.fmean(values)
         std = statistics.stdev(values)
         sem = std / math.sqrt(len(values))
         alpha = round(1.0 - confidence, 12)
-        critical = (
-            float(scipy_stats.t.ppf(1 - alpha / 2, len(values) - 1))
-            if scipy_stats is not None else statistics.NormalDist().inv_cdf(1 - alpha / 2)
-        )
+        critical = float(stats.t.ppf(1 - alpha / 2, len(values) - 1))
         summaries.append({
             "name": name, "n": len(values), "mean": mean, "sample_std": std,
             "median": statistics.median(values), "min": min(values), "max": max(values),
             "confidence_level": confidence,
             "mean_confidence_interval": [mean - critical * sem, mean + critical * sem],
-            "confidence_interval_method": "student_t" if scipy_stats is not None else "normal_approximation",
+            "confidence_interval_method": "student_t",
         })
-    if scipy_stats is None:
-        warnings.append(
-            "SciPy is unavailable: confidence intervals use a normal approximation and hypothesis-test p-values are omitted. Install .[analysis] for the full contract."
-        )
     result: dict[str, Any] = {"summaries": summaries}
     if operation == "correlation":
         if len(x) != len(y) or len(x) < 3:
@@ -1090,46 +1075,40 @@ def analyze_numeric_samples(
             coefficient = _correlation(transformed_x, transformed_y)
         except ValueError as error:
             return tool_error(tool, str(error), error_code="invalid_statistical_input")
-        p_value = None
-        if scipy_stats is not None:
-            test = scipy_stats.spearmanr(x, y) if method == "spearman" else scipy_stats.pearsonr(x, y)
-            p_value = float(test.pvalue)
+        test = stats.spearmanr(x, y) if method == "spearman" else stats.pearsonr(x, y)
+        p_value = float(test.pvalue)
         result["correlation"] = {
             "x_name": x_key, "y_name": y_key, "method": method,
             "coefficient": coefficient, "p_value": p_value, "n_pairs": len(x),
-            "alpha": alpha, "statistically_significant": (
-                None if p_value is None else p_value < alpha
-            ),
+            "alpha": alpha, "statistically_significant": p_value < alpha,
         }
-        if p_value is not None:
-            result["inferential_assumptions"] = (
-                "independent paired observations and bivariate normality for the Pearson p-value"
-                if method == "pearson" else
-                "independent paired observations; Spearman inference assumes exchangeable ranks"
-            )
+        result["inferential_assumptions"] = (
+            "independent paired observations and bivariate normality for the Pearson p-value"
+            if method == "pearson" else
+            "independent paired observations; Spearman inference assumes exchangeable ranks"
+        )
     elif operation == "group_comparison":
         x_mean, y_mean = statistics.fmean(x), statistics.fmean(y)
         pooled = math.sqrt(
             ((len(x) - 1) * statistics.variance(x) + (len(y) - 1) * statistics.variance(y))
             / (len(x) + len(y) - 2)
         )
-        comparison = {
+        result["inferential_assumptions"] = (
+            "independent groups; Welch inference assumes approximately normal group means, while Mann-Whitney tests distributional rank separation"
+        )
+        result["group_comparison"] = {
             "group_1": x_key, "group_2": y_key,
             "mean_difference": x_mean - y_mean,
             "cohens_d": (x_mean - y_mean) / pooled if pooled else None,
-            "welch_t_test": None, "mann_whitney_u": None,
+            **{
+                name: {"statistic": float(test.statistic), "p_value": float(test.pvalue),
+                       "statistically_significant": bool(test.pvalue < alpha)}
+                for name, test in (
+                    ("welch_t_test", stats.ttest_ind(x, y, equal_var=False)),
+                    ("mann_whitney_u", stats.mannwhitneyu(x, y, alternative="two-sided")),
+                )
+            },
         }
-        if scipy_stats is not None:
-            t_test = scipy_stats.ttest_ind(x, y, equal_var=False)
-            mann = scipy_stats.mannwhitneyu(x, y, alternative="two-sided")
-            comparison["welch_t_test"] = {"statistic": float(t_test.statistic), "p_value": float(t_test.pvalue)}
-            comparison["mann_whitney_u"] = {"statistic": float(mann.statistic), "p_value": float(mann.pvalue)}
-            comparison["welch_t_test"]["statistically_significant"] = bool(t_test.pvalue < alpha)
-            comparison["mann_whitney_u"]["statistically_significant"] = bool(mann.pvalue < alpha)
-            result["inferential_assumptions"] = (
-                "independent groups; Welch inference assumes approximately normal group means, while Mann-Whitney tests distributional rank separation"
-            )
-        result["group_comparison"] = comparison
     elif operation == "regression":
         if len(x) != len(y) or len(x) < 3:
             return tool_error(tool, "Regression requires equal-length series with at least three paired values.", error_code="invalid_statistical_input")
@@ -1155,7 +1134,6 @@ def analyze_numeric_samples(
         result=result, series_names=list(data), sample_counts={name: len(values) for name, values in data.items()},
         provenance={"engine": "Python statistics; SciPy hypothesis tests when installed"},
         warnings=[
-            *warnings,
             "Inferential p-values depend on the stated sampling/distribution assumptions; correlation does not establish causation."
             if operation in {"correlation", "group_comparison"} else
             "Descriptive or regression output does not by itself establish causation.",
@@ -1259,10 +1237,8 @@ _GROUPS: tuple[tuple[str, str, Optional[float], Optional[float], Optional[float]
 
 
 def _thermal_groups(psmiles: str) -> dict[str, Any]:
-    try:
-        from rdkit import Chem
-    except ImportError as error:
-        raise RuntimeError("RDKit is required; install DISSOLVE with .[thermal].") from error
+    from rdkit import Chem
+
     sanitized = re.sub(r"\[\*\]|\[\*:\d+\]|\*", "[Xe]", psmiles.strip())
     molecule = Chem.MolFromSmiles(sanitized)
     if molecule is None:
