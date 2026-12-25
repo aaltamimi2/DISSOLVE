@@ -86,11 +86,12 @@ def test_openai_request_and_reply(provider):
     calls = [("b1", "calculate", '{"operation": "ratio", "a": [1.5]}'), ("b2", "calculate", ""),
              ("b3", "calculate", '{"operation": "rat')]
     provider.replies += [_openai_reply("Wait.", calls), _openai_reply("Done.", finish="stop")]
-    # arguments that are missing or not JSON become no arguments: the tool then refuses and says what it needs
+    # missing arguments become no arguments; ones that are not JSON stay text, which the turn loop refuses
     assert _complete(provider, "openai:some/model") == {
         "text": "Wait.", "cut_short": None, "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
         "tool_calls": [{"id": "b1", "name": "calculate", "args": {"operation": "ratio", "a": [1.5]}},
-                       {"id": "b2", "name": "calculate", "args": {}}, {"id": "b3", "name": "calculate", "args": {}}]}
+                       {"id": "b2", "name": "calculate", "args": {}},
+                       {"id": "b3", "name": "calculate", "args": '{"operation": "rat'}]}
     request = {
         "model": "some/model",
         "messages": [
@@ -180,10 +181,12 @@ SUM = {"operation": "difference", "a": [189.0], "b": [25.0]}
 
 def test_a_turn_with_openai(provider):
     """The offered tools are accepted, a call runs and its result goes back. An argument object written as JSON inside a
-    JSON string is read all the same; broken arguments give a refusal that names the ones the tool needs."""
+    JSON string is read all the same. A malformed call is refused in words the model can act on, and the turn goes on."""
     encoded_twice = json.dumps(json.dumps(SUM | {"a": [190.0]}))
+    broken_text = ['{"operation": "diff', '"not an object"', '["PVC"]', "5"]
     calls = [("b1", "calculate", json.dumps(SUM)), ("b2", "calculate", encoded_twice),
-             ("b3", "calculate", '{"operation": "diff'), ("b4", "calculate", '"not an object"')]
+             ("b3", "calculate", json.dumps(SUM | {"name": "gap"})), ("b4", "calculate", " "),
+             *((f"c{n}", "calculate", text) for n, text in enumerate(broken_text))]
     provider.replies += [_openai_reply(calls=calls), _openai_reply("It is 164.", finish="stop")]
     result = agent.run_turn("How far apart?", session=new_session(), model="openai:m", api_base=f"{provider.url}/v1",
                             api_key_env="THE_KEY")
@@ -191,9 +194,16 @@ def test_a_turn_with_openai(provider):
     assert result.usage == {"input_tokens": 22, "output_tokens": 14, "total_tokens": 36}
     first, second = (body for _, _, body in provider.requests)
     assert [tool["function"]["name"] for tool in first["tools"]] == [tool["name"] for tool in agent.tool_schemas()]
-    one, two, *broken = _tool_results(second)
+    one, two, invented, empty, *broken = _tool_results(second)
     assert [one["data"]["result"], two["data"]["result"]] == [164.0, 165.0]
-    assert [refusal["refusal"] for refusal in broken] == ["missing_argument", "missing_argument"]
+    assert (invented["refusal"], invented["unexpected"]) == ("unexpected_argument", "name")
+    assert empty["refusal"] == "missing_argument"
+    assert broken == [
+        {"available": False, "refusal": "malformed_arguments", "tool": "calculate", "received": received,
+         "detail": "the arguments of calculate are not one complete JSON object; send the call again"}
+        for received in ['{"operation": "diff', "not an object", '["PVC"]', "5"]]
+    [reply] = [message for message in second["messages"] if message["role"] == "assistant"]  # objects only: what a host takes
+    assert [json.loads(call["function"]["arguments"]) for call in reply["tool_calls"][-4:]] == [{}] * 4
 
 
 def test_a_turn_with_anthropic(provider):

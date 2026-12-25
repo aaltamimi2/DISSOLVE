@@ -584,7 +584,7 @@ def _with_json_text_decoded(name: str, kwargs: dict[str, Any]) -> dict[str, Any]
     return out
 
 
-def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
+def dispatch(name: str, /, **kwargs: Any) -> dict[str, Any]:
     if name == "result_read":
         h = kwargs.get("handle")
         out = result_read(
@@ -779,15 +779,36 @@ def _provider_error_text(error: Exception) -> str:
     return f"provider error: {type(error).__name__}: {error}"
 
 
-def _call_arguments(call: dict[str, Any]) -> dict[str, Any]:
-    """A call's arguments. Some models encode them twice, so they can arrive as text; text that is not JSON is dropped."""
+_ARGUMENTS_SHOWN = 200  # of arguments that could not be read, in the refusal
+
+
+def _call_arguments(call: dict[str, Any]) -> dict[str, Any] | None:
+    """A call's arguments, or None when they are not one JSON object. Some models encode them twice, so they can arrive
+    as text."""
     args = call.get("args") or {}
     if isinstance(args, str):
         try:
-            return json.loads(args)
+            args = json.loads(args)
         except json.JSONDecodeError:
-            return {}
-    return args
+            return None
+    return args if isinstance(args, dict) else None
+
+
+def _run_call(run_tool: Callable[..., dict[str, Any]], call: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """One tool call's arguments and its result. Whatever is wrong with a call is a refusal the model can read: the
+    turn goes on."""
+    name, args = call["name"], _call_arguments(call)
+    if args is None:
+        sent = call["args"] if isinstance(call["args"], str) else json.dumps(call["args"])
+        call["args"] = args = {}  # it goes back to the provider in the history, where only an object is valid
+        out = _refuse("malformed_arguments", tool=name, received=sent[:_ARGUMENTS_SHOWN],
+                      detail=f"the arguments of {name} are not one complete JSON object; send the call again")
+        return args, _emit(name, args, out, out)
+    try:
+        return args, run_tool(name, **args)
+    except Exception as e:  # noqa: BLE001  the sheet and the checks around a tool read what the model sent, too
+        out = _refuse("tool_exception", error=f"{type(e).__name__}: {e}")
+        return args, _emit(name, args, out, out)
 
 
 def run_turn(
@@ -837,8 +858,7 @@ def run_turn(
             calls, guard_note = _guarded_calls(calls)
             msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
             for n, call in enumerate(calls):
-                args = _call_arguments(call)
-                result = (run_tool or dispatch)(call["name"], **args)
+                args, result = _run_call(run_tool or dispatch, call)
                 event = ToolEvent(name=call["name"], args=args, result=result)
                 trace.append(event)
                 if on_event:

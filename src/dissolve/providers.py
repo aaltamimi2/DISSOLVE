@@ -221,10 +221,11 @@ def _ask_openai(messages, tools, *, model, key, tool_choice, api_base):
     msg = resp.choices[0].message
     calls = []
     for c in msg.tool_calls or []:
+        args = (c.function.arguments or "").strip() or "{}"
         try:
-            args = json.loads(c.function.arguments or "{}")
+            args = json.loads(args)
         except json.JSONDecodeError:
-            args = {}
+            pass  # stays text, and the turn loop refuses the call
         calls.append({"id": c.id, "name": c.function.name, "args": args})
     return _reply("openai", resp, msg.content or "", calls, getattr(resp.choices[0], "finish_reason", None))
 

@@ -417,7 +417,7 @@ class CliApp:
         else:
             _run_contaminant_logp(self.console, **asked)
 
-    def _run_tool(self, name: str, **kwargs: Any) -> Any:
+    def _run_tool(self, name: str, /, **kwargs: Any) -> Any:
         """agent.dispatch with the confirmation sheet in front of it."""
         return self.process.dispatch(agent.dispatch, name, kwargs)
 

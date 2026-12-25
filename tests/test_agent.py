@@ -2904,11 +2904,13 @@ def test_interactive_path_draws_banner_models_and_prompt(tmp_path, monkeypatch):
     assert prompts == ["\n[bold cyan]>[/]", "\n[bold cyan]>[/]"]
 
 
-def _interactive_plant_question(tmp_path, monkeypatch, at_the_sheet):
-    """An interactive session in which the model asks for a TEA of LDPE in dodecane at 140 °C and then answers.
-    ``at_the_sheet`` maps a prompt of the confirmation sheet to what the person types; every other prompt is accepted
-    as it stands. Returns the console text, the prompts shown, and what the model was told about its tool call."""
-    asked = {"mode": "evaluate", "process_config": _complete_ldpe_dodecane_c1_cache_scenario(dissolution_temp_c=140.0)}
+def _interactive_plant_question(tmp_path, monkeypatch, at_the_sheet, **asked):
+    """An interactive session in which the model asks for a TEA of LDPE in dodecane at 140 °C (or for ``asked``) and
+    then answers. ``at_the_sheet`` maps a prompt of the confirmation sheet to what the person types; every other prompt
+    is accepted as it stands. Returns the console text, the prompts shown, and what the model was told about its tool
+    call."""
+    plant = _complete_ldpe_dodecane_c1_cache_scenario(dissolution_temp_c=140.0)
+    asked = {"mode": "evaluate", **(asked or {"process_config": plant})}
     told, prompts, typed = [], [], iter(["What does LDPE in dodecane cost?", "quit"])
 
     def model(messages, tools, **kwargs):
@@ -2949,6 +2951,18 @@ def test_a_sheet_the_person_aborts_runs_nothing_and_tells_the_model(tmp_path, mo
     assert prompts[1:-1] == ["target_polymer", "solvent"]
     assert told == {"success": False, "error": "Process confirmation aborted; the model args did not run.",
                     "error_code": "process_confirmation_aborted"}
+
+
+@pytest.mark.parametrize("asked, error", [
+    ({"process_configs": 5}, "TypeError: 'int' object is not iterable"),
+    ({"process_config": {"target_polymer": "LDPE", "solvent": "toluene", "irr": "high"}},
+     "ValueError: could not convert string to float: 'high'"),
+])
+def test_a_plant_the_sheet_cannot_show_is_refused_and_the_session_goes_on(tmp_path, monkeypatch, asked, error):
+    _forbid_live(monkeypatch)
+    shown, prompts, told = _interactive_plant_question(tmp_path, monkeypatch, {}, **asked)
+    assert told == {"available": False, "refusal": "tool_exception", "error": error}
+    assert "Costed." in shown and prompts == ["\n[bold cyan]>[/]"] * 2
 
 
 def test_ask_prints_turnresult_answer_only(tmp_path, monkeypatch):
