@@ -2236,7 +2236,7 @@ def plan_multistage_separation(
     # ["data"] off the refusal — turning "nothing was evaluable" into
     # "these polymers could not be separated".
     stored_nodes = thermo._grid_nodes()
-    if not thermo._nodes_within(
+    if not _temperature_grid(
         lower if lower is not None else stored_nodes[0],
         upper if upper is not None else stored_nodes[-1],
         step_c, bool(strict_maximum),

@@ -301,7 +301,6 @@ def _request_json(url: str) -> dict[str, Any]:
             if attempt == 2:
                 raise
             time.sleep(0.25 * (2 ** attempt))
-    return {}
 
 
 @lru_cache(maxsize=2_048)
@@ -2919,8 +2918,7 @@ def _route_substitutions_chem21(
             "steps": updated_steps, "final_residue": final_residue,
             "unresolved_polymers": [] if final_residue else list(remaining),
         }
-    current_display = {**worst, "safety": worst["safety"]}
-    display = _format_substitution_comparison(current_display, recommended, retention)
+    display = _format_substitution_comparison(worst, recommended, retention)
     comparison_rows = [worst["safety"]] + ([recommended["safety"]] if recommended else [])
     atmospheric_candidate_scope = (
         "strictly atmospheric" if require_atmospheric is True
@@ -3227,8 +3225,7 @@ def screen_route_solvent_substitutions(
             "steps": updated_steps, "final_residue": final_residue,
             "unresolved_polymers": [] if final_residue else list(remaining),
         }
-    current_display = {**worst, "safety": worst["safety"]}
-    display = _format_substitution_comparison(current_display, recommended, retention)
+    display = _format_substitution_comparison(worst, recommended, retention)
     comparison_rows = [worst["safety"]] + ([recommended["safety"]] if recommended else [])
     atmospheric_candidate_scope = (
         "strictly atmospheric" if require_atmospheric is True

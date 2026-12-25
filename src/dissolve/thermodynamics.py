@@ -20,7 +20,6 @@ from langchain_core.tools import InjectedToolArg
 from .contracts import parse_tool_result, tool_error, tool_success
 
 GRID_EXACT = "grid_exact"
-GRID_INTERPOLATION = "grid_interpolation"
 SOLUBILITY_MODEL_BASIS = (
     "stored pair-specific values at 5 C nodes from 25 to 160 C; exact lookup only"
 )
@@ -530,19 +529,6 @@ def _unavailable_grid_result(
     }
 
 
-def _pair_temperature_coverage(
-    grid_pair: dict | None,
-) -> dict[str, list[float]]:
-    """Expose the retained-grid bounds for one pair."""
-    coverage: dict[str, list[float]] = {}
-    valid_points = list((grid_pair or {}).get("valid_points") or [])
-    if valid_points:
-        coverage["source_grid_temperature_range_c"] = [
-            float(valid_points[0][0]), float(valid_points[-1][0]),
-        ]
-    return coverage
-
-
 @lru_cache(maxsize=524_288)
 def get_solubility_result(
     polymer: str,
@@ -554,74 +540,49 @@ def get_solubility_result(
     A temperature between stored nodes is refused rather than estimated.
     """
     requested_temperature_c = float(temperature_c)
-    resolved_polymer, resolved_solvent = resolve_names(polymer, solvent)
-    if not resolved_polymer or not resolved_solvent:
+    grid_pair = _grid_pairs().get(resolve_names(polymer, solvent))
+    if grid_pair is None:
         return {
             "available": False,
             "solubility_pct": None,
             "temperature_c": requested_temperature_c,
             "unavailable_reason": "pair_not_found",
         }
-    pair_key = (resolved_polymer, resolved_solvent)
-
-    grid_pair = _grid_pairs().get(pair_key)
-    coverage = _pair_temperature_coverage(grid_pair)
-    if grid_pair is not None:
-        valid_points: tuple[tuple[float, float], ...] = grid_pair["valid_points"]
-        if not valid_points:
-            return {
-                **_unavailable_grid_result(
-                    requested_temperature_c, grid_pair,
-                    "all_grid_points_filtered",
-                ),
-                **coverage,
-            }
-        grid_min_c, grid_max_c = valid_points[0][0], valid_points[-1][0]
-        if grid_min_c <= requested_temperature_c <= grid_max_c:
-            exact = next((
-                point for point in valid_points
-                if math.isclose(
-                    point[0], requested_temperature_c,
-                    rel_tol=0.0, abs_tol=1e-9,
-                )
-            ), None)
-            if exact is not None:
-                return {
-                    "available": True,
-                    "solubility_pct": exact[1],
-                    "temperature_c": requested_temperature_c,
-                    "source_temperatures_c": [exact[0]],
-                    "grid_valid_point_count": len(valid_points),
-                    "grid_filtered_point_count": sum(
-                        grid_pair["filtered_reasons"].values()
-                    ),
-                    "grid_source_tables": list(grid_pair["source_tables"]),
-                    **coverage,
-                }
-            # v12: a temperature between two grid nodes is not a question this
-            # engine answers. v11 interpolated the bracket here.
-
-    if grid_pair is not None:
-        grid_range = coverage.get("source_grid_temperature_range_c")
-        above_grid = bool(
-            grid_range and requested_temperature_c > grid_range[1]
+    valid_points: tuple[tuple[float, float], ...] = grid_pair["valid_points"]
+    if not valid_points:
+        return _unavailable_grid_result(
+            requested_temperature_c, grid_pair, "all_grid_points_filtered",
         )
-        reason = (
-            "above_retained_grid_range"
-            if above_grid else "temperature_not_a_grid_node"
-        )
+    grid_min_c, grid_max_c = valid_points[0][0], valid_points[-1][0]
+    exact = None
+    if grid_min_c <= requested_temperature_c <= grid_max_c:
+        exact = next((
+            point for point in valid_points
+            if math.isclose(
+                point[0], requested_temperature_c,
+                rel_tol=0.0, abs_tol=1e-9,
+            )
+        ), None)
+    if exact is None:
         return {
             **_unavailable_grid_result(
-                requested_temperature_c, grid_pair, reason,
+                requested_temperature_c, grid_pair,
+                "above_retained_grid_range" if requested_temperature_c > grid_max_c
+                else "temperature_not_a_grid_node",
             ),
-            **coverage,
+            "source_grid_temperature_range_c": [grid_min_c, grid_max_c],
         }
     return {
-        "available": False,
-        "solubility_pct": None,
+        "available": True,
+        "solubility_pct": exact[1],
         "temperature_c": requested_temperature_c,
-        "unavailable_reason": "pair_not_found",
-        **coverage,
+        "source_temperatures_c": [exact[0]],
+        "grid_valid_point_count": len(valid_points),
+        "grid_filtered_point_count": sum(
+            grid_pair["filtered_reasons"].values()
+        ),
+        "grid_source_tables": list(grid_pair["source_tables"]),
+        "source_grid_temperature_range_c": [grid_min_c, grid_max_c],
     }
 
 
@@ -666,8 +627,8 @@ def _nearest_nodes(temperature: float) -> list[float]:
     return list(dict.fromkeys(nearest))
 
 
-def _nodes_within(start: float, end: float, step: float, strict: bool) -> list[float]:
-    """Return the stored grid nodes inside the requested bounds.
+def _temperature_grid(start: float, end: float, step: float, strict: bool = False) -> list[float]:
+    """Return the stored grid nodes inside the requested bounds. Every range sweep goes through here.
 
     v12: a sweep may only visit temperatures the grid holds. v11 anchored the
     sweep to ``start`` and stepped from there, so a bound one degree off a node
@@ -690,17 +651,6 @@ def _nodes_within(start: float, end: float, step: float, strict: bool) -> list[f
     ]
     stride = max(1, int(round(float(step) / 5.0)))
     return inside[::stride]
-
-
-def _temperature_grid(start: float, end: float, step: float, strict: bool = False) -> list[float]:
-    """Grid nodes inside the bounds. See _nodes_within.
-
-    The single choke point for every range sweep in the tree — this tool, the
-    two safety screens, and the two separation screens. Bounding it to stored
-    nodes is what stops a screen from evaluating nothing and reporting that
-    nothing qualified.
-    """
-    return _nodes_within(start, end, step, strict)
 
 
 def get_solubility_curve(
@@ -876,18 +826,10 @@ def get_property_solvent_record_count() -> int:
 
 @lru_cache(maxsize=1)
 def _solvent_admission_rows() -> dict[str, dict]:
-    """Return locally admitted identity framing, or an empty pre-admission set.
-
-    F5a intentionally lands before the extended rows.  Keeping the optional
-    table read here makes the guard active for the pre-admission asset and lets
-    F5b populate it without changing candidate-generation code.
-    """
-    try:
-        cursor = get_connection().execute(
-            "SELECT * FROM solvent_admission_data ORDER BY interp_key"
-        )
-    except duckdb.Error:
-        return {}
+    """Return the governed admission records by grid solvent key."""
+    cursor = get_connection().execute(
+        "SELECT * FROM solvent_admission_data ORDER BY interp_key"
+    )
     columns = [item[0] for item in cursor.description]
     return {
         str(row[0]).strip().lower(): dict(zip(columns, row))
@@ -921,13 +863,10 @@ def get_solvent_hazard_framing(solvent: str) -> dict[str, object]:
 @lru_cache(maxsize=1)
 def get_solvent_catalog_provenance() -> dict[str, object]:
     """Describe the deterministic admission guards beside every discovery result."""
-    try:
-        metadata = dict(get_connection().execute(
-            "SELECT key, value FROM thermodynamic_metadata "
-            "WHERE key LIKE 'extended_%'"
-        ).fetchall())
-    except duckdb.Error:
-        metadata = {}
+    metadata = dict(get_connection().execute(
+        "SELECT key, value FROM thermodynamic_metadata "
+        "WHERE key LIKE 'extended_%'"
+    ).fetchall())
     admitted = int(metadata.get("extended_admitted_solvent_count", "0"))
     result: dict[str, object] = {
         "fitted_solvent_count": len(_available_solvents()),
@@ -2431,7 +2370,6 @@ def screen_polymer_separation(
     if not temperatures:
         return tool_error(tool, "No temperatures remain after applying bounds.", error_code="empty_temperature_grid")
     catalog_provenance = _screen_catalog_provenance(names, max(temperatures))
-    resolved_require_atmospheric = require_atmospheric
     atmospheric_filter_policy = _atmospheric_filter_policy_name(
         require_atmospheric,
     )
@@ -2488,9 +2426,7 @@ def screen_polymer_separation(
     atmospheric_exclusions = _atmospheric_exclusion_counts()
     common_temperature_counts = (
         {
-            temperature: {
-                "qualifying": 0, "clipped": 0, "extrapolated": 0,
-            }
+            temperature: {"qualifying": 0, "clipped": 0}
             for temperature in temperatures
         }
         if qualifying_count is not None else None
@@ -2510,7 +2446,7 @@ def screen_polymer_separation(
             else [polymer for polymer in names if polymer != target]
         )
         candidates, screened, exclusions, complete_candidates = _screen_direction(
-            target, retained, temperatures, resolved_require_atmospheric, candidate_limit,
+            target, retained, temperatures, require_atmospheric, candidate_limit,
             None if constrained_solvents is None else set(constrained_solvents),
             ranking_mode,
             solubility_threshold,
@@ -2733,18 +2669,11 @@ def screen_polymer_separation(
             for temperature, counts in common_temperature_counts.items()
             if counts["clipped"]
         }
-        extrapolated_counts = {
-            f"{temperature:g}": counts["extrapolated"]
-            for temperature, counts in common_temperature_counts.items()
-            if counts["extrapolated"]
-        }
         extra.update({
             "minimum_qualifying_solvent_count": qualifying_count,
             "common_temperature_threshold_counts": threshold_counts,
             "common_temperature_clipped_counts": clipped_counts,
-            "common_temperature_extrapolated_threshold_counts": (
-                extrapolated_counts
-            ),
+            "common_temperature_extrapolated_threshold_counts": {},  # only stored grid nodes are screened
             "threshold_count_candidate_scope": (
                 "all_eligible_candidates_before_top_k_at_each_temperature"
             ),
@@ -2772,14 +2701,14 @@ def screen_polymer_separation(
             "The shortlist contains only qualifying "
             "stored-grid candidates at the reported shared temperature.",
         )
-    if not resolved_require_atmospheric and any(
+    if not require_atmospheric and any(
         candidate.get("atmospheric_feasible") is False for candidate in combined
     ):
         warnings.append(
             "Candidates at or above their normal boiling point remain in this thermodynamic "
             "ranking but are not atmospheric liquid-phase conditions."
         )
-    if not resolved_require_atmospheric and any(
+    if not require_atmospheric and any(
         candidate.get("atmospheric_feasible") is None for candidate in combined
     ):
         warnings.append(
@@ -2836,9 +2765,9 @@ def screen_polymer_separation(
         strict_maximum=bool(strict_maximum),
         temperature_step_c=step,
         temperature_scope=scope,
-        require_atmospheric=resolved_require_atmospheric,
+        require_atmospheric=require_atmospheric,
         atmospheric_filter_policy=atmospheric_filter_policy,
-        pressure_basis=pressure_basis(resolved_require_atmospheric),
+        pressure_basis=pressure_basis(require_atmospheric),
         selectivity_definition=(
             None if single or ranking_mode == "absolute_solubility" else
             "minimum absolute target/off-target modeled solution-concentration difference"
