@@ -12,7 +12,8 @@ import time
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from functools import partial
+from typing import Any, Callable, Literal, Optional
 
 from . import tea, thermodynamics, waste_pathway_data as data_layer, waste_pathway_milp as milp
 from . import waste_pathway_plot as plotting
@@ -270,6 +271,236 @@ def _pending_payload(table: data_layer.StageTable) -> list[dict[str, Any]]:
     return items
 
 
+class _Refusal(Exception):
+    """An answer given instead of a result: the message, its error code and the fields that go with it."""
+
+    def __init__(self, message: str, error_code: str, **details: Any):
+        super().__init__(message)
+        self.error_code = error_code
+        self.details = details
+
+
+def _solvent_pool(named: list[str] | None) -> tuple[list[str], list[str]]:
+    """The solvents a wash may use (all costable ones, or those of them the caller named) and a note on each name left out."""
+    in_scope = data_layer.admitted_solvents()
+    if not named:
+        return in_scope, []
+    notes: list[str] = []
+    wanted: dict[str, str] = {}
+    for name in named:
+        identity = thermodynamics.resolve_solvent(str(name))
+        if identity is None:
+            notes.append(f"solvent {name!r} is not recognized and was ignored")
+        else:
+            wanted.setdefault(identity, str(name))
+    in_scope_ids = {thermodynamics.resolve_solvent(n): n for n in in_scope}
+    pool = [in_scope_ids[i] for i in wanted if i in in_scope_ids]
+    notes += [f"solvent {name!r} cannot be costed (no price or life-cycle record, or outside the solvent scope) "
+              "and was left out" for i, name in wanted.items() if i not in in_scope_ids]
+    if not pool:
+        raise _Refusal("none of the named solvents can be costed in the active solvent scope", "no_costable_solvents",
+                       notes=notes, solvents_outside_scope=data_layer.solvents_outside_scope())
+    return pool, notes
+
+
+def _distances(location_scenario: str, given: dict[str, float] | None) -> dict[str, float]:
+    """Miles to each downstream technology: the scenario's, replaced by those the caller gave under any name of the site."""
+    distances = dict(data_layer.LOCATION_SCENARIOS[location_scenario])
+    try:
+        for name, miles in (given or {}).items():
+            key = data_layer.DISTANCE_KEYS.get(str(name).strip().casefold().replace(" ", "_"))
+            if key is None:
+                raise ValueError(f"unknown downstream site {name!r}; use {sorted(data_layer.DISTANCE_KEYS)}")
+            if float(miles) < 0:
+                raise ValueError("distances cannot be negative")
+            distances[key] = float(miles)
+    except (TypeError, ValueError) as error:
+        raise _Refusal(str(error), "invalid_input") from error
+    return distances
+
+
+def _upper_bounds(given: dict[str, float] | None) -> milp.CircularityBounds | None:
+    """The circularity scale the caller fixed, or None: then it follows from this call's own pathways."""
+    if not given:
+        return None
+    try:
+        bounds = milp.CircularityBounds(
+            energy_mj=float(given["energy_mj"]), ghg_t=float(given["ghg_t_co2e"]),
+            water_m3=float(given["water_m3"]), waste_kg=float(given["waste_kg"]),
+            sales_low_usd=float(given.get("sales_low_usd", 0.0)),
+            sales_high_usd=float(given.get("sales_high_usd", milp.SUBSTITUTABILITY_NORM_USD)))
+        if min(bounds.energy_mj, bounds.ghg_t, bounds.water_m3, bounds.waste_kg) <= 0 or \
+                bounds.sales_high_usd <= bounds.sales_low_usd:
+            raise ValueError("upper bounds must be positive and sales_high_usd above sales_low_usd")
+    except (KeyError, TypeError, ValueError) as error:
+        raise _Refusal("circularity_upper_bounds needs positive energy_mj, ghg_t_co2e, water_m3 and waste_kg "
+                       f"({error})", "invalid_input") from error
+    return bounds
+
+
+def _costed_table(build: Callable[..., data_layer.StageTable], confirmed: bool) -> data_layer.StageTable:
+    """The table of costed washes; a refusal when a screen failed or simulations are not confirmed or too many."""
+    limit = data_layer.live_run_limit()
+    # under a live-run limit the washes are counted first, so a request over the limit starts no simulation at all
+    table = build(confirm_live_tea=confirmed and limit is None)
+    if limit is not None and table.simulations_needed > limit:
+        raise _Refusal(
+            data_layer.live_run_limit_message(
+                table.simulations_needed, limit, "Narrow it: name one or two solvents (solvents), lower max_washes or "
+                "max_solvents_per_stage, or ask about fewer polymers."),
+            "live_tea_run_limit", simulations_needed=table.simulations_needed, simulations_allowed=limit,
+            pending_stages=_pending_payload(table), stages_costed=len(table.washes))
+    if limit is not None and confirmed and table.simulations_needed:
+        table = build(confirm_live_tea=True)
+    broken = [item for item in table.failed if item.get("reason") == "thermodynamic_screen_failed"]
+    if broken:
+        raise _Refusal(f"the thermodynamic screen failed: {broken[0]['detail']}", "thermodynamic_screen_failed", detail=broken[:3])
+    if table.simulations_needed:
+        shredder_note = " (one of them shreds the film)" if table.shredder_pending else ""
+        raise _Refusal(
+            f"{table.simulations_needed} live BioSTEAM simulation(s) are needed{shredder_note} (about "
+            f"{_SECONDS_PER_LIVE_STAGE * table.simulations_needed} s in all). Run again with confirm_live_tea=true to simulate them.",
+            "live_tea_cost_confirmation_required",
+            pending_stages=_pending_payload(table), stages_costed=len(table.washes), simulations_needed=table.simulations_needed)
+    return table
+
+
+def _table_warnings(table: data_layer.StageTable, feed: milp.Feed, labels: dict[str, str], economics: milp.Economics,
+                    include_shredder: bool) -> list[str]:
+    """What the reader must know about the feed and its costed washes, whichever pathway is chosen."""
+    warnings: list[str] = []
+    coverage_warning = data_layer.partial_gwp_warning([
+        (f"{polymer}/{solvent} after {', '.join(sorted(before)) or 'no prior wash'}", wash.qualifications)
+        for (before, polymer, solvent), wash in table.washes.items()
+    ])
+    if coverage_warning:
+        warnings.append(coverage_warning)
+    for polymer in sorted({f["polymer"] for f in table.failed}):
+        why = next(f["detail"] for f in table.failed if f["polymer"] == polymer)
+        warnings.append(f"washes of {polymer} could not be simulated ({str(why)[:140]}); {polymer} is left in the residual")
+    for identity, given in labels.items():
+        # a family label that DISSOLVE resolves to one grade by default (PE, polyethylene -> LDPE) is a guess; an alias for the
+        # polymer itself (polystyrene, ldpe) is not
+        if thermodynamics.resolve_polymer_identity(given) != identity:
+            warnings.append(f"read the polymer {given!r} as {identity}; name the grade (LDPE, HDPE, ...) if that is not what you meant")
+    if len(feed.fractions) == 1:
+        warnings.append("the feed is a single polymer, so there is nothing to separate by washing; only its downstream "
+                        "destination is optimized")
+    if include_shredder and table.shredder_error:
+        warnings.append(f"the shredder could not be costed ({table.shredder_error}): the first wash used the process model's default "
+                        "feedstock price of $0.01 per kg, so shredding is missing from every pathway that washes")
+    unpriced = data_layer.polymers_without_price(feed, economics)
+    if unpriced:
+        warnings.append(f"no price for {', '.join(unpriced)}: recovering them earns nothing, so no wash of them can pay; "
+                        "pass polymer_prices_usd_per_t to value them")
+    assumed = sorted({wash.spec.polymer for wash in table.washes.values() if wash.recovery_source == "assumed"})
+    if assumed:
+        warnings.append(f"the simulation reported no usable recovery for {', '.join(assumed)} washes; 97% was assumed")
+    return warnings
+
+
+def _resale_dependence(best: milp.Candidate, problem: milp.PathwayProblem, paths: list[milp.Pathway],
+                       technologies: list[milp.Technology]) -> dict[str, Any] | None:
+    """How much of the answer rests on selling the washed residual as resin; None when it does not sell it."""
+    if best.technology.key != "resale":
+        return None
+    economics = problem.economics
+    sensitivity = []
+    for fraction in (1.0, 0.5, 0.0):
+        at = milp.PathwayProblem.build(paths, technologies, problem.feed, replace(economics, residual_resale_fraction=fraction),
+                                       bounds=problem.bounds)
+        pick = milp.optimize(at, "max_profit")["candidate"]
+        sensitivity.append({"residual_sold_at_share_of_resin_price": fraction, "best_pathway": pick.label,
+                            "profit_usd_per_yr": pick.profit_usd})
+    return {
+        "resale_share_of_sales_pct": 100.0 * best.technology.revenue_usd_per_t * best.residual_t / best.sales_usd if best.sales_usd else None,
+        "residual_price_assumed": f"{economics.residual_resale_fraction:.0%} of the recovered-resin price",
+        "sensitivity_max_profit": sensitivity,
+    }
+
+
+def _selection_warnings(best: milp.Candidate, problem: milp.PathwayProblem, resale: dict[str, Any] | None,
+                        screen: list[dict[str, Any]]) -> list[str]:
+    """What the reader must check about the selected pathway: a residual that is one clean polymer, and its washes' solvents."""
+    warnings: list[str] = []
+    left = sorted(milp.residual_polymers(best.pathway, problem.feed))
+    if resale:
+        warnings.append(f"the selected pathway sells the washed {left[0]} residual as resin ({resale['resale_share_of_sales_pct']:.0f}% of "
+                        "its sales) with no further processing cost; its profit depends on that residual being clean enough to sell "
+                        "(see resale_dependence for the result at half the price and at none)")
+    elif len(left) == 1 and best.pathway.stages:  # a feed of one polymer, sent on unwashed, has its own warning
+        if problem.economics.polymer_price_usd_per_t.get(left[0], 0.0) <= 0:
+            warnings.append(f"the selected pathway leaves pure {left[0]}, which has no price, so it cannot be valued as resin")
+        else:
+            warnings.append(f"the selected pathway leaves pure {left[0]} but another destination earns more than selling it as resin")
+    dangerous = [f"{w['solvent']} at {w['operating_temperature_c']:g} C" for w in screen
+                 if (w.get("safety") or {}).get("ghs_signal_word") == "Danger"]
+    if dangerous:
+        warnings.append("the selected washes use solvents with the GHS Danger signal word: " + "; ".join(dangerous)
+                        + ". Pass avoid_danger_solvents=true to keep them out (the tool does not otherwise screen solvent hazard)")
+    risky = [f"{w['solvent']} ({', '.join((w['safety'].get('heating_flags') or [])) or 'see safety'})" for w in screen
+             if (w.get("safety") or {}).get("heating_risk") in ("high", "critical")]
+    if risky:
+        warnings.append("heating risk is high or critical at the operating temperature for " + "; ".join(risky))
+    unchecked = sorted({w["solvent"] for w in screen if w.get("solvent_melting_point_c") is None})
+    if unchecked:
+        warnings.append(f"no melting point is on file for {', '.join(unchecked)}, so it was not checked that the solvent stays liquid when "
+                        "the process cools")
+    if any((w.get("retained_pickup_upper_bound_pct_of_product") or 0.0) > 10.0 for w in screen):
+        warnings.append("at the process model's solvent-to-polymer ratio a wash could take up a sizable share of the retained "
+                        "polymers (retained_pickup_upper_bound_pct_of_product): the screen does not establish purity")
+    return warnings
+
+
+def _technology_row(tech: milp.Technology) -> dict[str, Any]:
+    return {"key": tech.key, "label": tech.label, "distance_mile": tech.distance_mile,
+            "revenue_usd_per_t_of_residual": tech.revenue_usd_per_t, "operating_cost_usd_per_t": tech.opex_usd_per_t,
+            "capital_cost_recorded": tech.capex_ref_usd_yr > 0.0, "gwp_t_co2e_per_t": tech.impacts_per_t.gwp_t,
+            "cannot_take": sorted(tech.excluded_polymers)}
+
+
+def _unwashed_options(problem: milp.PathwayProblem) -> list[dict[str, Any]]:
+    """The feed sent whole to each destination, the most profitable first."""
+    unwashed = sorted((c for c in problem.candidates if not c.pathway.stages), key=lambda c: -c.profit_usd)
+    return [{"destination": c.technology.label, "key": c.technology.key, "profit_usd_per_yr": c.profit_usd,
+             "emissions_t_co2e_per_yr": c.emissions_t, "circularity_index": c.circularity} for c in unwashed]
+
+
+def _front_answer(problem: milp.PathwayProblem, front: list[milp.Candidate], pareto: str, figure_file: str | None) -> dict[str, Any]:
+    """One trade-off: the exact front, and whether the epsilon-constraint sweep of the MILP finds the same points."""
+    bounded, primary = _FRONT_PAIRS[pareto]  # the sweep holds the first metric to a limit and optimizes the second
+    sweep = milp.epsilon_front(problem, primary=primary, bounded=bounded, steps=30)
+    return {
+        "display": (f"Pareto front ({pareto.replace('_', ' ')}): {len(front)} non-dominated pathways."
+                    + (f" Plot: {figure_file}" if figure_file else "")),
+        "analysis_type": "waste_pathway_pareto", "pareto": pareto,
+        "frontier_points": [_candidate_row(c) for c in front],
+        "epsilon_sweep_agrees_with_enumeration": all(p["agrees_with_enumeration"] for p in sweep),
+        "epsilon_sweep_distinct_points": len(sweep),
+    }
+
+
+def _optimum_answer(problem: milp.PathwayProblem, optima: Optima, objective: str, screen: list[dict[str, Any]],
+                    resale: dict[str, Any] | None, technologies: list[milp.Technology]) -> dict[str, Any]:
+    """The pathway that is best by ``objective``, what it rests on, and the pathways it was chosen over."""
+    best = optima[objective]["candidate"]
+    metric, highest_first = milp.OBJECTIVES[objective]
+    ranked = sorted(problem.candidates, key=lambda c: c.metric(metric), reverse=highest_first)[:5]
+    return {
+        "display": f"{objective}: {best.label} (profit ${best.profit_usd:,.0f}/yr, {best.emissions_t:,.1f} t CO2e/yr, "
+                   f"circularity {best.circularity:.3f}).",
+        "analysis_type": "waste_pathway_optimum", "objective": objective, "selected": _candidate_row(best),
+        "selected_wash_screen": screen, "resale_dependence": resale,
+        "downstream_technologies": [_technology_row(t) for t in technologies],
+        "unwashed_feed_options": _unwashed_options(problem),
+        "ranked_candidates": [_ranked_row(i, c) for i, c in enumerate(ranked, 1)],
+        # the other objectives cost nothing once the washes are costed, so every answer carries all three optima, its own first
+        "optima_by_objective": {name: _candidate_row(optima[name]["candidate"])
+                                for name in sorted(milp.OBJECTIVES, key=lambda name: name != objective)},
+        "solver": optima[objective]["solver"], "milp_agrees_with_enumeration": optima[objective]["agrees_with_enumeration"],
+    }
+
+
 @tea.one_live_check()
 def optimize_waste_pathway(
     feed_mass_fractions: dict[str, float],
@@ -309,141 +540,33 @@ def optimize_waste_pathway(
         if not 1 <= int(max_solvents_per_stage) <= 6:
             raise ValueError("max_solvents_per_stage must be 1 to 6")
         feed = milp.Feed(tonnes, fractions)
-    except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_input")
-
-    in_scope = data_layer.admitted_solvents()
-    solvent_notes: list[str] = []
-    if solvents:
-        wanted: dict[str, str] = {}
-        for name in solvents:
-            identity = thermodynamics.resolve_solvent(str(name))
-            if identity is None:
-                solvent_notes.append(f"solvent {name!r} is not recognized and was ignored")
-            else:
-                wanted.setdefault(identity, str(name))
-        in_scope_ids = {thermodynamics.resolve_solvent(n): n for n in in_scope}
-        pool = [in_scope_ids[i] for i in wanted if i in in_scope_ids]
-        solvent_notes += [f"solvent {name!r} cannot be costed (no price or life-cycle record, or outside the solvent scope) "
-                          "and was left out" for i, name in wanted.items() if i not in in_scope_ids]
-    else:
-        pool = in_scope
-    if solvents and not pool:
-        return tool_error(tool, "none of the named solvents can be costed in the active solvent scope",
-                          error_code="no_costable_solvents", notes=solvent_notes,
-                          solvents_outside_scope=data_layer.solvents_outside_scope())
-    try:
+        pool, solvent_notes = _solvent_pool(solvents)
         economics = data_layer.default_economics(feed, polymer_prices_usd_per_t,
                                                  residual_resale_fraction=float(residual_resale_price_fraction))
-    except ValueError as error:
-        return tool_error(tool, str(error), error_code="invalid_input")
-    distances = dict(data_layer.LOCATION_SCENARIOS[location_scenario])
-    try:
-        for name, miles in (downstream_distances_mile or {}).items():
-            key = data_layer.DISTANCE_KEYS.get(str(name).strip().casefold().replace(" ", "_"))
-            if key is None:
-                raise ValueError(f"unknown downstream site {name!r}; use {sorted(data_layer.DISTANCE_KEYS)}")
-            if float(miles) < 0:
-                raise ValueError("distances cannot be negative")
-            distances[key] = float(miles)
-    except (TypeError, ValueError) as error:
-        return tool_error(tool, str(error), error_code="invalid_input")
-    technologies = milp.with_location(data_layer.DOWNSTREAM_TECHNOLOGIES, distances)
-    bounds = None
-    if circularity_upper_bounds:
-        try:
-            bounds = milp.CircularityBounds(
-                energy_mj=float(circularity_upper_bounds["energy_mj"]), ghg_t=float(circularity_upper_bounds["ghg_t_co2e"]),
-                water_m3=float(circularity_upper_bounds["water_m3"]), waste_kg=float(circularity_upper_bounds["waste_kg"]),
-                sales_low_usd=float(circularity_upper_bounds.get("sales_low_usd", 0.0)),
-                sales_high_usd=float(circularity_upper_bounds.get("sales_high_usd", milp.SUBSTITUTABILITY_NORM_USD)))
-            if min(bounds.energy_mj, bounds.ghg_t, bounds.water_m3, bounds.waste_kg) <= 0 or \
-                    bounds.sales_high_usd <= bounds.sales_low_usd:
-                raise ValueError("upper bounds must be positive and sales_high_usd above sales_low_usd")
-        except (KeyError, TypeError, ValueError) as error:
-            return tool_error(tool, "circularity_upper_bounds needs positive energy_mj, ghg_t_co2e, water_m3 and waste_kg "
-                                    f"({error})", error_code="invalid_input")
-
-    limit = data_layer.live_run_limit()
-
-    def stage_table(confirm: bool) -> data_layer.StageTable:
-        return data_layer.build_stage_table(
-            feed, max_washes=int(max_washes), max_options=int(max_solvents_per_stage), solvents=pool,
-            confirm_live_tea=confirm, energy_case=energy_case,
-            min_solubility_pct=float(min_solubility_pct), max_retained_pct=float(max_retained_pct),
+        distances = _distances(location_scenario, downstream_distances_mile)
+        bounds = _upper_bounds(circularity_upper_bounds)
+        table = _costed_table(partial(
+            data_layer.build_stage_table, feed, max_washes=int(max_washes), max_options=int(max_solvents_per_stage), solvents=pool,
+            energy_case=energy_case, min_solubility_pct=float(min_solubility_pct), max_retained_pct=float(max_retained_pct),
             plant_capacity_t=float(shared_plant_capacity_mt_per_yr) if shared_plant_capacity_mt_per_yr else None,
             avoid_danger_solvents=bool(avoid_danger_solvents), include_shredder=bool(include_shredder),
             later_wash_labor_fraction=float(later_wash_labor_fraction),
             later_wash_shared_capital_fraction=float(later_wash_shared_capital_fraction),
-        )
-
-    try:
-        # under a live-run limit the washes are counted first, so a request over the limit starts no simulation at all
-        table = stage_table(bool(confirm_live_tea) and limit is None)
-        if limit is not None and table.simulations_needed > limit:
-            return tool_error(
-                tool, data_layer.live_run_limit_message(
-                    table.simulations_needed, limit, "Narrow it: name one or two solvents (solvents), lower max_washes or "
-                    "max_solvents_per_stage, or ask about fewer polymers."),
-                error_code="live_tea_run_limit", simulations_needed=table.simulations_needed, simulations_allowed=limit,
-                pending_stages=_pending_payload(table), stages_costed=len(table.washes))
-        if limit is not None and confirm_live_tea and table.simulations_needed:
-            table = stage_table(True)
+        ), bool(confirm_live_tea))
+    except _Refusal as refusal:
+        return tool_error(tool, str(refusal), error_code=refusal.error_code, **refusal.details)
     except ValueError as error:
         return tool_error(tool, str(error), error_code="invalid_input")
-    broken = [item for item in table.failed if item.get("reason") == "thermodynamic_screen_failed"]
-    if broken:
-        return tool_error(tool, f"the thermodynamic screen failed: {broken[0]['detail']}",
-                          error_code="thermodynamic_screen_failed", detail=broken[:3])
-    if table.simulations_needed:
-        shredder_note = " (one of them shreds the film)" if table.shredder_pending else ""
-        return tool_error(
-            tool,
-            f"{table.simulations_needed} live BioSTEAM simulation(s) are needed{shredder_note} (about "
-            f"{_SECONDS_PER_LIVE_STAGE * table.simulations_needed} s in all). Run again with confirm_live_tea=true to simulate them.",
-            error_code="live_tea_cost_confirmation_required",
-            pending_stages=_pending_payload(table), stages_costed=len(table.washes),
-            simulations_needed=table.simulations_needed,
-        )
 
+    technologies = milp.with_location(data_layer.DOWNSTREAM_TECHNOLOGIES, distances)
     paths = data_layer.pathways_from_table(table, feed, int(max_washes))
     problem = milp.PathwayProblem.build(paths, technologies, feed, economics, bounds=bounds)
     fronts = {name: milp.pareto_front(problem.candidates, *pair) for name, pair in _FRONT_PAIRS.items()}
     optima = {name: milp.optimize(problem, name) for name in milp.OBJECTIVES}
-
-    modes = sorted({wash.engine_mode for wash in table.washes.values()})
-    basis = _basis(table)
-    unpriced = data_layer.polymers_without_price(feed, economics)
-    warnings: list[str] = list(solvent_notes)
-    coverage_warning = data_layer.partial_gwp_warning([
-        (f"{polymer}/{solvent} after {', '.join(sorted(before)) or 'no prior wash'}", wash.qualifications)
-        for (before, polymer, solvent), wash in table.washes.items()
-    ])
-    if coverage_warning:
-        warnings.append(coverage_warning)
-    for polymer in sorted({f["polymer"] for f in table.failed if f.get("reason") != "thermodynamic_screen_failed"}):
-        why = next(f["detail"] for f in table.failed if f["polymer"] == polymer and f.get("reason") != "thermodynamic_screen_failed")
-        warnings.append(f"washes of {polymer} could not be simulated ({str(why)[:140]}); {polymer} is left in the residual")
-    for identity, given in labels.items():
-        # a family label that DISSOLVE resolves to one grade by default (PE, polyethylene -> LDPE) is a guess; an alias for the
-        # polymer itself (polystyrene, ldpe) is not
-        if thermodynamics.resolve_polymer_identity(given) != identity:
-            warnings.append(f"read the polymer {given!r} as {identity}; name the grade (LDPE, HDPE, ...) if that is not what you meant")
-    if len(fractions) == 1:
-        warnings.append("the feed is a single polymer, so there is nothing to separate by washing; only its downstream "
-                        "destination is optimized")
-    if include_shredder and table.shredder_error:
-        warnings.append(f"the shredder could not be costed ({table.shredder_error}): the first wash used the process model's default "
-                        "feedstock price of $0.01 per kg, so shredding is missing from every pathway that washes")
-    if unpriced:
-        warnings.append(f"no price for {', '.join(unpriced)}: recovering them earns nothing, so no wash of them can pay; "
-                        "pass polymer_prices_usd_per_t to value them")
-    assumed = sorted({wash.spec.polymer for wash in table.washes.values() if wash.recovery_source == "assumed"})
-    if assumed:
-        warnings.append(f"the simulation reported no usable recovery for {', '.join(assumed)} washes; 97% was assumed")
+    warnings = solvent_notes + _table_warnings(table, feed, labels, economics, include_shredder)
     common: dict[str, Any] = {
         "source_basis_note": "cosmo_rs_grid screen, then TEA/LCA process model per wash, then the pathway MILP",
-        "basis": basis,
+        "basis": _basis(table),
         "feed": {"tonnes_per_year": tonnes, "mass_fractions": fractions, "labels_as_given": labels},
         "downstream_distances_mile": distances,
         "downstream_sites_in_words": data_layer.describe_distances(distances),
@@ -453,7 +576,7 @@ def optimize_waste_pathway(
         "wash_plant": ({"shared_capacity_mt_per_yr": float(shared_plant_capacity_mt_per_yr),
                         "cost_basis": "each wash pays its throughput share of the plant"}
                        if shared_plant_capacity_mt_per_yr else {"cost_basis": "plant dedicated to this feed"}),
-        "washes_costed": len(table.washes), "stage_engine_modes": modes,
+        "washes_costed": len(table.washes), "stage_engine_modes": sorted({wash.engine_mode for wash in table.washes.values()}),
         "shredder": _shredder_block(table, include_shredder),
         "site_sharing": {"later_wash_labor_fraction": float(later_wash_labor_fraction),
                          "later_wash_shared_capital_fraction": float(later_wash_shared_capital_fraction),
@@ -478,96 +601,18 @@ def optimize_waste_pathway(
         "assumptions": _ASSUMPTIONS, "downstream_data_notes": data_layer.DOWNSTREAM_NOTES,
         "seconds": round(time.monotonic() - started, 1),
     }
-    if pareto:
-        bounded, primary = _FRONT_PAIRS[pareto]  # the sweep holds the first metric to a limit and optimizes the second
-        exact = fronts[pareto]
-        sweep = milp.epsilon_front(problem, primary=primary, bounded=bounded, steps=30)
-        common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, None, f"pareto={pareto}")
-        if draw_plot:
-            common.update(_render_figure(common["figure_data_file"]))
-        if draw_summary:
-            common.update(_render_figure(common["figure_data_file"], summary=True))
-        return tool_success(
-            tool, display=(f"Pareto front ({pareto.replace('_', ' ')}): {len(exact)} non-dominated pathways."
-                       + (f" Plot: {common['figure_file']}" if common.get("figure_file") else "")),
-            analysis_type="waste_pathway_pareto", pareto=pareto,
-            frontier_points=[_candidate_row(c) for c in exact],
-            epsilon_sweep_agrees_with_enumeration=all(p["agrees_with_enumeration"] for p in sweep),
-            epsilon_sweep_distinct_points=len(sweep), **common,
-        )
-    answer = optima[objective]
-    best = answer["candidate"]
-    if best is None:
+    best = None if pareto else optima[objective]["candidate"]
+    if best is None and not pareto:
         return tool_error(tool, "no feasible pathway", error_code="no_feasible_pathway", **common)
-    common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, best, f"objective={objective}")
+    common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, best,
+                                                   f"pareto={pareto}" if pareto else f"objective={objective}")
     if draw_plot:
         common.update(_render_figure(common["figure_data_file"]))
     if draw_summary:
         common.update(_render_figure(common["figure_data_file"], summary=True))
-    ranked = sorted(problem.candidates, key=lambda c: c.metric(milp.OBJECTIVES[objective][0]),
-                    reverse=milp.OBJECTIVES[objective][1])[:5]
-    left = milp.residual_polymers(best.pathway, feed)
-    if len(left) == 1 and best.technology.key != "resale":
-        only = next(iter(left))
-        if not best.pathway.stages:
-            pass  # an unwashed single polymer: the single-polymer note above says it
-        elif economics.polymer_price_usd_per_t.get(only, 0.0) <= 0:
-            warnings.append(f"the selected pathway leaves pure {only}, which has no price, so it cannot be valued as resin")
-        else:
-            warnings.append(f"the selected pathway leaves pure {only} but another destination earns more than selling it as resin")
-    resale_dependence = None
-    if best.technology.key == "resale":
-        sensitivity = []
-        for fraction in (1.0, 0.5, 0.0):
-            at = milp.PathwayProblem.build(paths, technologies, feed, replace(economics, residual_resale_fraction=fraction),
-                                           bounds=problem.bounds)
-            pick = milp.optimize(at, "max_profit")["candidate"]
-            sensitivity.append({"residual_sold_at_share_of_resin_price": fraction, "best_pathway": pick.label,
-                                "profit_usd_per_yr": pick.profit_usd})
-        resale_dependence = {
-            "resale_share_of_sales_pct": 100.0 * best.technology.revenue_usd_per_t * best.residual_t / best.sales_usd if best.sales_usd else None,
-            "residual_price_assumed": f"{economics.residual_resale_fraction:.0%} of the recovered-resin price",
-            "sensitivity_max_profit": sensitivity,
-        }
-        warnings.append(f"the selected pathway sells the washed {next(iter(left))} residual as resin ({resale_dependence['resale_share_of_sales_pct']:.0f}% of "
-                        "its sales) with no further processing cost; its profit depends on that residual being clean enough to sell "
-                        "(see resale_dependence for the result at half the price and at none)")
+    if pareto:
+        return tool_success(tool, **_front_answer(problem, fronts[pareto], pareto, common.get("figure_file")), **common)
     screen = _wash_screen(best, table)
-    dangerous = [f"{w['solvent']} at {w['operating_temperature_c']:g} C" for w in screen
-                 if (w.get("safety") or {}).get("ghs_signal_word") == "Danger"]
-    if dangerous:
-        warnings.append("the selected washes use solvents with the GHS Danger signal word: " + "; ".join(dangerous)
-                        + ". Pass avoid_danger_solvents=true to keep them out (the tool does not otherwise screen solvent hazard)")
-    risky = [f"{w['solvent']} ({', '.join((w['safety'].get('heating_flags') or [])) or 'see safety'})" for w in screen
-             if (w.get("safety") or {}).get("heating_risk") in ("high", "critical")]
-    if risky:
-        warnings.append("heating risk is high or critical at the operating temperature for " + "; ".join(risky))
-    unchecked = sorted({w["solvent"] for w in screen if w.get("solvent_melting_point_c") is None})
-    if unchecked:
-        warnings.append(f"no melting point is on file for {', '.join(unchecked)}, so it was not checked that the solvent stays liquid when "
-                        "the process cools")
-    if any((w.get("retained_pickup_upper_bound_pct_of_product") or 0.0) > 10.0 for w in screen):
-        warnings.append("at the process model's solvent-to-polymer ratio a wash could take up a sizable share of the retained "
-                        "polymers (retained_pickup_upper_bound_pct_of_product): the screen does not establish purity")
-    downstream_technologies = [
-        {"key": t.key, "label": t.label, "distance_mile": t.distance_mile, "revenue_usd_per_t_of_residual": t.revenue_usd_per_t,
-         "operating_cost_usd_per_t": t.opex_usd_per_t,
-         "capital_cost_recorded": t.capex_ref_usd_yr > 0.0, "gwp_t_co2e_per_t": t.impacts_per_t.gwp_t,
-         "cannot_take": sorted(t.excluded_polymers)} for t in technologies]
-    unwashed = sorted((c for c in problem.candidates if not c.pathway.stages), key=lambda c: -c.profit_usd)
-    unwashed_options = [{"destination": c.technology.label, "key": c.technology.key, "profit_usd_per_yr": c.profit_usd,
-                         "emissions_t_co2e_per_yr": c.emissions_t, "circularity_index": c.circularity} for c in unwashed]
-    # The other objectives cost nothing once the washes are costed, so every answer carries all three optima, its own first.
-    by_objective = {name: _candidate_row(optima[name]["candidate"])
-                    for name in sorted(milp.OBJECTIVES, key=lambda name: name != objective)}
-    return tool_success(
-        tool,
-        display=f"{objective}: {best.label} (profit ${best.profit_usd:,.0f}/yr, {best.emissions_t:,.1f} t CO2e/yr, "
-                f"circularity {best.circularity:.3f}).",
-        analysis_type="waste_pathway_optimum", objective=objective, selected=_candidate_row(best),
-        selected_wash_screen=screen, resale_dependence=resale_dependence,
-        downstream_technologies=downstream_technologies, unwashed_feed_options=unwashed_options,
-        ranked_candidates=[_ranked_row(i, c) for i, c in enumerate(ranked, 1)],
-        optima_by_objective=by_objective, solver=answer["solver"],
-        milp_agrees_with_enumeration=answer["agrees_with_enumeration"], **common,
-    )
+    resale = _resale_dependence(best, problem, paths, technologies)
+    common["warnings"] = warnings + _selection_warnings(best, problem, resale, screen)
+    return tool_success(tool, **_optimum_answer(problem, optima, objective, screen, resale, technologies), **common)
