@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Annotated, Any, Literal, Optional, Sequence
-
-from langchain_core.tools import InjectedToolArg
+from typing import Any, Literal, Optional, Sequence
 
 from . import contaminant_removal
 from . import contaminants as contaminant_screens
@@ -2504,8 +2502,3 @@ def plan_multistage_separation(
             "contaminant_removal": removal_summary,
         } if requested_contaminants else {}),
     )
-
-
-plan_multistage_separation.__annotations__["temperature_step_c"] = Annotated[
-    float, InjectedToolArg,
-]

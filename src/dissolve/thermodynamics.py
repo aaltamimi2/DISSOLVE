@@ -12,10 +12,9 @@ from contextvars import ContextVar
 from functools import lru_cache, wraps
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, Callable, Iterator, Literal, Optional, Sequence
+from typing import Any, Callable, Iterator, Literal, Optional, Sequence
 
 import duckdb
-from langchain_core.tools import InjectedToolArg
 
 from .contracts import parse_tool_result, tool_error, tool_success
 
@@ -2958,11 +2957,3 @@ def screen_pairwise_solubility_overlap(
         **extra,
         **solvent_scope_stamp(),
     )
-
-
-screen_polymer_separation.__annotations__["temperature_step_c"] = Annotated[
-    float, InjectedToolArg,
-]
-screen_pairwise_solubility_overlap.__annotations__["temperature_step_c"] = Annotated[
-    float, InjectedToolArg,
-]

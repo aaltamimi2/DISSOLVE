@@ -18,7 +18,6 @@ from html.entities import html5 as _HTML5_ENTITIES
 from types import UnionType
 from urllib.parse import urlsplit
 from typing import (
-    Annotated,
     Any,
     Callable,
     Literal,
@@ -397,8 +396,6 @@ def source_basis_for(name: str, data: dict[str, Any], kwargs: dict[str, Any]) ->
 
 def _ptype(ann: Any) -> dict[str, Any]:
     origin, args = get_origin(ann), get_args(ann)
-    if origin is Annotated:
-        return _ptype(args[0])
     if origin is Literal:
         return {"type": "string", "enum": [str(v) for v in args]}
     if origin in (Union, UnionType):
@@ -479,7 +476,7 @@ def _schema_item(spec: Any) -> dict[str, Any]:
     )
     props, req = {}, []
     try:
-        hints = get_type_hints(spec.fn, include_extras=True)
+        hints = get_type_hints(spec.fn)
     except Exception:
         hints = {}
     for n, p in inspect.signature(spec.fn).parameters.items():
