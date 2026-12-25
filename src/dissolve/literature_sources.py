@@ -94,6 +94,12 @@ def _citation_result(
     }
 
 
+def _in_years(row: dict[str, Any], year_low: int | None, year_high: int | None) -> bool:
+    """True unless the year of ``row`` is known and outside the range asked for."""
+    year = row.get("year")
+    return year is None or ((year_low is None or year >= year_low) and (year_high is None or year <= year_high))
+
+
 class _ArxivHTMLParser(HTMLParser):
     """Parse arXiv's structured search result cards without scraping prose."""
 

@@ -189,6 +189,35 @@ def test_all_scholarly_sources_together(web, monkeypatch):
     assert (refused["success"], refused["error_code"]) == (False, "research_sources_unavailable")
 
 
+def _atom(*published) -> bytes:
+    """An arXiv feed with one paper per year of ``published``, in this order."""
+    return b'<feed xmlns="http://www.w3.org/2005/Atom">' + "".join(
+        f"<entry><id>http://arxiv.org/abs/{n}</id><published>{year}-06-01T00:00:00Z</published><title>arXiv {n}</title>"
+        "</entry>" for n, year in enumerate(published, 1)).encode() + b"</feed>"
+
+
+def test_the_sources_take_turns_before_the_cut(web):
+    scholar = {"organic_results": [{"title": f"Scholar {n}", "link": f"https://example.org/{n}"} for n in range(1, 7)]}
+    wos = {"hits": [{"uid": f"WOS:{n}", "title": f"WoS {n}"} for n in range(1, 3)]}
+    web.pages.update({"export.arxiv.org": _atom(*[2024] * 6), "serpapi.com": scholar, "api.clarivate.com": wos})
+
+    def titles(**options):
+        return [row["title"] for row in _scholarly(**options)["results"]]
+
+    assert titles(sources=["all"]) == ["arXiv 1", "Scholar 1", "WoS 1", "arXiv 2", "Scholar 2", "WoS 2"]
+    # a source that has no more is passed over, and the order asked for is the order of the turns
+    assert titles(sources=["all"], max_results=8)[6:] == ["arXiv 3", "Scholar 3"]
+    assert titles(sources=["web_of_science", "arxiv"], max_results=5) == [
+        "WoS 1", "arXiv 1", "WoS 2", "arXiv 2", "arXiv 3"]
+    assert titles(sources=["arxiv"], max_results=3) == ["arXiv 1", "arXiv 2", "arXiv 3"]
+    # a paper outside the years asked for takes no turn, and does not stand in for its copy inside them
+    web.pages["export.arxiv.org"] = ATOM.replace(b"10.1/abc", b"").replace(
+        b"<title>Older</title>", b"<title>Older</title><arxiv:doi>10.1/ABC</arxiv:doi>")
+    web.pages["api.clarivate.com"] = WOS
+    assert titles(sources=["arxiv", "web_of_science"], year_low=2020) == [
+        "Polymer dissolution & recovery", "Polyolefin solvents"]
+
+
 PATENTS = {"organic_results": [
     {"patent_id": "patent/US1234567B2/en", "title": "Film recycling",
      "link": "https://patents.google.com/patent/US1234567B2", "inventor": "Ann One, Bo Two and Cy Three",

@@ -22,6 +22,7 @@ import threading
 import time
 import zlib
 from array import array
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
 from urllib.parse import urlparse
@@ -30,8 +31,8 @@ from xml.etree import ElementTree
 from .contracts import tool_error, tool_success
 from .document_parse import LiteratureContractError, _now, _sha256_file
 from .literature_sources import (
-    ResearchNetworkError, _clean, _request_bytes, _search_arxiv, _search_google_patents, _search_google_scholar,
-    _search_patentsview, _search_wos,
+    ResearchNetworkError, _clean, _in_years, _request_bytes, _search_arxiv, _search_google_patents,
+    _search_google_scholar, _search_patentsview, _search_wos,
 )
 from .pair_reranker import (
     PAIR_RERANK_MODE, PAIR_RERANKER_ID, PAIR_RERANKER_REVISION, WINDOW, pair_rerank_enabled, reorder_window,
@@ -135,7 +136,7 @@ def search_scholarly_literature(
     if unknown:
         return tool_error(tool, f"Unknown scholarly source(s): {', '.join(unknown)}.", error_code="unknown_source")
     limit = max(1, min(int(max_results), 10))
-    results: list[dict[str, Any]] = []
+    found: list[list[dict[str, Any]]] = []
     completed: list[str] = []
     unavailable: list[dict[str, str]] = []
     clients = {
@@ -145,24 +146,20 @@ def search_scholarly_literature(
     }
     for source in dict.fromkeys(requested):
         try:
-            rows = clients[source]()
+            found.append([row for row in clients[source]() if _in_years(row, year_low, year_high)])
             completed.append(source)
-            results.extend(rows)
         except KeyError as error:
             unavailable.append({"source": source, "reason": "missing_credentials", "required_env": str(error).strip("'")})
         except (ResearchNetworkError, ElementTree.ParseError) as error:
             unavailable.append({"source": source, "reason": "request_failed", "message": str(error)})
     deduplicated: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in results:
+    # The sources take turns, best result first, so that the cut to ``limit`` leaves room for each of them.
+    for row in (row for turn in zip_longest(*found) for row in turn if row is not None):
         key = str(row.get("doi") or row.get("url") or row.get("title")).casefold()
         if key and key not in seen:
             seen.add(key)
             deduplicated.append(row)
-    if year_low is not None:
-        deduplicated = [row for row in deduplicated if row.get("year") is None or row["year"] >= year_low]
-    if year_high is not None:
-        deduplicated = [row for row in deduplicated if row.get("year") is None or row["year"] <= year_high]
     deduplicated = deduplicated[:limit]
     for index, row in enumerate(deduplicated, 1):
         row["citation_id"] = f"C{index}"
