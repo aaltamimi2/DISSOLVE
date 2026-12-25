@@ -1054,6 +1054,7 @@ def search_literature_corpus(
             )
         return tool_error(tool, str(error), error_code="retrieval_failed")
     if strict_verifier is not None:
+        _attach_paper_records(index, ranked)  # the verifier reads each passage under its paper's title
         try:
             rows, extra = _strictly_verified(index, ranked, str(strict_question or query), strict_verifier)
         except Exception as error:  # noqa: BLE001  the provider failed: say the check did not run, never "unsupported"

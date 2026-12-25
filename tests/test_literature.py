@@ -2462,6 +2462,23 @@ class TestBgeFusion:
         assert "[P5]" in prompts[0] and "[P6]" not in prompts[0]
         assert data["answer_rule"] == research.ANSWER_RULE
 
+    def test_the_verifier_reads_each_passage_under_its_papers_title(self, monkeypatch):
+        chunks = [_chunk_bge_fusion(f"s{n}", text=MATCH_TEXT) for n in range(3)]
+        index = _index_bge_fusion(chunks, floor=UNCHANGED_FLOOR)
+        for chunk, sha in zip(index["chunks"], (SHA_A, SHA_B, SHA_C)):
+            chunk.update(title="", paper_sha256=sha, page=7)
+        index["chunks"][2]["title"] = "Its own title"
+        records = {SHA_A: {"title": "Paper A"}, SHA_C: {"title": "Paper C"}}
+        monkeypatch.setattr(research, "_paper_records", lambda: records)
+        _install_scores(monkeypatch, [0.9, 0.8, 0.7], [3.0, 2.0, 1.0])
+        monkeypatch.setattr(research, "_load_index", lambda kb: index)
+        prompts = []
+        parsed = parse_tool_result(research.search_literature_corpus(
+            QUERY, strict_verifier=lambda prompt: prompts.append(prompt) or self._elements(["P1"])))
+        assert re.findall(r"^\[P\d\] .*$", prompts[0], re.M) == [
+            "[P1] (Paper A, page 7)", "[P2] (?, page 7)", "[P3] (Its own title, page 7)"]
+        assert [row["title"] for row in parsed["data"]["results"]] == ["Paper A", "", "Its own title"]
+
     def test_strict_widens_to_twenty_when_five_fall_short(self, monkeypatch):
         parsed, prompts = self._strict(monkeypatch, [self._elements(["P1"], []), self._elements(["P2"], ["P7"])])
         data = parsed["data"]
