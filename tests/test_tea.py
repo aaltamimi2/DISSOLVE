@@ -5595,6 +5595,48 @@ def test_lca_factor_asset_digest_matches_the_c1_pin():
     assert payload["unmapped_source_rows"] == _MEASURED_UNMAPPED
 
 
+def test_lca_factor_file_declares_the_bases_the_live_run_applies():
+    payload = tea.lca_factor_payload()
+    assert payload["schema"] == "dissolve.tea-lca-characterization-factors.v1"
+    assert {name: entry["basis"] for name, entry in payload["shared"].items()} == {
+        "natural_gas": "per kg natural-gas feed",
+        "water": "per kg purchased makeup-water feed",
+        "solvent_transport_offset": "per kg solvent feed",
+        "grid_electricity": "per MJ purchased electricity",
+    }
+    assert payload["solvent_entry_fields"] == [
+        "generator_identity", "source_tier",
+        "gwp_per_kg_solvent", "htc_per_kg_solvent", "htnc_per_kg_solvent", "etox_per_kg_solvent",
+    ]
+    assert tea._LCA_FACTOR_BASES == {"natural_gas": "kg", "water": "kg", "solvent": "kg", "electricity": "MJ"}
+
+
+def test_every_lca_factor_entry_says_where_it_comes_from():
+    """Each shared entry and solvent source tier has a method and citation record: complete when documented, an
+    explicit UNKNOWN when the generator recorded none, and always with a source file whose hash the asset pins."""
+    payload = tea.lca_factor_payload()
+    attribution = payload["method_citation_attribution"]
+    assert attribution["schema"] == "dissolve.tea-lca-method-citation-attribution.v1"
+    assert attribution["unknown_token"] == "UNKNOWN"
+    scientific = {"lcia_method_or_package", "version_or_year", "geography", "citation"}
+    text_fields = scientific | {"generator_description", "finding"}
+    assert sorted(attribution["required_fields"]) == sorted(text_fields | {"attribution_status", "source_evidence"})
+    assert set(attribution["shared_entries"]) == set(payload["shared"])
+    assert set(attribution["solvent_source_tiers"]) == {row[1] for row in payload["solvents"].values()}
+    pinned = {value for key, value in payload["provenance"].items() if key.endswith("_sha256")}
+    for name, record in {**attribution["shared_entries"], **attribution["solvent_source_tiers"]}.items():
+        assert set(attribution["required_fields"]) <= set(record), name
+        assert all(record[field].strip() for field in text_fields), name
+        unknown = {field for field in scientific if record[field] == "UNKNOWN"}
+        assert unknown == {
+            "documented": set(), "generator_method_and_citation_unrecorded": scientific,
+        }[record["attribution_status"]], name
+        assert record["source_evidence"], name
+        for source in record["source_evidence"]:
+            assert source["source_file"].strip() and source["source_location"].strip(), name
+            assert source["source_sha256"] in pinned, name
+
+
 @pytest.mark.parametrize("solvent", _UNMAPPED_SOLVENTS)
 @pytest.mark.parametrize("energy_case", _ENERGY_CASES)
 def test_a3_unmapped_solvents_still_refuse_at_c1_c2_c3(

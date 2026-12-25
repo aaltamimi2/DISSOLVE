@@ -594,158 +594,16 @@ def cache_payload() -> dict[str, Any]:
     return json.loads(gzip.decompress(raw))
 
 
-def _lca_factor_attribution_summary(
-    payload: dict[str, Any],
-) -> dict[str, int]:
-    """Validate method/citation coverage for every governed factor entry."""
-
-    attribution = payload.get("method_citation_attribution")
-    if not isinstance(attribution, dict) or attribution.get("schema") != (
-        "dissolve.tea-lca-method-citation-attribution.v1"
-    ):
-        raise RuntimeError("TEA LCA method/citation attribution is absent")
-    unknown = attribution.get("unknown_token")
-    if unknown != "UNKNOWN":
-        raise RuntimeError("TEA LCA attribution UNKNOWN token is not governed")
-
-    required_fields = {
-        "attribution_status",
-        "lcia_method_or_package",
-        "version_or_year",
-        "geography",
-        "citation",
-        "source_evidence",
-        "generator_description",
-        "finding",
-    }
-    declared_fields = attribution.get("required_fields")
-    if not isinstance(declared_fields, list) or (
-        len(declared_fields) != len(required_fields)
-        or set(declared_fields) != required_fields
-    ):
-        raise RuntimeError("TEA LCA attribution fields are not governed")
-
-    shared = payload.get("shared")
-    shared_attribution = attribution.get("shared_entries")
-    if not isinstance(shared, dict) or not isinstance(
-        shared_attribution, dict
-    ) or set(shared_attribution) != set(shared):
-        raise RuntimeError(
-            "Every shared TEA LCA factor entry must have attribution"
-        )
-
-    solvents = payload.get("solvents")
-    tier_attribution = attribution.get("solvent_source_tiers")
-    if not isinstance(solvents, dict) or not isinstance(
-        tier_attribution, dict
-    ):
-        raise RuntimeError("TEA LCA solvent attribution is absent")
-    solvent_tiers: dict[str, str] = {}
-    for solvent, row in solvents.items():
-        if not isinstance(row, list) or len(row) < 2 or not isinstance(
-            row[1], str
-        ) or not row[1].strip():
-            raise RuntimeError(
-                f"TEA LCA solvent source tier is malformed: {solvent}"
-            )
-        solvent_tiers[str(solvent)] = row[1]
-    if set(tier_attribution) != set(solvent_tiers.values()):
-        raise RuntimeError(
-            "Every TEA LCA solvent source tier must have attribution"
-        )
-
-    known_source_hashes = {
-        value
-        for key, value in (payload.get("provenance") or {}).items()
-        if str(key).endswith("_sha256")
-        and isinstance(value, str)
-        and re.fullmatch(r"[0-9a-f]{64}", value)
-    }
-    entries = [
-        (f"shared.{name}", record)
-        for name, record in shared_attribution.items()
-    ] + [
-        (f"solvents.{name}", tier_attribution[tier])
-        for name, tier in solvent_tiers.items()
-    ]
-    status_counts = {
-        "documented": 0,
-        "generator_method_and_citation_unrecorded": 0,
-    }
-    scientific_fields = (
-        "lcia_method_or_package",
-        "version_or_year",
-        "geography",
-        "citation",
-    )
-    for label, record in entries:
-        if not isinstance(record, dict) or not required_fields.issubset(record):
-            raise RuntimeError(f"TEA LCA attribution is incomplete: {label}")
-        status = record.get("attribution_status")
-        if status not in status_counts:
-            raise RuntimeError(f"TEA LCA attribution status is invalid: {label}")
-        for field in (*scientific_fields, "generator_description", "finding"):
-            value = record.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise RuntimeError(
-                    f"TEA LCA attribution {field} is absent: {label}"
-                )
-        if status == "documented":
-            if any(record[field] == unknown for field in scientific_fields):
-                raise RuntimeError(
-                    f"Documented TEA LCA attribution contains UNKNOWN: {label}"
-                )
-        elif any(record[field] != unknown for field in scientific_fields):
-            raise RuntimeError(
-                "Unrecorded TEA LCA attribution must use explicit UNKNOWN: "
-                + label
-            )
-        evidence = record.get("source_evidence")
-        if not isinstance(evidence, list) or not evidence:
-            raise RuntimeError(f"TEA LCA source evidence is absent: {label}")
-        for index, source in enumerate(evidence):
-            source_label = f"{label}.source_evidence[{index}]"
-            if not isinstance(source, dict) or any(
-                not isinstance(source.get(field), str)
-                or not source[field].strip()
-                for field in ("source_file", "source_sha256", "source_location")
-            ):
-                raise RuntimeError(
-                    f"TEA LCA source evidence is malformed: {source_label}"
-                )
-            if source["source_sha256"] not in known_source_hashes:
-                raise RuntimeError(
-                    f"TEA LCA source hash is not governed: {source_label}"
-                )
-        status_counts[status] += 1
-    return {
-        "entry_count": len(entries),
-        "indicator_factor_count": len(entries) * len(
-            payload.get("metric_order") or []
-        ),
-        "documented_entry_count": status_counts["documented"],
-        "generator_method_and_citation_unrecorded_entry_count": (
-            status_counts["generator_method_and_citation_unrecorded"]
-        ),
-    }
-
-
 @lru_cache(maxsize=1)
 def lca_factor_payload() -> dict[str, Any]:
-    """Load the governed cache-generator factor table by content digest."""
+    """Load the governed cache-generator factor table by content digest (the tests check what the pinned file says)."""
     raw = _LCA_FACTORS_ASSET.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if digest != _LCA_FACTORS_ASSET_SHA256:
         raise RuntimeError(
             f"TEA LCA characterization-factor checksum mismatch: {digest}"
         )
-    payload = json.loads(raw)
-    if payload.get("schema") != (
-        "dissolve.tea-lca-characterization-factors.v1"
-    ):
-        raise RuntimeError("Unsupported TEA LCA characterization-factor schema")
-    _lca_factor_attribution_summary(payload)
-    return payload
+    return json.loads(raw)
 
 
 def _validated_lca_cfs(value: Any) -> dict[str, float]:
@@ -806,54 +664,8 @@ def _default_live_lca_cfs(config: dict[str, Any]) -> dict[str, float]:
     return result
 
 
-def _declared_lca_factor_bases() -> dict[str, str]:
-    """Translate governed source declarations into BioSTEAM call bases.
-
-    The strings in the factor asset are deliberately load-bearing. A changed
-    declaration must fail here rather than being fed through a call whose
-    default basis happens to look compatible.
-    """
-    payload = lca_factor_payload()
-    shared = payload["shared"]
-    declarations = {
-        "natural_gas": shared["natural_gas"]["basis"],
-        "water": shared["water"]["basis"],
-        "solvent_transport": shared["solvent_transport_offset"]["basis"],
-        "electricity": shared["grid_electricity"]["basis"],
-    }
-    expected = {
-        "natural_gas": "per kg natural-gas feed",
-        "water": "per kg purchased makeup-water feed",
-        "solvent_transport": "per kg solvent feed",
-        "electricity": "per MJ purchased electricity",
-    }
-    mismatches = {
-        key: {"expected": expected[key], "declared": declarations[key]}
-        for key in expected
-        if declarations[key] != expected[key]
-    }
-    solvent_fields = list(payload.get("solvent_entry_fields") or [])
-    expected_solvent_fields = [
-        "generator_identity", "source_tier",
-        "gwp_per_kg_solvent", "htc_per_kg_solvent",
-        "htnc_per_kg_solvent", "etox_per_kg_solvent",
-    ]
-    if solvent_fields != expected_solvent_fields:
-        mismatches["solvent"] = {
-            "expected": expected_solvent_fields,
-            "declared": solvent_fields,
-        }
-    if mismatches:
-        raise RuntimeError(
-            "TEA LCA factor basis is not admitted for application: "
-            + json.dumps(mismatches, sort_keys=True, separators=(",", ":"))
-        )
-    return {
-        "natural_gas": "kg",
-        "water": "kg",
-        "solvent": "kg",
-        "electricity": "MJ",
-    }
+# The BioSTEAM call basis of each factor group, as the factor file declares it (a test holds the two together).
+_LCA_FACTOR_BASES = {"natural_gas": "kg", "water": "kg", "solvent": "kg", "electricity": "MJ"}
 
 
 def _governed_live_lca_application(
@@ -870,7 +682,6 @@ def _governed_live_lca_application(
     process inventory counterpart and can be restored without either conflict.
     """
     recorded = _default_live_lca_cfs(config)
-    bases = _declared_lca_factor_bases()
     energy_case = str(config.get("energy_case") or "C1").upper()
     metric_fields = {
         "gwp_kg_co2e_per_kg": "GWP",
@@ -931,7 +742,7 @@ def _governed_live_lca_application(
         "metric_factor_sources": metric_sources,
         "factor_application_notes": notes,
     }
-    return applied, bases, offsets, provenance
+    return applied, dict(_LCA_FACTOR_BASES), offsets, provenance
 
 
 def _records() -> list[dict[str, Any]]:
