@@ -27,7 +27,7 @@ from typing import (
 from dissolve.answer_text import _complete_tables, _plain_math
 from dissolve.contracts import parse_tool_result
 from dissolve.prompt import SYSTEM_PROMPT
-from dissolve.providers import _LENGTH_REASONS, MissingProviderKey, complete
+from dissolve.providers import _LENGTH_REASONS, MissingProviderKey, _rate_limit_wait_s, complete
 from dissolve.session import (
     CompactionBudgetError,
     append_reported,
@@ -773,9 +773,10 @@ def _strict_verifier(turn: _TurnModel) -> Callable[[str], str]:
 def _provider_error_text(error: Exception) -> str:
     if isinstance(error, MissingProviderKey):
         return str(error)
-    if type(error).__name__ == "RateLimitError":  # still limited after complete() waited: say so plainly
-        return ("The model is busy right now: its provider's per-minute request limit for this site "
-                "stayed used up for over two minutes. Please try again in a minute.")
+    if type(error).__name__ == "RateLimitError":  # still limited after every retry: say so plainly
+        wait = _rate_limit_wait_s(error)
+        return ("The model is busy right now: its provider's request limit is used up, and trying again did not help. "
+                f"Please ask again in {f'about {wait / 60:.0f} minutes' if wait > 90 else 'a minute'}.")
     return f"provider error: {type(error).__name__}: {error}"
 
 

@@ -105,9 +105,11 @@ def _rate_limit_wait_s(error: Exception) -> float:
     """Seconds until a rate-limited provider takes requests again. OpenRouter names the reset in the error body
     (metadata.headers.X-RateLimit-Reset, epoch milliseconds) and may send it as a header; Retry-After is the standard
     form. A little jitter keeps turns that waited for the same reset from all sending at once."""
-    body = getattr(error, "body", None)
-    body = body.get("error", body) if isinstance(body, dict) else {}
-    named = {**(((body or {}).get("metadata") or {}).get("headers") or {}),
+    named = getattr(error, "body", None)
+    named = named.get("error", named) if isinstance(named, dict) else None
+    for key in ("metadata", "headers"):
+        named = named.get(key) if isinstance(named, dict) else None
+    named = {**(named if isinstance(named, dict) else {}),
              **dict(getattr(getattr(error, "response", None), "headers", None) or {})}
     named = {str(key).casefold(): value for key, value in named.items()}
     jitter = random.uniform(0.2, 1.5)

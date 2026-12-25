@@ -7425,19 +7425,29 @@ def test_a_rate_limited_request_waits_for_the_providers_reset(monkeypatch):
     assert len(slept) == 1 and 6 <= slept[0] <= 9  # the named reset, plus under two seconds of jitter
 
 
-def test_a_turn_that_stays_rate_limited_says_so_plainly(monkeypatch):
-    """When the limit outlasts the wait, the person reads that the model is busy, not the provider's raw error."""
+@pytest.mark.parametrize("headers, body, when", [
+    ({}, {"code": 429}, "a minute"),
+    ({}, {"error": "slow down"}, "a minute"),
+    ({"Retry-After": "40"}, None, "a minute"),
+    ({"Retry-After": "3600"}, None, "about 60 minutes"),
+])
+def test_a_turn_that_stays_rate_limited_says_so_plainly(tmp_path, monkeypatch, headers, body, when):
+    """The person reads that the model is busy and when to ask again, not the provider's raw error, nor that it waited
+    for longer than it did: a reset further off than the wait ends the turn at once."""
     import httpx
     import openai
 
     def limited(*args, **kwargs):
-        raise openai.RateLimitError("Rate limit exceeded: new-account-rpm", body={"code": 429},
-                                    response=httpx.Response(429, request=httpx.Request("POST", "https://openrouter.ai")))
+        raise openai.RateLimitError("Rate limit exceeded: new-account-rpm", body=body, response=httpx.Response(
+            429, headers=headers, request=httpx.Request("POST", "https://openrouter.ai")))
 
     monkeypatch.setattr(agent, "complete", limited)
-    result = run_turn("Which solvents dissolve PS?", session=new_session(), model="openai:google/gemini-3.8-flash")
-    assert result.status == "provider_error"
-    assert result.answer.startswith("The model is busy right now") and "RateLimitError" not in result.answer
+    app, buf = _app(tmp_path, monkeypatch)
+    result = app.ask("Which solvents dissolve PS?")
+    assert (result.status, result.answer) == ("provider_error", (
+        "The model is busy right now: its provider's request limit is used up, and trying again did not help. "
+        f"Please ask again in {when}."))
+    assert "Model provider error" in buf.getvalue() and "Session budget" not in buf.getvalue()
 
 
 def test_a_rate_limit_that_outlasts_the_wait_still_fails(monkeypatch):

@@ -455,7 +455,8 @@ class CliApp:
         stopped = result.status in {"provider_error", "compaction_error"} or (
             result.status == "round_cap" and not result.answer.startswith("_Tool limit reached"))
         if stopped:  # an answer written at the tool-round limit reads as an answer, its first line saying so
-            self.console.print(Panel(escape(result.answer), title="Session budget stopped", style="yellow"))
+            title = "Model provider error" if result.status == "provider_error" else "Session budget stopped"
+            self.console.print(Panel(escape(result.answer), title=title, style="yellow"))
         else:
             self.console.print(Markdown(result.answer))
         self.console.print(
