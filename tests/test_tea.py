@@ -34,7 +34,7 @@ from dissolve import (
 from dissolve import tea_polymer_parameters as params
 from dissolve.agent import CONSUMERS, dispatch, tool_schemas
 from dissolve.cli import EXPECTED_REGISTRY_NAMES, CliApp, doctor_report
-from dissolve.contracts import parse_tool_result
+from dissolve.contracts import parse_tool_result, tool_success
 from dissolve.session import (
     bind_tool_session,
     handle_rows,
@@ -4138,6 +4138,42 @@ def test_a_stored_result_serves_once_live_tea_works(monkeypatch):
     stored = tea._run(record["config"], "auto", 60)
     assert (stored["success"], stored["engine_mode"], stored["cache_match_status"]) == (True, "cache", "exact")
     assert stored["tea"]["msp_usd_per_kg"] == pytest.approx(record["result"]["tea"]["msp_usd_per_kg"])
+
+
+def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
+    """Every tool call checks again; a check that failed is not kept; no caller can change the kept answer."""
+    checks, state = [], {"available": True, "live_provenance": {"status": "verified"}}
+
+    def status():
+        checks.append(state["available"])
+        return copy.deepcopy(state) if state["available"] else {"available": False, "reason": "gone", "detail": "gone"}
+
+    @tea._requires_live_tea
+    def three_plants():
+        for _ in range(3):
+            tea._checked_live_status()["live_provenance"]["status"] = "changed by a caller"
+        return tool_success("three_plants", blocked=tea._live_tea_blocker(), status=tea._checked_live_status())
+
+    monkeypatch.setattr(tea, "_live_tea_blocker", _LIVE_TEA_BLOCKER)
+    monkeypatch.setattr(tea, "live_engine_status", status)
+    for calls in (1, 2):
+        answer = _data(three_plants())
+        assert (answer["blocked"], answer["status"]) == (None, state)
+        assert checks == [True] * calls
+    with tea.one_live_check():
+        three_plants()
+        three_plants()
+        assert len(checks) == 3
+    state["available"] = False
+    assert _data(three_plants())["error_code"] == "live_tea_unavailable"
+    with tea.one_live_check():
+        assert [tea._checked_live_status()["available"] for _ in range(2)] == [False, False]
+        state["available"] = True
+        assert tea._live_tea_blocker() is None
+    assert checks[3:] == [False] * 3 + [True]
+    tea._checked_live_status()
+    tea._checked_live_status()
+    assert len(checks) == 9  # outside a tool call nothing is kept
 
 
 def test_cache_is_not_an_engine_mode(monkeypatch):

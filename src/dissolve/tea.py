@@ -16,13 +16,14 @@ import statistics
 import subprocess
 import sys
 import textwrap
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Optional, Sequence
 
 from . import tea_polymer_parameters, tea_sweep_store, tea_worker
 from . import thermodynamics as thermo
@@ -4466,7 +4467,7 @@ def _launch_live_worker(
 
 
 def _live(config: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
-    status = live_engine_status()
+    status = _checked_live_status()
     if not status["available"]:
         return {
             "success": False,
@@ -4575,16 +4576,42 @@ def _live(config: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
 
 
 _ENGINE_MODES = ("auto", "live")
-_LIVE_VERIFIED: ContextVar[bool] = ContextVar("live_tea_verified", default=False)
+#: Where the running tool call keeps the live engine's status once it was found working; None outside a tool call.
+_LIVE_CHECK: ContextVar[dict[str, Any] | None] = ContextVar("live_tea_check", default=None)
+
+
+@contextmanager
+def one_live_check() -> Iterator[None]:
+    """Within the block, or the function it decorates, a live engine found working is not checked again.
+
+    The check hashes the process model and starts the worker's interpreter, and one tool call can ask about dozens of
+    plants. Every tool call checks anew, and each simulation still verifies the sources and versions it runs on."""
+    if _LIVE_CHECK.get() is not None:
+        yield
+        return
+    token = _LIVE_CHECK.set({})
+    try:
+        yield
+    finally:
+        _LIVE_CHECK.reset(token)
+
+
+def _checked_live_status() -> dict[str, Any]:
+    """live_engine_status(), or what it said earlier in this tool call if the engine worked then."""
+    held = _LIVE_CHECK.get()
+    if held:
+        return copy.deepcopy(held)
+    status = live_engine_status()
+    if held is not None and status.get("available"):
+        held.update(copy.deepcopy(status))
+    return status
 
 
 def _live_tea_blocker() -> dict[str, Any] | None:
     """Why TEA cannot answer now, or None. Every TEA answer needs a working live engine: a stored
     result is the memo of that engine (its process model is hash-pinned to the one that made the
     cache), never a stand-in for it."""
-    if _LIVE_VERIFIED.get():
-        return None
-    status = live_engine_status()
+    status = _checked_live_status()
     if status.get("available"):
         return None
     return {
@@ -4604,6 +4631,7 @@ def _live_tea_blocker() -> dict[str, Any] | None:
 def _requires_live_tea(function: Callable[..., str]) -> Callable[..., str]:
     """TEA entry points refuse unless live TEA works, then run with that check done once."""
     @functools.wraps(function)
+    @one_live_check()
     def guarded(*args: Any, **kwargs: Any) -> str:
         blocker = _live_tea_blocker()
         if blocker is not None:
@@ -4611,11 +4639,7 @@ def _requires_live_tea(function: Callable[..., str]) -> Callable[..., str]:
                 function.__name__, blocker["error"], error_code="live_tea_unavailable",
                 live_tea_reason=blocker["live_tea_reason"], remediation=blocker["remediation"],
             )
-        token = _LIVE_VERIFIED.set(True)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _LIVE_VERIFIED.reset(token)
+        return function(*args, **kwargs)
     return guarded
 
 

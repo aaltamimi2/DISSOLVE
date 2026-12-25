@@ -117,6 +117,7 @@ def _sensitivity_row(name: str, label: str, unit: str, group: str, base_value: f
             "high_value": high, "metrics": metrics, "failed_runs": errors}
 
 
+@tea.one_live_check()
 def tea_tornado(
     polymer: str,
     solvent: str,

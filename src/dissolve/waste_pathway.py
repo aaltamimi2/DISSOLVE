@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from . import thermodynamics, waste_pathway_data as data_layer, waste_pathway_milp as milp, waste_pathway_plot as plotting
+from . import tea, thermodynamics, waste_pathway_data as data_layer, waste_pathway_milp as milp
+from . import waste_pathway_plot as plotting
 from .figure_support import (  # noqa: F401
     FIGURES_OFF_NOTE, RESULTS_DIR_ENV, _matplotlib_here, _open_file, _python_with_matplotlib, _results_dir, figures_switched_off,
 )
@@ -317,6 +318,7 @@ def _pending_payload(table: data_layer.StageTable) -> list[dict[str, Any]]:
     return items
 
 
+@tea.one_live_check()
 def optimize_waste_pathway(
     feed_mass_fractions: dict[str, float],
     feed_tonnes_per_year: float,
