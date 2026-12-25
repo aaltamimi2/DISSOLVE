@@ -763,6 +763,7 @@ def screen_route_solvent_substitutions(
             if (
                 thermo.resolve_solvent(solvent) == worst["solvent_data_key"]
                 or float(candidate.get("selectivity_pct") or -math.inf) < minimum_selectivity
+                or (max_retained_pct is not None and candidate["max_off_target_solubility_pct"] > max_retained_pct)
             ):
                 continue
             safety = _decision_safety(_row(build_safety_profile(

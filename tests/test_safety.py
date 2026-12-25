@@ -2062,3 +2062,16 @@ def test_a_substitution_keeps_the_planner_s_retained_polymer_limit():
         assert any(c["max_off_target_solubility_pct"] > 3.0 for c in loose["candidate_substitutions"])
     bad = parse_tool_result(green_screens.screen_route_solvent_substitutions(max_retained_pct=-1, **query))["data"]
     assert bad["error_code"] == "invalid_max_retained_pct"
+
+
+@pytest.mark.parametrize("metric", ["g_score", "chem21"])
+def test_a_substitution_leaves_out_every_solvent_past_the_retained_limit(metric):
+    # Fewer than 12 solvents keep LDPE at or below the limit beside HDPE, so the shortlist also holds some that do not.
+    query = dict(feed_polymers=["HDPE", "LDPE"], metric=metric, include_pubchem=False,
+                 route_steps=[{"dissolved_polymer": "HDPE", "solvent": "octane", "temperature_c": 110}])
+    data = parse_tool_result(green_screens.screen_route_solvent_substitutions(**query))["data"]
+    assert data["candidate_substitutions"] == [] and data["recommended_substitution"] is None
+    assert data["route_update_status"] == "unchanged"
+    loose = parse_tool_result(green_screens.screen_route_solvent_substitutions(max_retained_pct=20, **query))["data"]
+    assert loose["candidate_substitutions"]
+    assert all(row["max_off_target_solubility_pct"] <= 20 for row in loose["candidate_substitutions"])
