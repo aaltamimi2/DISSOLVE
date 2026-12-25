@@ -921,8 +921,8 @@ def test_a_precipitation_crossing_is_a_grid_node_with_its_bracket():
     """LDPE in toluene passes 1 wt% between the 60 and 65 °C nodes. The tool published 61.16 °C, an interpolation the
     grid cannot back, and the solubility states at that temperature then came back empty (review finding A04-R1).
     The crossing is now the first node below the threshold on cooling, with its bracket."""
-    from dissolve import separation
-    crossing = separation._threshold_crossing("LDPE", "toluene", 60.0, 100.0, 1.0)
+    from dissolve import precipitation_order
+    crossing = precipitation_order._threshold_crossing("LDPE", "toluene", 60.0, 100.0, 1.0)
     assert crossing == {"temperature_c": 60.0, "bracket_c": [60.0, 65.0], "status": "crossing_within_screen",
                         "method": thermo.GRID_EXACT}
     assert thermo.get_solubility_result("LDPE", "toluene", 60.0)["available"] is True
