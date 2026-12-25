@@ -1868,3 +1868,39 @@ def _nonnull(prop):
 
 def _enum(prop):
     return [x for x in prop.get("enum") or [] if x is not None]
+
+
+# --- what the ranking refuses when a file it needs is not there ---
+
+def test_a_campaign_file_that_cannot_be_read_is_named(monkeypatch, tmp_path):
+    def answer(registry: Path) -> dict:
+        monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+        return _data(tea.rank_landscape(source="process_rows", campaign_fingerprint=_CANONICAL))
+
+    torn = tmp_path / "torn.json"
+    torn.write_text("{", encoding="utf-8")
+    for registry in (torn, tmp_path / "no-such-registry.json"):
+        payload = answer(registry)
+        assert (payload["success"], payload["error_code"]) == (False, "campaign_registry_unreadable")
+    unlisted = {**_sealed_entry(), "manifest_path": str(tmp_path / "no-such-manifest.json")}
+    payload = answer(_write_registry(tmp_path, {_CANONICAL: unlisted}))
+    assert (payload["success"], payload["error_code"]) == (False, "campaign_manifest_unreadable")
+    torn_entry = {"manifest_path": str(torn), "manifest_sha256": hashlib.sha256(torn.read_bytes()).hexdigest()}
+    payload = answer(_write_registry(tmp_path, {_CANONICAL: torn_entry}))
+    assert (payload["success"], payload["error_code"]) == (False, "campaign_manifest_unreadable")
+
+
+def test_routes_are_ranked_only_from_a_plan():
+    session = new_session()
+    with bind_tool_session(session):
+        handle = store_handle(session, tool="evaluate_process", source_basis="tea_cache_exact",
+                              data={"success": True, "comparison_rows": [{"label": "a plant, not a route"}]})
+        payload = _data(tea.rank_landscape(source="planner_routes", handle=handle, operation="sort", objective=KEY))
+    assert (payload["success"], payload["error_code"]) == (False, "not_plan_handle")
+
+
+def test_a_missing_density_table_is_named(monkeypatch, tmp_path):
+    monkeypatch.setenv("DISSOLVE_DENSITY_TABLE", str(tmp_path / "no-such-table.duckdb"))
+    with pytest.raises(tea.DensityTableRefuse) as refused:
+        tea._density_table()
+    assert refused.value.error_code == "density_table_missing"

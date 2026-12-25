@@ -6852,6 +6852,7 @@ def test_package_disagreement_flips_the_same_config_to_provisional(
     preview = tea.sheet_standing_preview(_pe_toluene_sheet())
     assert preview["passed_plastics_root"] is True
     assert preview["badge"] == "provisional"
+    assert preview["reason"] == "provisional_process"
     assert preview["can_cite_as_validated_process"] is False
     assert "rho_kg_m3" in preview["provisional_parameters"]
 
@@ -8195,3 +8196,175 @@ def _nonnull(prop):
 
 def _enum(prop):
     return [x for x in prop.get("enum") or [] if x is not None]
+
+
+# --- what every refusal says: the call and its error code ---
+
+def _route_answer(route=None, composition=None, step=None, **args) -> dict:
+    """Route mode on the one-step LDPE route of a stored plant, with the route, its feed or the arguments changed."""
+    feed, stored = _one_step_route_from_record(_record_by_label("ldpe-route-c1"))
+    stored["steps"][0].update(step or {})
+    session = new_session()
+    with bind_tool_session(session):
+        handle = _store_planner_route_handle(
+            session, feed if composition is None else composition, {**stored, **(route or {})})
+        return _data(tea.evaluate_process(mode="route", handle=handle, **args))
+
+
+_OTHER_FEED = {"feed_polymers": ["PET"]}  # not the polymers of the stored route
+_BY_VALUE = {"requested_product_count": 1, "product_selection_basis": "highest_value"}
+
+
+@pytest.mark.parametrize("code, args", [
+    ("invalid_requested_metrics", {"requested_metrics": ["colour"]}),
+    ("missing_route_variant_basis", {"compare_route_variants": True}),
+    ("incomplete_stored_route", {"route": {"complete": False}}),
+    ("missing_feed_composition", {"composition": {}}),
+    ("invalid_route_stage", {"step": {"temperature_c": "hot"}}),
+    ("conflicting_capacity_basis", {"processing_capacity_mt_per_yr": 8000, "product_capacity_mt_per_yr": 5000}),
+    ("invalid_route_basis", {"processing_capacity_mt_per_yr": -1}),
+    ("invalid_route_basis", {"product_capacity_mt_per_yr": -1}),
+    ("product_capacity_requires_recovery_basis", {"product_capacity_mt_per_yr": 5000}),
+    ("invalid_product_selection_basis", {"requested_product_count": 1}),
+    ("invalid_product_selection_basis", {**_BY_VALUE, "requested_product_count": 3}),
+    ("invalid_route_basis", {**_BY_VALUE, "processing_capacity_mt_per_yr": -1}),
+    ("uncostable_product_portfolio", _BY_VALUE),
+    ("invalid_scale_comparison", {"comparison_capacities_mt_per_yr": 16000}),
+    ("invalid_scale_comparison", {"comparison_capacities_mt_per_yr": ["twice"]}),
+    ("invalid_scale_comparison", {"processing_capacity_mt_per_yr": 8000, "comparison_capacities_mt_per_yr": [8000]}),
+    ("route_scale_failed", {"processing_capacity_mt_per_yr": 9000, "comparison_capacities_mt_per_yr": [18000]}),
+    ("uncostable_initial_feed_basis", _OTHER_FEED),
+    ("conflicting_capacity_basis",
+     {**_OTHER_FEED, "processing_capacity_mt_per_yr": 8000, "product_capacity_mt_per_yr": 5000}),
+    ("invalid_route_basis", {**_OTHER_FEED, "processing_capacity_mt_per_yr": -1}),
+    ("invalid_route_basis", {**_OTHER_FEED, "comparison_capacities_mt_per_yr": [16000]}),
+    ("uncostable_feed_scale_basis",
+     {**_OTHER_FEED, "processing_capacity_mt_per_yr": 8000, "comparison_capacities_mt_per_yr": [16000]}),
+])
+def test_a_route_that_cannot_be_costed_says_why(tea_engine, code, args):
+    payload = _route_answer(**args)
+    assert (payload["success"], payload["error_code"]) == (False, code)
+    assert tea_engine.sent == []
+
+
+@pytest.mark.parametrize("code, mode, args", [
+    ("unsupported_metric", "sensitivity", {"metric": "profit"}),
+    ("invalid_analysis_mode", "sensitivity", {"analysis_mode": "forecast"}),
+    ("invalid_sensitivity_basis", "sensitivity", {"values": ["cheap"]}),
+    ("too_many_sensitivity_values", "sensitivity", {"values": [5.0 + i for i in range(20)]}),
+    ("invalid_admitted_record_metrics", "lookup", {"requested_metrics": ["colour"]}),
+    ("invalid_admitted_energy_case", "lookup", {"energy_cases": ["C9"]}),
+    ("unknown_admitted_sensitivity_label", "lookup", {"sensitivity_labels": ["colour"]}),
+    ("unknown_sensitivity_level_selector", "lookup", {"sensitivity_level_selector": "sideways"}),
+    ("ambiguous_polymer", "evaluate", {"target_polymer": "nylon"}),
+    ("unknown_solvent", "evaluate", {"solvent": "unobtainium"}),
+])
+def test_a_question_that_cannot_be_answered_says_why(tea_engine, code, mode, args):
+    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
+    call = {
+        "sensitivity": lambda: {"process_config": plant, "parameter": "solvent_price", **args},
+        "lookup": lambda: {"lookup_filter": {"target_polymer": "LDPE", **args}},
+        "evaluate": lambda: {"process_config": {**plant, **args}},
+    }[mode]()
+    payload = _data(tea.evaluate_process(mode=mode, **call))
+    assert (payload["success"], payload["error_code"]) == (False, code)
+    assert tea_engine.sent == []
+
+
+def _break_versions(engine, monkeypatch):
+    engine.versions = {**engine.versions, "biosteam": "0.0.1"}
+
+
+def _break_probe(engine, monkeypatch):
+    engine.versions = "not a list of versions"
+
+
+def _break_interpreter(engine, monkeypatch):
+    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(engine.plastics / "no-such-python"))
+
+
+def _break_cited_source(engine, monkeypatch):
+    (engine.plastics / "plastics" / "strap" / "dissolution_steps.py").unlink()
+
+
+def _break_model_pin(engine, monkeypatch):
+    monkeypatch.setitem(tea.cache_payload()["generator"], "process_model_sha256", None)
+
+
+@pytest.mark.parametrize("reason, break_it", [
+    ("runtime_version_mismatch", _break_versions),
+    ("worker_environment_probe_failed", _break_probe),
+    ("worker_interpreter_missing", _break_interpreter),
+    ("cited_package_source_missing", _break_cited_source),
+    ("cache_provenance_missing", _break_model_pin),
+])
+def test_an_engine_that_is_not_ready_says_why_and_serves_nothing(monkeypatch, tea_engine, reason, break_it):
+    break_it(tea_engine, monkeypatch)
+    payload = _data(tea.evaluate_process(
+        mode="evaluate", process_config=_public_from_record(_record_by_label("ldpe-route-c1"))))
+    assert (payload["error_code"], payload["live_tea_reason"]) == ("live_tea_unavailable", reason)
+    assert "comparison_rows" not in payload
+    assert tea_engine.sent == []
+
+
+def _interpreter_gone(config, timeout):
+    raise FileNotFoundError("the interpreter was removed")
+
+
+def _another_worker_answered(config, timeout):
+    return {"success": True, "tea": {"msp_usd_per_kg": 1.0, "tci_usd": 1.0, "aoc_usd_per_yr": 1.0},
+            "live_provenance": {"worker_source_path": "/elsewhere/tea_worker.py", "worker_source_sha256": "0" * 64}}
+
+
+@pytest.mark.parametrize("error_type, run", [
+    ("worker_interpreter_unavailable", _interpreter_gone),
+    ("worker_source_mismatch", _another_worker_answered),
+])
+def test_a_live_run_that_cannot_be_trusted_is_a_failure_not_a_result(tea_engine, error_type, run):
+    tea_engine.run = run
+    payload = _data(_start_a_live_run("evaluate"))
+    assert (payload["success"], payload["error_code"]) == (False, "no_simulation_result")
+    assert [row["error_type"] for row in payload["failures"]] == [error_type]
+
+
+def test_a_screening_estimate_needs_a_stored_plant_of_that_polymer(tea_engine):
+    """Only LDPE and EVOH plants are stored, so a failed PS stage has nothing to be estimated from."""
+    tea_engine.run = _no_result()
+    payload = _route_answer(
+        route={"steps": [{"dissolved_polymer": "PS", "solvent": "Toluene", "temperature_c": 100.0}]},
+        composition={"PS": 0.5, "PP": 0.5}, processing_capacity_mt_per_yr=8000,
+        allow_screening_estimate=True, confirm_live_tea=True,
+    )
+    assert payload["error_code"] == "uncostable_route_stage"
+    assert payload["failed_stage"]["error_type"] == "surrogate_unavailable"
+
+
+def test_the_worker_names_an_edit_it_could_not_make_and_emits_no_number(monkeypatch):
+    class Outline:
+        IDs = ("PET",)  # its oligomer is missing, and the worker adds the missing oligomer of PET
+
+        def __contains__(self, name):
+            return name in self.IDs
+
+        def append(self, chemical):
+            raise RuntimeError("the outline is closed")
+
+    package = SimpleNamespace(STRAP_chemicals_outline=Outline(), BaselineSTRAPProcess=object)
+    real_import = tea_worker.importlib.import_module
+    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH")
+    monkeypatch.setattr(tea_worker.sys, "version_info", (3, 12, 13))
+    monkeypatch.setattr(tea_worker.importlib, "import_module",
+                        lambda name, *more: package if name == "plastics.strap" else real_import(name, *more))
+    monkeypatch.setattr(tea_worker, "_verify_loaded_live_provenance", lambda expected: ({}, None, None))
+    result = tea_worker.run({"target_plastic": "PET"})
+    assert (result["success"], result["error_type"]) == (False, "oligomer_injection_failed")
+
+    def refuse(*args, **kwargs):
+        raise tea_worker._FlowsheetEditError("T1 and U1 are still connected")
+
+    Outline.IDs = ("PET", "PEToligomer")
+    monkeypatch.setattr(tea_worker, "_patch_process", lambda process_class: process_class)
+    monkeypatch.setattr(tea_worker, "_create_and_simulate_process", refuse)
+    result = tea_worker.run({"target_plastic": "PET"})
+    assert (result["success"], result["error_type"]) == (False, "flowsheet_edit_failed")
+    assert "T1 and U1 are still connected" in result["error"] and "tea" not in result
