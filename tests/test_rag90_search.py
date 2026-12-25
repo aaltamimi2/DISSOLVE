@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,6 +13,7 @@ from dissolve import rag90_search, research
 from dissolve.contracts import parse_tool_result
 
 FIXTURE = Path(__file__).with_name("fixtures") / "rag90_known_answer.v1.json"
+STORED_VECTOR_FIXTURE = FIXTURE.with_name("rag90_stored_vector_answer.v1.json")
 PAPER = "a" * 64
 
 
@@ -107,15 +111,63 @@ def test_the_package_reproduces_the_frozen_candidates_lists(design, fixture):
                 case["query"], budget)
 
 
+class _StoredVectors:
+    """Stands in for the query encoder, which few machines have: a query gets the stored vector of the passage whose
+    words match it best."""
+
+    def __init__(self, searcher):
+        self.searcher = searcher
+
+    def encode_query(self, query: str) -> list[float]:
+        scores = self.searcher.sparse_scores(query)
+        return self.searcher.vectors[scores.index(max(scores))].tolist()
+
+
+def _stored_vector_lists() -> dict:
+    """Both designs' lists for the known-answer questions, with stored vectors for the queries. Run in a process of its
+    own: the frozen code changes the environment, sys.path and sys.modules."""
+    import huggingface_hub
+    sys.modules["onnxruntime"] = types.SimpleNamespace(InferenceSession=None)
+    huggingface_hub.hf_hub_download = lambda *args, **kwargs: "no-tokenizer"
+    os.environ["DISSOLVE_BGE_ONNX_INT8"] = "no-encoder"
+    lists = {}
+    for design in rag90_search.DESIGNS:
+        module = rag90_search._module(design)
+        ensemble = module._ensemble() if design == "rag90-final-v1" else module
+        for arm in ensemble._rankers().values():
+            frozen = arm.Searcher.__init__.__globals__
+            tokenizer = json.loads((Path(arm.__file__).parent / "index" / "meta.json").read_text(encoding="utf-8"))
+            frozen["sha256_file"] = lambda path, real=frozen["sha256_file"], wanted=tokenizer["tokenizer_sha256"]: (
+                wanted if path.name == "no-tokenizer" else real(path))
+            arm._engine().encoder = _StoredVectors(arm._engine())
+        known = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        lists[design] = [[rag90_search.search(case["query"], budget, design=design) for budget in known["budgets"]]
+                         for case in known["cases"]]
+    return lists
+
+
+def test_the_ranking_is_unchanged_with_stored_vectors_for_the_queries():
+    """The known answers above need the pinned encoder; this check of the same questions runs everywhere."""
+    done = subprocess.run([sys.executable, __file__], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == json.loads(STORED_VECTOR_FIXTURE.read_text(encoding="utf-8"))["lists"]
+
+
 def test_rankers_asking_for_the_same_encoder_file_share_one_session(monkeypatch):
-    onnxruntime = pytest.importorskip("onnxruntime")
+    try:
+        import onnxruntime
+    except ImportError:
+        onnxruntime = types.SimpleNamespace(SessionOptions=lambda: types.SimpleNamespace(
+            intra_op_num_threads=0, inter_op_num_threads=0))
+        monkeypatch.setitem(sys.modules, "onnxruntime", onnxruntime)
     opened = []
 
     class Session:
         def __init__(self, path, options=None, providers=None, **kwargs):
             opened.append((path, kwargs))
 
-    monkeypatch.setattr(onnxruntime, "InferenceSession", Session)
+    monkeypatch.setattr(onnxruntime, "InferenceSession", Session, raising=False)
     monkeypatch.setattr(rag90_search, "_SESSIONS", {})
     one, four = onnxruntime.SessionOptions(), onnxruntime.SessionOptions()
     one.intra_op_num_threads = one.inter_op_num_threads = 1
@@ -130,3 +182,7 @@ def test_rankers_asking_for_the_same_encoder_file_share_one_session(monkeypatch)
     assert len({id(first), id(other_file), id(other_threads), id(unusual)}) == 4
     assert [path for path, _ in opened] == ["encoder.onnx", "reranker.onnx", "encoder.onnx", "encoder.onnx"]
     assert onnxruntime.InferenceSession is Session
+
+
+if __name__ == "__main__":  # the child process of the stored-vector check; its output is the fixture's "lists"
+    print(json.dumps(_stored_vector_lists()))
