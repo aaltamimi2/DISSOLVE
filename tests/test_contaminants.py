@@ -4796,6 +4796,32 @@ def test_ethanol_is_left_out_at_120_c_by_default_and_dmso_is_not():
     assert dmso["at_or_above_solvent_boiling_point"] is False and len(dmso["rows"]) == 1
 
 
+def test_equal_logps_are_ranked_by_release_id_whatever_the_number_of_threads():
+    """Above 25 °C logP is stored to 0.01, so one screen of the library holds thousands of equal values."""
+    con = plastchem_store._plastchem()
+    ids = dict(con.execute("SELECT inchikey, id FROM contaminants").fetchall())
+    screen = contaminants.screen_contaminant_partitioning
+    answers = []
+    try:
+        for threads in (1, 4, 4):
+            con.execute(f"SET threads={threads}")
+            answers.append([screen("LDPE", "toluene", temperature_c=60),
+                            screen("PP", "ethanol", ["antioxidants", "BHT", "slip agents"]),
+                            screen("PP", None, ["parabens"], temperature_c=60)])
+    finally:
+        con.execute("RESET threads")
+    assert answers[0] == answers[1] == answers[2]
+    library, families, _ranking = map(_data, answers[0])
+    equal = defaultdict(list)
+    for row in library["rows"]:
+        if isinstance(row["logp_solvent_over_polymer"], float):  # not a bound, which stands for many values
+            equal[row["leaching_verdict"], row["logp_solvent_over_polymer"]].append(ids[row["inchikey"]])
+    assert max(map(len, equal.values())) > 20
+    assert all(tied == sorted(tied) for tied in equal.values())
+    missing = [ids[row["inchikey"]] for row in families["not_computed_contaminants"]]
+    assert len(missing) == 3 and missing == sorted(missing)
+
+
 def test_the_shipped_temperature_extension_belongs_to_the_served_release():
     """The packed extension names the served asset it was cut against; a new served release needs a new cut packed
     with it (the screens refuse a mismatch). Its 25 °C values agree with the served table to the stored 0.01."""

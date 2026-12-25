@@ -347,7 +347,7 @@ def find_plastchem_contaminants(
     if chosen:
         for cid, name, cas, inchikey, smiles, weight in con.execute(
             "SELECT id, name, cas, inchikey, smiles, molecular_weight FROM contaminants WHERE id IN (SELECT unnest(?)) "
-            "ORDER BY molecular_weight, lower(name)", [sorted(chosen)],
+            "ORDER BY molecular_weight, lower(name), id", [sorted(chosen)],
         ).fetchall():
             elements_held, groups_held, _w, computed = features[int(cid)]
             rows.append({"name": name, "cas": cas, "inchikey": inchikey, "smiles": smiles,

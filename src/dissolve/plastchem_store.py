@@ -102,7 +102,8 @@ def _resolve_plastchem(con: duckdb.DuckDBPyConnection, requested: Sequence[str]
                                               [_key(item)]).fetchall()]
         if len(hits) > 1:
             ambiguous[str(item)] = [row[0] for row in con.execute(
-                "SELECT name || ' (' || inchikey || ')' FROM contaminants WHERE id IN (SELECT unnest(?))", [hits]).fetchall()]
+                "SELECT name || ' (' || inchikey || ')' FROM contaminants WHERE id IN (SELECT unnest(?)) ORDER BY id",
+                [hits]).fetchall()]
         elif hits:
             chosen.append(hits[0])
         else:

@@ -194,7 +194,7 @@ def contaminant_families() -> list[dict[str, Any]]:
     out = []
     for family in _family_table():
         members = [name for (name,) in con.execute(
-            "SELECT name FROM contaminants WHERE computed AND inchikey IN (SELECT unnest(?)) ORDER BY lower(name)",
+            "SELECT name FROM contaminants WHERE computed AND inchikey IN (SELECT unnest(?)) ORDER BY lower(name), id",
             [family["members"]]).fetchall()] if con is not None else []
         out.append({"name": family["name"], "term": family["term"], "description": family["description"],
                     "aliases": family["aliases"], "examples": family["examples"], "count": len(members),
@@ -439,7 +439,7 @@ def lookup_plastchem_contaminants(contaminants: str | list[str], solvent: str | 
              "computed": bool(computed), "campaign_status": status}
             for name, cas, key, smiles, weight, computed, status in con.execute(
                 """SELECT name, cas, inchikey, smiles, molecular_weight, computed, status FROM contaminants
-                   WHERE id IN (SELECT unnest(?)) ORDER BY lower(name)""", [sorted(set(chosen))]).fetchall()]
+                   WHERE id IN (SELECT unnest(?)) ORDER BY lower(name), id""", [sorted(set(chosen))]).fetchall()]
     done = [row for row in rows if row["computed"]]
     pending = [row for row in rows if not row["computed"]]
     coverage = [_family_coverage(family, done, pending) for family in families]
@@ -499,7 +499,7 @@ def _add_solvent_data(con: duckdb.DuckDBPyConnection, solvent_key: str, rows: li
     for key, regime, temperature, status, miscible, weight in con.execute(
             """SELECT c.inchikey, l.regime, l.temperature_c, l.status, l.miscible, l.wt_percent FROM lle l
                JOIN contaminants c ON c.id = l.id WHERE l.solvent = ? AND c.inchikey IN (SELECT unnest(?))
-               ORDER BY l.temperature_c""", [solvent_key, keys]).fetchall():
+               ORDER BY l.temperature_c, l.regime""", [solvent_key, keys]).fetchall():
         miscibility.setdefault(key, []).append({
             "temperature_c": round(temperature, 1), "miscible_at_15_wt_pct": miscible,
             "solubility_wt_pct": weight if status == "two_liquid_phases" else None, "state": status})
@@ -515,7 +515,9 @@ _SWEEP_LIMIT = 60  # contaminants per all-solvent screen: 60 x 32 solvents keeps
 
 
 #: What the release stores for one polymer and one solvent: each miscibility regime's temperature, a record per contaminant
-#: (identity, logP at 25 °C, miscibility in the regime used), and above 25 °C the temperature extension's logP.
+#: (identity, logP at 25 °C, miscibility in the regime used), and above 25 °C the temperature extension's logP. The records
+#: come by release id, which so decides every tie in the rankings made of them; without an order of its own, a query
+#: gives them as DuckDB's threads finish.
 _Stored = tuple[dict[str, float], list[tuple], Optional[dict[tuple[str, str, str], float]]]
 
 
@@ -534,7 +536,7 @@ def _stored_partition(con: duckdb.DuckDBPyConnection, campaign: str, solvent_key
            FROM contaminants c
            LEFT JOIN partition p ON p.id = c.id AND p.solvent = ? AND p.polymer = ?
            LEFT JOIN lle l ON l.id = c.id AND l.solvent = ? AND l.regime = ?
-           WHERE c.id IN (SELECT unnest(?))""",
+           WHERE c.id IN (SELECT unnest(?)) ORDER BY c.id""",
         [solvent_key, campaign, solvent_key, _miscibility_regime(regimes, temperature_c), sorted(set(chosen))],
     ).fetchall()
     at = None if release is None else _logp_at(
@@ -546,8 +548,7 @@ def _stored_partition(con: duckdb.DuckDBPyConnection, campaign: str, solvent_key
 def _stored_partitions(con: duckdb.DuckDBPyConnection, campaign: str, solvents: Sequence[str], chosen: Sequence[int],
                        temperature_c: float, release: tuple[Path, dict[str, str]] | None) -> dict[str, _Stored]:
     """_stored_partition for several solvents, reading each table once: one query per solvent scanned the 2.8 million
-    partition rows 32 times to rank the panel. Records come in the order the one-solvent query gives them: as the
-    partition table lists the contaminants, then those it lacks."""
+    partition rows 32 times to rank the panel."""
     if not solvents:
         return {}
     ids = sorted(set(chosen))
@@ -560,15 +561,13 @@ def _stored_partitions(con: duckdb.DuckDBPyConnection, campaign: str, solvents: 
         """SELECT id, solvent, regime, miscible, status, wt_percent FROM lle
            WHERE id IN (SELECT unnest(?)) AND solvent IN (SELECT unnest(?))""", [ids, solvents]).fetchall()}
     joined = con.execute(
-        """SELECT p.rowid, p.solvent, c.id, p.logp, p.status, c.inchikey, c.name, c.cas, c.smiles, c.computed, c.status,
-                  c.reason
+        """SELECT p.solvent, c.id, p.logp, p.status, c.inchikey, c.name, c.cas, c.smiles, c.computed, c.status, c.reason
            FROM contaminants c
            LEFT JOIN partition p ON p.id = c.id AND p.polymer = ? AND p.solvent IN (SELECT unnest(?))
-           WHERE c.id IN (SELECT unnest(?))""", [campaign, solvents, ids]).fetchall()
-    joined.sort(key=lambda row: (row[0] is None, row[0]))
+           WHERE c.id IN (SELECT unnest(?)) ORDER BY c.id""", [campaign, solvents, ids]).fetchall()
     identities: dict[int, list[Any]] = {}
     logp: dict[str, dict[int, tuple]] = {solvent: {} for solvent in solvents}
-    for _, solvent, cid, value, status, *identity in joined:
+    for solvent, cid, value, status, *identity in joined:
         identities[cid] = identity
         if solvent is not None:
             logp[solvent][cid] = (value, status)
@@ -578,10 +577,9 @@ def _stored_partitions(con: duckdb.DuckDBPyConnection, campaign: str, solvents: 
     stored: dict[str, _Stored] = {}
     for solvent in solvents:
         regime, held = _miscibility_regime(regimes[solvent], temperature_c), logp[solvent]
-        order = [*held, *(cid for cid in identities if cid not in held)]
         stored[solvent] = regimes[solvent], [
-            (*identities[cid], *held.get(cid, (None, None)), *miscibility.get((cid, solvent, regime), (None, None, None)))
-            for cid in order], at
+            (*identity, *held.get(cid, (None, None)), *miscibility.get((cid, solvent, regime), (None, None, None)))
+            for cid, identity in identities.items()], at
     return stored
 
 
