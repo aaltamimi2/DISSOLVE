@@ -8,7 +8,7 @@ from . import tea_polymer_parameters
 from . import thermodynamics as thermo
 from .tea_records import cache_payload, _solvent_assumption
 from .tea_schema import (
-    _BOILER_COEFFICIENT_DEFAULTS, _COEFFICIENT_DEFAULTS, _CONFIG_FIELDS, _D8_REMAINDER_PUBLIC_FIELDS,
+    _BOILER_COEFFICIENT_DEFAULTS, _COEFFICIENT_DEFAULTS, _CONFIG_FIELDS, _ROUTE_REMAINDER_PUBLIC_FIELDS,
     _DESIGN_POINT_PUBLIC_FIELDS, _ENERGY_CASES, _FLOWSHEET_SWITCH_DEFAULTS, _INHERIT_OPTIONAL_KEYS,
     _NINE_HELD_PUBLIC_FIELDS, _NUMERIC_FIELDS, _ORIGINAL_THERMO_RANK_KEY, _PUBLIC_BY_INTERNAL,
     _PUBLIC_FIELD_SOURCE_KEYS, _SCENARIO_ALIASES, _SCENARIO_ALLOWED_KEYS, _MissingScenarioBasis, _ScenarioInputError,
@@ -32,11 +32,7 @@ _SHEET_REQUIRED_FIELDS = (
 
 
 def first_run_sheet_defaults(*, energy_case: str = "C1") -> dict[str, Any]:
-    """Named first-run defaults. Not evaluate silent fill.
-
-    Precipitation is the generic-factory 35 °C. Headless evaluate does not
-    apply a 25 °C leftover or a cache-pair overlay.
-    """
+    """The values the process sheet starts from. An answer reports each of them that the caller left out."""
     case = _energy_case_token(energy_case or "C1") or "C1"
     defaults: dict[str, Any] = {
         "target_mass_percent": 60.0,
@@ -109,7 +105,7 @@ def _process_config_collisions(config: Mapping[str, Any]) -> list[dict[str, Any]
 
 
 def _refuse_process_config_ingest(config: Mapping[str, Any]) -> None:
-    """Refuse unrecognised or conflicting process_config keys. Do not drop them."""
+    """Refuse unknown fields, and two names for one field that disagree. Neither is dropped silently."""
     supplied = dict(config)
     _refuse_reserved_process_fields(supplied)
     unknown = _unknown_process_config_keys(supplied)
@@ -208,11 +204,7 @@ def caller_named_public_process_fields(config: Mapping[str, Any]) -> set[str]:
 def silently_defaulted_process_fields(
     config: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """first_run_sheet_defaults values the caller did not name.
-
-    Predicate, not a watch list. dissolution_capacity is 3.0 when omitted.
-    lang_factor stays out because first-run leaves it empty.
-    """
+    """The sheet's defaults for the fields the caller did not name. A default that is empty is left out."""
     raw = dict(config or {})
     energy = _energy_case_token(raw.get("energy_case") or "C1") or "C1"
     defaults = first_run_sheet_defaults(energy_case=energy)
@@ -230,7 +222,7 @@ def silently_defaulted_process_fields(
 def evaluate_caller_field_origin(
     config: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, str]:
-    """Origin map for evaluate ingest. ``default`` is legal here."""
+    """Where each field of an evaluate call came from: supplied by the caller, or a default."""
     raw = dict(config or {})
     origin = {name: "supplied" for name in caller_named_public_process_fields(raw)}
     origin.update({
@@ -307,7 +299,7 @@ def _expand_polymers(values: Sequence[Any], field: str) -> list[str]:
 
 
 def _known_assumption(identity: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Join an exact known identity to the admitted TEA row by stable CAS."""
+    """The stored price row of a solvent, found by its CAS number."""
     cas_number = str(identity.get("cas_number") or "").strip()
     if not cas_number:
         return None
@@ -418,7 +410,7 @@ def _canonical_held_process_basis(basis: dict[str, Any]) -> dict[str, Any]:
 
 
 def _public_twelve_from_row(row: dict[str, Any]) -> dict[str, Any] | None:
-    """Executed D-8 twelve from an economics comparison row. Not a screen."""
+    """The twelve required fields of a result row by their public names, or None when it lacks one."""
     if not isinstance(row, dict):
         return None
     public: dict[str, Any] = {}
@@ -462,13 +454,7 @@ def _executed_public_config(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _stored_route_named_remainder(solvent: str) -> dict[str, Any]:
-    """Name the stored-route stage remainder. Not evaluate silent fill.
-
-    Stored-route overlay already supplies mass%, capacity, energy, T, and
-    precip. The remaining public fields are this tool's production plant,
-    plus an admitted solvent price. Evaluate and sensitivity require the
-    twelve before `_scenario_config` and do not reach this helper.
-    """
+    """What a route stage does not set: the production plant's values, and the stored price of the solvent."""
     identity = _resolve_tea_solvent(solvent)
     remainder = dict(_STORED_ROUTE_PRODUCTION_REMAINDER)
     assumption = identity.get("assumption")
@@ -502,7 +488,7 @@ def _scenario_config(
     if (
         missing
         and not require_complete_twelve
-        and all(name in _D8_REMAINDER_PUBLIC_FIELDS for name in missing)
+        and all(name in _ROUTE_REMAINDER_PUBLIC_FIELDS for name in missing)
         and working.get("solvent") not in (None, "")
     ):
         remainder = _stored_route_named_remainder(str(working["solvent"]))

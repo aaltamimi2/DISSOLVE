@@ -64,12 +64,13 @@ def _canonical_name(value: object, name_by_spelling: Mapping[str, str]) -> str:
 
 
 def _energy_case_token(value: object) -> str:
-    """C1, C2 or C3 for the case or any registered alias ("CHP", "grid electricity", "case 3"); other text is returned
-    upper-cased for the caller's C1/C2/C3 check to refuse. The sheet, the serve key and evaluate all read it this way,
-    so "CHP" is the C1 plant everywhere, not only in the stored-record lookup."""
+    """C1, C2 or C3 for the case or any of its aliases ("CHP", "grid electricity", "case 3"). Other text comes back
+    upper-cased, for the caller to refuse. Everything that reads an energy case reads it here, so "CHP" is the C1
+    plant everywhere."""
     return _canonical_name(value, _ENERGY_CASE_BY_SPELLING).strip().upper()
 
 
+# The twelve required fields of a plant: as the worker names them, then with the public name of each.
 _CONFIG_FIELDS = (
     "solvent", "target_plastic", "target_plastic_percent",
     "processing_capacity", "energy_case", "dissolution_temperature_c",
@@ -103,7 +104,7 @@ _SCENARIO_ALIASES = {
 _PUBLIC_REQUIRED_FIELDS = tuple(
     public for _internal, public in _DESIGN_POINT_PUBLIC_FIELDS
 )
-_D8_REMAINDER_PUBLIC_FIELDS = _PUBLIC_REQUIRED_FIELDS[7:]
+_ROUTE_REMAINDER_PUBLIC_FIELDS = _PUBLIC_REQUIRED_FIELDS[7:]
 _FROM_SCREEN_FIELDS = (
     "target_polymer", "solvent", "dissolution_temperature_c",
 )
@@ -124,10 +125,8 @@ _PUBLIC_FIELD_SOURCE_KEYS = {
     })
     for internal, public in _DESIGN_POINT_PUBLIC_FIELDS
 }
-# D-8 overlay vocabulary stays the twelve above. These switches change the
-# flowsheet (or leftover disposition) and belong in the executed-config key.
-# Production values are what the v12 worker hardcoded; existing cache records
-# do not carry them and are projected at these defaults.
+# The switches that change the flowsheet, or what happens to the leftover plastic. They are not among the required
+# fields, but they are part of the key a stored plant is found by. A stored plant that lacks them ran at these values.
 _FLOWSHEET_SWITCH_DEFAULTS = {
     "sell_leftover_plastic": False,
     "burn_leftover_plastic": False,
@@ -297,7 +296,7 @@ def public_process_field_names(*, energy_case: str = "C1") -> tuple[str, ...]:
 
 
 class _ScenarioInputError(ValueError):
-    """A classified user-supplied scenario value cannot enter TEA."""
+    """A supplied value that cannot be costed, with the error code and the details of its refusal."""
 
     def __init__(
         self,
@@ -326,7 +325,7 @@ def _invalid_field(field: str, message: str, supplied: Any) -> _ScenarioInputErr
 
 
 class _MissingScenarioBasis(_ScenarioInputError):
-    """A valid route condition lacks an admitted process input."""
+    """A route stage lacks an input that nobody supplied, such as the price of its solvent."""
 
 
 def _coefficient_defaults_for(config: dict[str, Any]) -> dict[str, Any]:
@@ -335,7 +334,7 @@ def _coefficient_defaults_for(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _project_coefficients(config: dict[str, Any]) -> dict[str, Any]:
-    """Fill absent MSP-moving coefficients with load_model baselines."""
+    """The coefficients of a plant, with the default for each one it does not give."""
     projected: dict[str, Any] = {}
     for key, default in _coefficient_defaults_for(config).items():
         value = config.get(key)
@@ -359,7 +358,7 @@ def _project_coefficients(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _depreciation_schedule_token(value: Any, field: str = "depreciation") -> str:
-    """BioSTEAM '{schedule}{years}' name. Not an invented enum."""
+    """The schedule by BioSTEAM's name for it: the method, then its number of years."""
     token = value.strip() if isinstance(value, str) else ""
     if not token:
         raise _invalid_field(field, f"{field} must be a BioSTEAM schedule name such as MACRS7.", value)
@@ -400,7 +399,7 @@ def _duration_year(value: Any, supplied: Any) -> int:
 
 
 def _duration_pair(value: Any) -> tuple[int, int]:
-    """BioSTEAM (start, end) venture years. Not a years=30 scalar."""
+    """The first and the last year of the venture, as BioSTEAM takes them. A number of years is refused."""
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         raise _invalid_field(
             "duration", "duration must be a two-year (start, end) pair such as (2025, 2055).", value,
@@ -412,11 +411,11 @@ def _duration_pair(value: Any) -> tuple[int, int]:
 
 
 def _construction_schedule(value: Any) -> tuple[float, ...]:
-    """BioSTEAM construction investment fractions per year. Not a year count.
+    """The share of the fixed capital spent in each construction year.
 
-    BioSTEAM spends fixed capital as FCI x each fraction, without normalizing, so the schedule must split the whole
-    capital: each fraction in [0, 1] and the fractions summing to 1. [0.08, 0.60] would leave 32 % of the capital
-    unspent and the selling price too low."""
+    BioSTEAM multiplies the capital by each share without normalizing, so the shares must lie in [0, 1] and add up to 1:
+    [0.08, 0.60] would leave 32 % of the capital unspent and the selling price too low.
+    """
     field = "construction_schedule"
     if not isinstance(value, (list, tuple)) or not value:
         raise _invalid_field(
@@ -579,11 +578,9 @@ def _validated_coefficients(
 
 
 def _project_flowsheet_switches(config: dict[str, Any]) -> dict[str, Any]:
-    """Fill absent switches with the worker's production hardcodes.
+    """The flowsheet switches of a plant, with the default for each one it does not give.
 
-    This is cache/campaign projection, not ``field_origin=default``. Existing
-    records and twelve-only callers keep today's plant. A supplied value that
-    differs is a different executed plant.
+    A stored plant that lacks them ran at the defaults. A switch set to another value makes another plant.
     """
     projected = {}
     for key, default in _FLOWSHEET_SWITCH_DEFAULTS.items():

@@ -33,12 +33,10 @@ def _sheet_standing_unavailable(
 
 
 def sheet_standing_preview(buffer: dict[str, Any]) -> dict[str, Any]:
-    """Standing badge for the confirmation sheet. Not an MSP preview.
+    """Whether the sheet's plant can be cited as a validated process, for the badge on the sheet. Nothing is costed.
 
-    Always inspects the resolved plastics root. Calling
-    ``live_parameter_standing_payload`` with only row/solvent/config
-    skips package inspection and would cite PE/Toluene 95/35/3 as
-    validated on that thin path.
+    The plastics package is always inspected: from the row, the solvent and the setpoints alone,
+    live_parameter_standing_payload would call PE in toluene (95 °C, 35 °C, 3 wt%) validated.
     """
     polymer = str(buffer.get("target_polymer") or "").strip()
     solvent = str(buffer.get("solvent") or "").strip()
@@ -108,7 +106,7 @@ def sheet_standing_preview(buffer: dict[str, Any]) -> dict[str, Any]:
 
 
 def _screening_origin_fields(item: Any) -> dict[str, Any]:
-    """The three from_screen keys on a shortlist item. Not a held fill."""
+    """The three fields a shortlist item gives: polymer, solvent and dissolution temperature."""
     if not isinstance(item, dict):
         return {}
     mapped = dict(item)
@@ -140,11 +138,9 @@ def confirmation_sheet_field_origin(
     caller_keys: Sequence[str] = (),
     held_keys: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Origin map after a seen-and-submitted confirmation sheet.
+    """Where each field of a submitted sheet came from: the screening item, the caller, or a default.
 
-    ``default`` is also legal on the evaluate payload via
-    ``evaluate_caller_field_origin``. Silent ``_scenario_config`` fill
-    still cannot mint ``default``.
+    A value that was changed on the sheet counts as supplied.
     """
     energy = str(submitted.get("energy_case") or "C1")
     defaults = first_run_sheet_defaults(energy_case=energy)
@@ -182,11 +178,7 @@ def confirmation_sheet_field_origin_after_edit(
     snapshot: dict[str, Any] | None = None,
     previous: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Refresh origin after a later ``/process`` submit.
-
-    Typed ``field=value`` edits become ``supplied``. Unedited
-    ``from_screen`` / ``default`` tokens stay. Not a first-run fill.
-    """
+    """The same after a later /process edit: an edited field becomes supplied, the others keep their origin."""
     if not previous:
         return confirmation_sheet_field_origin(submitted, snapshot=snapshot)
     origin = dict(previous)
@@ -227,11 +219,7 @@ def confirmation_sheet_row_origin(
     *,
     origin: dict[str, str] | None = None,
 ) -> str:
-    """Origin token printed on one confirmation-sheet row.
-
-    A recorded map wins. Without a map this does not mint
-    ``from_screen`` or ``inherited``. Not a ranking.
-    """
+    """The origin printed on one row of the sheet: the recorded one, else what the value itself shows."""
     name = str(field)
     if isinstance(origin, dict) and name in origin:
         token = str(origin[name])
@@ -279,10 +267,7 @@ def confirmation_sheet_row_units(
     field: str,
     buffer: dict[str, Any] | None = None,
 ) -> str:
-    """Units printed on one confirmation-sheet row.
-
-    Identity, enum, and boolean rows are blank. Not a ranking.
-    """
+    """The unit printed on one row of the sheet; empty for names, choices and yes/no fields."""
     name = str(field)
     energy = str((buffer or {}).get("energy_case") or "C1")
     if name not in public_process_field_names(energy_case=energy):
@@ -293,11 +278,7 @@ def confirmation_sheet_row_units(
 def confirmation_sheet_not_on_this_instance(
     buffer: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
-    """Knobs that exist on C1/C3 but not this instance.
-
-    Omitted from the editable public name list, not missing required
-    fields. Not a ranking.
-    """
+    """The boiler coefficients of a plant without a boiler (C2): shown as not on this plant, not as missing."""
     energy = str((buffer or {}).get("energy_case") or "C1").upper()
     if energy in {"C1", "C3"}:
         return ()
@@ -319,10 +300,7 @@ _DERIVED_FROM_ENERGY_CASE = "derived from energy_case"
 def confirmation_sheet_derived_energy_case_rows(
     buffer: dict[str, Any] | None = None,
 ) -> tuple[tuple[str, bool], ...]:
-    """facilities / turbogenerator as bundled from energy_case.
-
-    Not independent knobs. Not a ranking.
-    """
+    """What the energy case decides (facilities, turbogenerator). Shown, but not editable."""
     energy = str((buffer or {}).get("energy_case") or "C1").upper()
     bundle = tea_worker._ENERGY.get(energy)
     if bundle is None:
@@ -340,11 +318,7 @@ def confirmation_sheet_derived_energy_case_label() -> str:
 def confirmation_sheet_column_widths(
     rows: Sequence[tuple[str, str, str, str]],
 ) -> tuple[int, int, int, int]:
-    """Min widths for field / value / units / origin on the confirmation sheet.
-
-    Empty units and empty origin still occupy their slots. Origin pad
-    is a display width, not a fifth closed origin token. Not a ranking.
-    """
+    """The width of each of the four columns. An empty column keeps the width of its heading."""
     field_width = len("field")
     value_width = len("value")
     units_width = len("units")
@@ -392,17 +366,11 @@ def confirmation_sheet_format_row(
     *,
     line_width: int = _SHEET_LINE_WIDTH,
 ) -> str:
-    """One four-slot confirmation-sheet row, columns padded.
+    """One row of the sheet in its four columns, within line_width.
 
-    Empty units still occupy the units slot so origin stays in the
-    origin column. When the padded row misses line_width, value stays
-    on the field line and units/origin share a continuation. If the
-    name slot leaves no value budget, the public name stays on its
-    own line. Origin is sized from the right so derived from
-    energy_case stays one visual cell. An unbreakable cell still
-    splits so visual lines stay inside line_width; this is not an
-    ellipsis. Public names stay contiguous. Origin pad is not a
-    fifth closed origin token. Not a ranking.
+    A row that does not fit puts its units and origin on a second line, and a long name gets a line of its own. The
+    origin column is sized first, so that "derived from energy_case" stays in one piece. A cell that still does not fit
+    is split over lines, never cut short.
     """
     field_width, value_width, units_width, origin_width = widths
     line_width = max(int(line_width), 1)

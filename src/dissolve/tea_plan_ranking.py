@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .tea_handles import _load_plan
 from .tea_results import _mark_ties
-from .tea_schema import _ScenarioInputError, _key, _not_applicable_in_source
+from .tea_schema import _ScenarioInputError, _not_applicable_in_source
 
 
 _PLANNER_SORT_OBJECTIVES = {
@@ -24,21 +24,16 @@ _PLANNER_SORT_OBJECTIVES = {
     "max_stage_chem21_worst": "min",
     "max_stage_specific_volume_l_per_kg": "min",
 }
-# "max_stage_chem21" is the default CHEM21 rerank: worst of S/H/E per stage,
-# packed Table 6 band-then-max. Resolved to the canonical key before validation,
-# so the direction map itself is unchanged and the alias is not a third objective.
+# Shorter names for two of them. "max_stage_chem21" is the default CHEM21 ranking: the worst of Safety, Health and
+# Environment in each stage, by band first and by score within a band.
 _PLANNER_OBJECTIVE_ALIASES = {
     "max_stage_chem21": "max_stage_chem21_worst",
     "max_stage_specific_volume": "max_stage_specific_volume_l_per_kg",
 }
 
-# --- specific volume: a TEA *proxy*, never a cost. ----------------------------
-# Evidence (TEA_RERANK_SPEC v1 §12.8 campaign, re-derived on the validated
-# table): on one plant (LDPE / 120 C / C2, 56 priced solvents, 51 with an
-# effective density) spearman(1/rho, MSP) = +0.9925, pairwise concordance 97.0%,
-# tier-1-only rho +0.990 (n=41). Mechanism: at fixed mass throughput volumetric
-# flow scales as 1/rho -> vessel size -> TCI -> MSP (spearman(1/rho, TCI) = +0.9937).
-# NOT established on a second plant yet; the payload says so.
+# The volume of solvent per kilogram stands in for cost; it is not a cost. At a fixed mass throughput the liquid volume
+# grows as 1/density, and with it the vessels, the capital and the selling price. How far that holds was measured on one
+# plant, and in part on a second; _SPECIFIC_VOLUME_AXIS carries the evidence into every answer.
 _DENSITY_TABLE_DEFAULT = Path(str(files("dissolve").joinpath("data/density_validated.duckdb")))
 _DENSITY_TABLE_CONTENT_DIGEST = (
     "cc0374d44c6c7a595b83e7636c69416d8420523aa90b745a173a140d6f2b026d"
@@ -58,10 +53,7 @@ _SPECIFIC_VOLUME_AXIS = {
         "pre-registered 90% bar; 91.3% on all 49 incl. T-unverified low-boilers. "
         "Mechanism replicates; generalisation partial; screening-grade only."
     ),
-    # table_coverage is DERIVED from the loaded table at stamp time (never
-    # hardcoded): a codex crossed read caught the previous literal misclassifying
-    # the two non-solid refusals. A stamp that can drift from its table is not
-    # evidence.
+    # table_coverage is added from the loaded table when an answer is written, so that it cannot differ from the table.
     "weak_cohort": "predicted-tier (MMSNM0) densities carry ~3% error; 17.2% of solvent pairs are within that margin",
 }
 
@@ -72,8 +64,8 @@ class DensityTableRefuse(_ScenarioInputError):
 
 @lru_cache(maxsize=1)
 def _density_table() -> dict[str, Any]:
-    """Load the validated density table, refusing unless its content digest
-    re-derives to the pinned constant (a stored digest is not evidence)."""
+    """The validated density table. It is refused unless its content, hashed here, gives the pinned digest; the digest
+    stored in the file is not trusted."""
     import duckdb
     path = Path(os.environ.get("DISSOLVE_DENSITY_TABLE") or _DENSITY_TABLE_DEFAULT)
     if not path.is_file():
@@ -120,7 +112,7 @@ def _density_table() -> dict[str, Any]:
 
 
 def _density_row(solvent: Any) -> tuple[dict[str, Any] | None, str]:
-    """(row, reason). reason is '' when a row with an effective density exists."""
+    """The solvent's row, and why it has no usable density ('' when it has one)."""
     from .safety import _key, _local_properties
     table = _density_table()
     name = str(solvent or "").strip()
@@ -274,8 +266,11 @@ def _planner_pareto_quality(
     x_key: str,
     y_key: str,
 ) -> dict[str, Any]:
-    """§9.2.2 quality block on planner_routes pareto. Both axes are thermo/greenness maxima (bottleneck selectivity,
-    minimum stage G), so the x extreme is the best_x point (most selective), never a cost: nothing here is "cheapest"."""
+    """How much choice the frontier leaves: its share of the routes, the span of each axis, and the knee.
+
+    Both axes are better when higher (the least selective stage, the lowest stage G score), so the best_x point is the
+    most selective route, not the cheapest.
+    """
     from .tea_ranking import axis_span
 
     n_landscape = len(landscape)
@@ -393,7 +388,7 @@ def _planner_route_point(
 
 
 def _planner_grouping(exact: Mapping[str, Any]) -> dict[str, Any]:
-    """Held identity of the plan. polymer_grouping stays process_rows-only."""
+    """What the plan was made for: its polymers, breadth, branch rule and feed."""
     grouping: dict[str, Any] = {
         "polymers": list(exact.get("polymers") or []),
         "breadth": exact.get("breadth"),

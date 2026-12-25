@@ -210,7 +210,7 @@ def _record_for_pair(polymer: str, solvent: str) -> Optional[dict[str, Any]]:
 def _public_design_point(
     config: dict[str, Any], *, record_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Project one exact cache key into the stored-route public vocabulary."""
+    """The twelve required fields of a plant by their public names, after the id of its record when one is given."""
     point = {
         public: config.get(internal)
         for internal, public in _DESIGN_POINT_PUBLIC_FIELDS
@@ -221,7 +221,7 @@ def _public_design_point(
 
 
 def _twelve_normalized(config: dict[str, Any]) -> dict[str, Any]:
-    """D-8 overlay coordinates. Not a serve key once switches are public."""
+    """The twelve required fields, each written in one way, so that equal plants compare equal."""
     return {
         key: (
             _key(config[key]) if key in {"solvent", "target_plastic"}
@@ -233,14 +233,14 @@ def _twelve_normalized(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _design_point_key(config: dict[str, Any]) -> str:
-    """Hash the D-8 twelve only. Existing records are unique on this."""
+    """The twelve required fields as text. No two stored plants share it."""
     return json.dumps(
         _twelve_normalized(config), sort_keys=True, separators=(",", ":"),
     )
 
 
 def _flowsheet_switch_deltas(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Public extras that differ from the projected production plant."""
+    """The switches and coefficients that differ from the defaults, which the stored plants ran at."""
     defaults = {**_FLOWSHEET_SWITCH_DEFAULTS, **_coefficient_defaults_for(config)}
     requested = {**_project_flowsheet_switches(config), **_project_coefficients(config)}
     return [
@@ -251,7 +251,7 @@ def _flowsheet_switch_deltas(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _config_key(config: dict[str, Any]) -> str:
-    """Serve key: D-8 twelve plus every public field that changes the number."""
+    """The key a stored plant is found by: the twelve required fields and every other field that changes a number."""
     normalized = _twelve_normalized(config)
     switches = _project_flowsheet_switches(config)
     for key in _FLOWSHEET_SWITCH_DEFAULTS:
@@ -276,19 +276,17 @@ def _config_key(config: dict[str, Any]) -> str:
 
 
 def _key_without(config: dict[str, Any], field: str) -> dict[str, Any]:
-    """The serve key without one field: plants for which it is the same differ in that field only, if at all.
-    Switches and coefficients count, so a stored plant that burns its leftover is never read as a price point."""
+    """The key without one field: plants for which it is the same differ in that field only, if at all. Switches and
+    coefficients count, so a stored plant that burns its leftover is never read as a price point."""
     key = json.loads(_config_key(config))
     key.pop(field, None)
     return key
 
 
 def cache_record_stored_basis(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Name what the record stores versus what the serve key fills.
+    """Which fields of its key a stored plant holds itself, and which were filled from the defaults.
 
-    Finding 30: every stored record holds the D-8 twelve. The serve key is
-    the public 44/46. Missing switch and coefficient fields are filled from
-    defaults and are not on the record. Reconstructed defaults are not stored.
+    The shipped records hold the twelve required fields only.
     """
     stored = dict(config or {})
     key_fields = json.loads(_config_key(stored))
@@ -316,7 +314,7 @@ def cache_record_stored_basis(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _record_for_design_point(config: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Find a cache row that matches the twelve regardless of switches."""
+    """The stored plant with the same twelve required fields, whatever its switches and coefficients."""
     key = _design_point_key(config)
     for item in _records():
         try:

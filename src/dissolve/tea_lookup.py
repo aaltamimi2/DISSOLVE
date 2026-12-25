@@ -21,7 +21,7 @@ from .tea_records import (
     _ENERGY_INTENSITY_FIELDS, _LEGACY_OPERATING_HOURS, _cache_index, cache_record_stored_basis,
     _cached_target_polymers, _config_key, _provenance, _record_energy_is_legacy, _records,
 )
-from .tea_results import _comparison_safety_standing, _lca_coverage_gaps, _metric
+from .tea_results import _comparison_safety_standing, _lca_coverage_gaps
 from .tea_schema import (
     _AXIS_BY_SPELLING, _ENERGY_CASE_BY_SPELLING, _ENERGY_CASES, _LEVEL_SELECTOR_BY_SPELLING, _RECORD_FORM_ALIASES,
     _RECORD_FORM_BY_SPELLING, _REQUESTED_METRIC_ALIASES, _SENSITIVITY_AXIS_ALIASES, _ScenarioInputError,
@@ -75,7 +75,7 @@ _ADMITTED_RECORD_METRIC_ALIASES = {
     "energy_per_kg": "energy",
 }
 
-_TOOL1_PROCESS_ROWS_TOOLS = frozenset({
+_PROCESS_ROWS_TOOLS = frozenset({
     "evaluate_process",
 })
 
@@ -83,9 +83,9 @@ _ENV_STORED_RESULTS = "DISSOLVE_TEA_STORED_RESULTS"
 
 
 def stored_results_off() -> bool:
-    """True where the deployment serves no stored TEA result (DISSOLVE_TEA_STORED_RESULTS=off; the hosted site, owner
-    2026-09-30: "nothing should be from cache for now, live tea runs"). Then every TEA number is a live run: auto runs
-    live even for a stored configuration, lookups refuse, and no route stage falls back to a screening estimate."""
+    """True where no stored TEA result is served (DISSOLVE_TEA_STORED_RESULTS=off, as on the hosted site). Then every
+    TEA number is a live run: auto runs live even for a stored plant, lookups refuse, and no route stage is
+    estimated."""
     return (os.getenv(_ENV_STORED_RESULTS) or "").strip().casefold() in {"off", "0", "false", "no"}
 
 
@@ -246,11 +246,10 @@ def _admitted_record_summary(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _stored_campaign_hint(polymers: Optional[list[str]], *, pointer: bool = False) -> dict[str, Any]:
-    """Registered campaigns holding already-run plants for these polymers.
+    """Registered campaigns that hold plants already run for these polymers.
 
-    A lookup that found no cache record carries them with the next step. A lookup that did find cache records
-    carries a pointer (pointer=True): the cache holds LDPE with dodecane only, and nothing in that answer said that
-    60 more LDPE plants are stored in a campaign.
+    A lookup that found no record carries them in full, with the next step. One that found records carries a pointer
+    (pointer=True), so that its records are not read as everything that is stored.
     """
     from . import tea_ranking
 
@@ -658,10 +657,10 @@ def _admitted_records_answer(tool: str, query: _AdmittedQuery, selected: list[di
 def _load_process_rows_handle(
     handle: Any,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
-    """Load tool-1 rows already in a handle. Rank does not consume JSONL here."""
+    """The rows of an earlier economics answer: the tool that gave them, the rows, and the stored answer."""
     token, stored = _stored_handle(handle)
     source_tool = str(stored.get("tool") or "")
-    if source_tool not in _TOOL1_PROCESS_ROWS_TOOLS:
+    if source_tool not in _PROCESS_ROWS_TOOLS:
         raise _ScenarioInputError(
             "handle is not a tool-1 process_rows source",
             error_code="not_economics_handle",

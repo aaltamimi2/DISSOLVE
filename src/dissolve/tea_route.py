@@ -27,10 +27,8 @@ from .tea_schema import (
 from .thermodynamics import _InputError
 
 
-# --- tea_contracts: Closed registry vocabulary for admitted TEA/LCA record selection.
-
 def route_evidence_signature(route: Any) -> str | None:
-    """Return the canonical identity used to bind route-derived evidence."""
+    """A short hash of the route, by which results are tied to it."""
     if not isinstance(route, dict) or not route:
         return None
     canonical = json.dumps(route, sort_keys=True, separators=(",", ":"))
@@ -56,7 +54,8 @@ def _design_point_value_equal(field: str, left: Any, right: Any) -> bool:
 def _reference_design_point_contract(
     requested_config: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
-    """Disclose same-pair cache rows without substituting their coordinates."""
+    """The stored plants of the same polymer and solvent, and how each differs from the requested one. Context only:
+    none of their values is used for the route."""
     if _cache_index().get(_config_key(requested_config)) is not None:
         return None
     pair_records = [
@@ -149,11 +148,9 @@ def _composition(
 def _classify_live_feed_polymers(
     names: Sequence[str],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Split feed labels into unrecognised vs recognised-but-unmodelled.
+    """The names that are no known polymer, and the known polymers without a live process model.
 
-    Recognition is thermo.resolve_polymer_identity. Unmodelled is absence
-    from the live parameter surface after that lookup, not membership in a
-    bad-name list. Generic PE expands to modelled LDPE/HDPE and is neither.
+    A general name such as PE counts as modelled when one of the polymers it covers is.
     """
     modelled = set(tea_polymer_parameters.live_identity_map())
     unrecognised: list[str] = []
@@ -299,11 +296,8 @@ def _feed_basis_gap(
 def _unsupported_feed(
     feed: _FeedRequest, unrecognised: Sequence[str], unsupported: Sequence[str],
 ) -> _ScenarioInputError:
-    """Refuse a feed whose labels are unrecognised or have no live process model.
-
-    Unrecognised names must not be worded as missing a process model.
-    Recognised-but-unmodelled names keep the modelled-set refusal.
-    """
+    """Refuse a feed with names that are no polymer, or with polymers that have no live process model. The two are
+    worded differently: a name nobody knows is not a polymer that merely lacks a model."""
     targets = tea_polymer_parameters.live_grid_targets()
     sentences: list[str] = []
     process_data_gaps: list[str] = []
@@ -612,7 +606,7 @@ def _product_capacity_gap(
 
 @dataclass(frozen=True)
 class _RoutePlant:
-    """What every stage of a costed route shares. defaulted holds the fields the caller left out, with the value used."""
+    """What every stage of a costed route shares. defaulted: the fields the caller left out, with the value used."""
 
     route: dict[str, Any]
     composition: dict[str, float]

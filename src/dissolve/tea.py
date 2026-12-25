@@ -1,4 +1,19 @@
-"""Route-aware TEA/LCA over cached or subprocess-isolated BioSTEAM evidence."""
+"""The two TEA/LCA tools, evaluate_process and rank_landscape, and the engines behind their modes.
+
+Where the rest is:
+tea_schema          the plant's fields and the checks of their values
+tea_process_config  a caller's process_config read into one plant
+tea_handles         plants and routes taken from earlier answers
+tea_records         the stored grid, the LCA factors and the estimate scaled from them
+tea_lookup          plants that were already run, from every store
+tea_live            the live BioSTEAM engine
+tea_results         result rows
+tea_route           a separation route as stages to cost
+tea_plan_ranking    the routes of one plan ranked again
+tea_sheet           the process sheet a person confirms
+
+The checks that decide whether a live run may start are here, next to the calls they guard.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +23,6 @@ import statistics
 from contextvars import ContextVar
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
-from . import tea_polymer_parameters, tea_worker
 from .contracts import indented_json, parse_tool_result, tool_error, tool_success
 from .tea_handles import (
     _compose_evaluate_scenarios, _compose_sensitivity_scenario, _load_stored_route_from_handle,
@@ -46,6 +60,7 @@ from .tea_schema import (
 from .thermodynamics import _InputError
 
 # Other modules and the tests read these from here.
+from . import tea_polymer_parameters, tea_worker  # noqa: F401
 from .tea_live import (  # noqa: F401
     LIVE_CHILD_HANDSHAKE_TARGET, LIVE_TEA_EXECUTION_PATH, _REPO_TEA_PYTHON, live_environment_report,
 )
@@ -79,6 +94,7 @@ from .tea_sheet import (  # noqa: F401
 )
 
 
+# The time of one live run, for the estimate shown when live runs need confirmation.
 _LIVE_TEA_SECONDS_PER_PAIR = 15.132821729521634
 
 PROCESS_CONFIRM_TOOLS = frozenset({
@@ -89,9 +105,11 @@ _ENGINE_MODES = ("auto", "live")
 
 
 def _live_tea_blocker() -> dict[str, Any] | None:
-    """Why TEA cannot answer now, or None. Every TEA answer needs a working live engine: a stored
-    result is the memo of that engine (its process model is hash-pinned to the one that made the
-    cache), never a stand-in for it."""
+    """Why TEA cannot answer now, or None when it can.
+
+    Every TEA answer needs a working live engine, a stored one too: a stored result was made by the same process model
+    (its hash is checked) and is served as that engine's answer, never in its place.
+    """
     status = _checked_live_status()
     if status.get("available"):
         return None
@@ -125,7 +143,7 @@ def _requires_live_tea(function: Callable[..., str]) -> Callable[..., str]:
 
 
 def _would_start_live_child(config: dict[str, Any], engine_mode: str) -> bool:
-    """Detect a live BioSTEAM child without starting it."""
+    """Whether costing this plant would start a live run. Nothing is started to find out."""
     mode = str(engine_mode or "auto").strip().casefold()
     if mode == "live" or "lca_cfs" in config:
         return True
@@ -138,11 +156,7 @@ def _would_start_live_child(config: dict[str, Any], engine_mode: str) -> bool:
 def _refuse_unconfirmed_live_tea(
     configs: Sequence[dict[str, Any]], engine_mode: str, confirm_live_tea: Optional[bool],
 ) -> None:
-    """Refuse before any child when live work is requested without confirm, or engine_mode is not auto or live.
-
-    Applies to screening_shortlist, a scenarios list, a stored route,
-    and a sensitivity sweep. Omit is false.
-    """
+    """Refuse an engine_mode that is not auto or live, and live runs nobody confirmed, before any of them starts."""
     named_mode = str(engine_mode or "auto")
     if named_mode.strip().casefold() not in _ENGINE_MODES:
         raise _ScenarioInputError(
@@ -155,11 +169,13 @@ def _refuse_unconfirmed_live_tea(
     if n_live <= 0 or confirm_live_tea is True:
         return
     seconds = _LIVE_TEA_SECONDS_PER_PAIR
-    # A stored plant that matches the twelve but not the switches is never served; say which switch differs.
+    # A stored plant with the same required fields but other switches is never served; say which switch differs.
     other_plants = [
         {"cache_record_label": analog.get("label"), "flowsheet_switch_deltas": deltas}
         for config, flag in zip(configs, live_flags)
-        if flag and (analog := _record_for_design_point(config)) is not None and (deltas := _flowsheet_switch_deltas(config))
+        if flag
+        and (analog := _record_for_design_point(config)) is not None
+        and (deltas := _flowsheet_switch_deltas(config))
     ]
     raise _ScenarioInputError(
         "live TEA children require confirm_live_tea=true",
@@ -222,21 +238,12 @@ def lookup_admitted_process_records(
     allow_partial_campaign: bool = False,
     **kwargs: Any,
 ) -> str:
-    """Query exact admitted BioSTEAM records without requiring a stored route.
+    """The stored plants that match a question, as they were stored. Nothing is interpolated and nothing is run.
 
-    Admitted-cache lookup still requires a target polymer. Campaign lookup
-    (`source=campaign`) requires campaign_fingerprint and locates the
-    campaign through DISSOLVE_CAMPAIGN_REGISTRY; it does not ingest JSONL
-    into the admitted cache. Solvent, energy cases, exact dissolution
-    temperature, exact plant capacity, and sensitivity labels are optional
-    filters. With no sensitivity labels, the canonical C1/C2/C3 energy-case
-    records are returned. Sensitivity labels accept the seven admitted axes
-    (solvent price, plant scale, solvent loss, dissolution temperature,
-    precipitation temperature, feedstock distance, and feed composition) or an
-    exact cache record label. Returned cache records retain their full
-    configuration, economics, LCA, and normalized operations payloads. No
-    interpolation, surrogate, or live provider is used. Unknown extra keys
-    refuse unknown_process_field.
+    source="admitted_cache" needs a target polymer. Solvent, energy cases, dissolution temperature, plant capacity and
+    sensitivity labels filter further; without sensitivity labels the C1, C2 and C3 records come back. A label is one of
+    the seven axes or the exact label of a record.
+    source="campaign" needs campaign_fingerprint and finds the campaign through DISSOLVE_CAMPAIGN_REGISTRY.
     """
     tool = "lookup_admitted_process_records"
     if kwargs:
@@ -359,7 +366,7 @@ _LOOKUP_FILTER_FIELDS = frozenset({
 
 
 def _screen_to_economics_order_token(value: Any) -> str:
-    """Closed composition choice. Omitted is independent. Do not invent a router."""
+    """The requested order of screening and economics; independent when it was left out."""
     if value in (None, ""):
         return "independent"
     if isinstance(value, str):
@@ -590,25 +597,16 @@ def evaluate_process(
 ) -> str:
     """Plant economics (TEA/LCA) by mode. lookup: stored records; lookup_filter takes target_polymer, solvent, energy_cases, sensitivity_axes (such as ["solvent_price"]) and record_form, or source="campaign" with campaign_fingerprint for a registered campaign of already-run plants (leave the fingerprint out to list campaigns). evaluate: process_config (one plant) or process_configs (several) with the public fields target_polymer, solvent, target_mass_percent, processing_capacity_mt_per_yr, energy_case, dissolution_temperature_c, precipitation_temperature_c, solvent_price_usd_per_kg, solvent_loss_pct, feedstock_distance_km, dissolution_capacity and labor_cost_usd_per_employee_yr, all required (flowsheet switches and financial coefficients left out take the first-run defaults). sensitivity: process_config plus the top-level parameter (a field such as solvent_price) and optional values. route: costs a route from plan_multistage_separation, given the top-level handle and row_id (the route's rank), with optional top-level processing_capacity_mt_per_yr, energy_case and precipitation_temperature_c. confirm_live_tea=true runs live BioSTEAM when no stored record matches.
 
-    Closed mode: lookup, evaluate, sensitivity, route. lookup uses
-    lookup_filter; evaluate uses process_config or process_configs,
-    or screening_shortlist plus held_process_basis; sensitivity uses
-    process_config plus parameter; route uses handle plus row_id,
-    never last_route. Stage mass percent and capacity after the first
-    come from the D-18 overlay, or the stage refuses. Identity is
-    dissolved_polymer; a mismatch is stage_identity_mismatch.
-    Closed screen_to_economics_order: omitted is independent. This wrap
-    does not wait on safety and does not invent a router.
-    confirm_live_tea applies to evaluate, sensitivity, and route; omit is
-    false. A live or auto expansion that would start children refuses
-    live_tea_cost_confirmation_required until it is true. engine_mode is
-    named on that refusal.
-    lookup_admitted_process_records, evaluate_tea_lca_scenarios,
-    analyze_tea_sensitivity, and evaluate_stored_route_tea_lca remain
-    Python engines; they are not registry names. The remaining TEA
-    names still serve.
-    Top-level lookup selectors refuse not_applicable_in_mode; they live
-    on lookup_filter. Optimization is not a mode. Not a ranking.
+    mode decides which arguments are read; the arguments of another mode are refused (not_applicable_in_mode).
+    lookup:      lookup_filter, which holds the lookup selectors.
+    evaluate:    process_config or process_configs, or screening_shortlist with held_process_basis.
+    sensitivity: process_config with parameter.
+    route:       handle with row_id. The feed and capacity of a later stage follow from the earlier ones. A stage whose
+                 result names another polymer than the step is refused (stage_identity_mismatch).
+
+    Except in lookup, a call that would start live runs is refused (live_tea_cost_confirmation_required) until
+    confirm_live_tea is true. screen_to_economics_order is only repeated in the answer; nothing waits for a safety
+    answer.
     """
     tool = "evaluate_process"
     # parameter and values are in the schema because the model otherwise puts the swept field inside process_config;
@@ -695,15 +693,10 @@ def rank_landscape(
 ) -> str:
     """Rank already-run process rows (a handle, or a registered campaign by campaign_fingerprint; leave both out to list campaigns), or rerank a plan handle (source=planner_routes; objective max_stage_chem21 = CHEM21 worst of S/H/E, the default CHEM21 rerank; max_stage_chem21_safety = Safety sub-score only). Does not spawn BioSTEAM.
 
-    source=process_rows ranks a tool-1 handle (evaluate batch, admitted
-    lookup, or sensitivity) at the configs those rows were run at, or locates a campaign
-    through DISSOLVE_CAMPAIGN_REGISTRY and campaign_fingerprint. The usable
-    projection returns the landscape AND the frontier. Held-field mismatch
-    is not a ranking. This is a ranking of runs that already exist, not an
-    optimizer: choosing a wash sequence and downstream technology is
-    optimize_waste_pathway.
-    Closed screen_to_economics_order: omitted is independent. Ranking
-    does not wait on safety and does not invent a router.
+    source=process_rows ranks the rows of an earlier evaluate, lookup or sensitivity answer, or of a registered campaign
+    (campaign_fingerprint, found through DISSOLVE_CAMPAIGN_REGISTRY), each at the plant it was run at. The answer holds
+    the landscape and its frontier. A requested field that differs from what the campaign held is refused. Choosing a
+    wash sequence and a downstream technology is optimize_waste_pathway.
     """
     tool = "rank_landscape"
     if unexpected:
@@ -811,24 +804,12 @@ def evaluate_tea_lca_scenarios(
     confirm_live_tea: Optional[bool] = None,
     **kwargs: Any,
 ) -> str:
-    """Evaluate complete independent scenarios, or fill omitted fields from a handle.
+    """Cost several independent plants in one call, up to 20.
 
-    Each scenario requires the twelve public D-8 process fields unless a
-    prior economics handle supplies the omitted ones. screening_shortlist.v1
-    plus held_process_basis.v1 expands to one complete process_config per
-    item (three from_screen, nine supplied). The same shortlist may inherit
-    the nine from an economics handle when held_process_basis is omitted.
-    temperature_c maps to dissolution_temperature_c only on that handoff.
-    confirm_live_tea applies to screening_shortlist and to a scenarios
-    list; omit is false. engine_mode=live, or auto with a cache miss,
-    refuses live_tea_cost_confirmation_required until confirm_live_tea
-    is true. Unknown extra keys refuse unknown_process_field. Wrong-mode scalars
-    (lookup selectors, energy_cases, record_form, requested_metrics,
-    parameter / values / analysis_mode / metric) refuse
-    not_applicable_in_mode. Omitted
-    switches and coefficients keep the production plant. This is not a
-    third public TEA name and does not fill the nine from a cache pair or
-    a screening payload.
+    A scenario gives all twelve required plant fields, or a handle of an earlier economics answer supplies the ones it
+    leaves out. screening_shortlist with held_process_basis (or with such a handle) makes one plant per shortlist item:
+    three fields from the item, the nine others held for all. Live runs need confirm_live_tea=true. Arguments of another
+    mode are refused (not_applicable_in_mode), and so are unknown ones (unknown_process_field).
     """
     tool = "evaluate_tea_lca_scenarios"
     try:
@@ -1006,13 +987,11 @@ def evaluate_stored_route_tea_lca(
     compare_route_variants: bool = False,
     confirm_live_tea: Optional[bool] = None,
 ) -> str:
-    """Evaluate every dissolution stage of the stored route that evaluate_process(mode="route") read from a handle.
+    """Cost every dissolution stage of the route that evaluate_process(mode="route") read from a handle.
 
-    A feed_polymers list that names other polymers than the route returns a process-basis gap. One or more
-    `comparison_capacities_mt_per_yr` compare the same route across scales; the first processing capacity is the
-    baseline. A request to choose products by value returns a typed portfolio-basis gap: the model never makes that
-    choice. confirm_live_tea applies here as on evaluate; omit is false. engine_mode=live, or auto with a cache miss,
-    refuses live_tea_cost_confirmation_required until confirm_live_tea is true.
+    A feed_polymers list that names other polymers than the route, and a request to choose products by value, are
+    answered with what is missing: no route and no product is chosen here. comparison_capacities_mt_per_yr costs the
+    same route at several scales; the first processing capacity is the baseline. Live runs need confirm_live_tea=true.
     """
     tool = "evaluate_stored_route_tea_lca"
     given = {"processing_capacity": processing_capacity_mt_per_yr, "product_capacity": product_capacity_mt_per_yr}
@@ -1097,21 +1076,11 @@ def analyze_tea_sensitivity(
     confirm_live_tea: Optional[bool] = None,
     **kwargs: Any,
 ) -> str:
-    """Run a deterministic parameter sweep/tornado slice or sampled uncertainty summary.
+    """Vary one field of a plant and report one metric at each value.
 
-    The baseline requires the same complete twelve public D-8 fields as
-    evaluate unless a prior economics handle supplies the omitted ones.
-    With values omitted, exact cached one-at-a-time variants are discovered
-    around that baseline. Supported parameter names are every numeric
-    scenario field the worker consumes, including dissolution_capacity
-    and labor_cost. `uncertainty` describes only the supplied/discovered
-    scenario sample; it is not a probabilistic Monte Carlo claim. This is
-    not a cache-pair fill and not a screening payload. screening_shortlist
-    and held_process_basis refuse not_applicable_in_mode; they expand only
-    on evaluate. confirm_live_tea applies here as on evaluate; omit is
-    false. engine_mode=live, or auto with a cache miss, refuses
-    live_tea_cost_confirmation_required until confirm_live_tea is true.
-    Unknown leftover extras refuse unknown_process_field.
+    The plant is given as for evaluate. Without values, every stored plant that differs from it in this field only is
+    used. analysis_mode names the summary: sweep, tornado, or uncertainty, which describes the values that were run and
+    is not a probability distribution. Live runs need confirm_live_tea=true.
     """
     tool = "analyze_tea_sensitivity"
     try:

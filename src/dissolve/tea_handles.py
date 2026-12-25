@@ -127,7 +127,7 @@ _WASH_BASIS_FIELDS = (
 
 
 def _tea_route_step_kind(item: Mapping[str, Any] | None) -> str:
-    """Wash vs dissolution. Never infer wash from a polymer name."""
+    """wash or dissolution. A step that says neither is a dissolution when it names a polymer, else a wash."""
     if not isinstance(item, Mapping):
         return "dissolution"
     kind = str(item.get("step_kind") or "").strip().casefold()
@@ -163,7 +163,7 @@ def _stage_identity(
 
 
 def _stage_visible(ident: tuple[str, str, float | None, str]) -> bool:
-    """Washes are visible by step_kind, not by a polymer sentinel."""
+    """False for a step that dissolves no polymer and is not a wash."""
     return bool(ident[0]) or ident[3] == "wash"
 
 
@@ -396,7 +396,7 @@ def _expand_screening_evaluate_handoff(
     *,
     nine_origin: str = "supplied",
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Compose 3 from_screen + 9 supplied or inherited. Not a cache-pair fill."""
+    """One plant per shortlist item: three fields from the item, the nine others held for all."""
     _check_screening_shortlist(shortlist)
     _check_held_process_basis(held)
     items = shortlist["items"]
@@ -497,7 +497,7 @@ def _select_economics_handle_row(
 def _flatten_grouped_landscape_points(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Grouped fronts nest the ranked points. Inherit reads those points."""
+    """A grouped landscape keeps its points inside the groups; here they are in one list."""
     if not rows or not all(isinstance(row, dict) for row in rows):
         return rows
     if any(_executed_public_config(row) is not None for row in rows):
@@ -516,7 +516,7 @@ def _economics_handle_rows(stored: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _load_economics_inherit(handle: Any, row_id: Any) -> dict[str, Any]:
-    """Copy executed twelve from a prior economics handle. Not a screen."""
+    """The plant of one row of an earlier economics answer."""
     token, stored = _stored_handle(handle)
     try:
         rows = _economics_handle_rows(stored)
@@ -573,11 +573,10 @@ def _compose_evaluate_scenarios(
     dict[str, str] | None,
     list[dict[str, str]] | None,
 ]:
-    """Resolve evaluate composition, including handle inherit.
+    """The plants of an evaluate call, and where their fields came from.
 
-    Complete twelve-field scenarios run as sent. Incomplete follow-up
-    copies omitted fields from an economics handle. A screening payload
-    cannot be that handle.
+    A scenario with all twelve required fields runs as sent. One that lacks some takes them from a row of an earlier
+    economics answer; a screening answer cannot supply them.
     """
     has_scenarios = isinstance(scenarios, list) and bool(scenarios)
     has_shortlist = screening_shortlist is not None
@@ -653,7 +652,7 @@ def _compose_sensitivity_scenario(
     handle: Any,
     row_id: Any,
 ) -> tuple[dict[str, Any], dict[str, str] | None]:
-    """Fill a sensitivity baseline from an economics handle. Not a screen."""
+    """The plant a sweep starts from. Fields it lacks come from a row of an earlier economics answer."""
     handle_present = isinstance(handle, str) and bool(handle.strip())
     complete = _scenario_has_complete_twelve(scenario)
     if row_id is not None and not handle_present and not complete:
@@ -722,7 +721,7 @@ def _load_stored_route_from_handle(
     handle: Any,
     row_id: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Route identity from handle + row_id. Never last_route."""
+    """The route that handle and row_id name, from the plan stored under the handle."""
     token, stored = _stored_handle(handle)
     exact = stored.get("exact")
     source_tool = stored.get("tool")

@@ -23,7 +23,6 @@ from dissolve import (
     agent,
     contaminant_removal,
     contaminants,
-    separation,
     tea,
     tea_handles,
     tea_live,
@@ -6489,7 +6488,7 @@ def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve():
         engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
-    assert payload.get("missing") == list(tea_schema._D8_REMAINDER_PUBLIC_FIELDS)
+    assert payload.get("missing") == list(tea_schema._ROUTE_REMAINDER_PUBLIC_FIELDS)
     assert payload.get("comparison_rows") is None or "comparison_rows" not in payload
     assert payload.get("cache_match_status") is None
 
@@ -6502,7 +6501,7 @@ def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve():
         engine_mode="auto",
     ))
     assert payload.get("error_code") == "incomplete_process_config"
-    assert payload.get("missing") == list(tea_schema._D8_REMAINDER_PUBLIC_FIELDS)
+    assert payload.get("missing") == list(tea_schema._ROUTE_REMAINDER_PUBLIC_FIELDS)
 
 
 # --- from test_sensitivity_capacity_labor.py: Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.

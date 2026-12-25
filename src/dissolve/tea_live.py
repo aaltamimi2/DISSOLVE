@@ -24,7 +24,7 @@ _LIVE_PROCESS_MODEL_RELATIVE_PATH = Path("plastics/strap/process_model.py")
 _LIVE_BIOREFINERIES_VERSION = "2.34.10"
 _LIVE_RUNTIME_DISTRIBUTIONS = ("biosteam", "thermosteam", "biorefineries")
 
-#: The live-TEA worker environment a source checkout sets up next to the code (kept out of git).
+# The worker environment a source checkout sets up next to the code (kept out of git).
 _REPO_TEA_PYTHON = Path(__file__).resolve().parents[2] / ".venv-tea" / "bin" / "python"
 
 
@@ -42,7 +42,7 @@ def _tea_worker_python() -> str:
 
 
 def _tea_worker_source_provenance() -> tuple[dict[str, Any], Optional[str]]:
-    """Bind child execution to the same worker source imported by the parent."""
+    """The path and hash of the worker file this process imported. A run must use the same file."""
     worker_path = Path(str(tea_worker.__file__)).resolve()
     provenance: dict[str, Any] = {"worker_source_path": str(worker_path)}
     try:
@@ -57,7 +57,7 @@ def _tea_worker_source_provenance() -> tuple[dict[str, Any], Optional[str]]:
 
 
 def _tea_worker_environment() -> dict[str, str]:
-    """Expose this source tree and the optional process model to the worker."""
+    """The worker's environment, with this source tree and the plastics package on its import path."""
     environment = os.environ.copy()
     python_paths = [str(Path(__file__).resolve().parents[1])]
     if (plastics := tea_polymer_parameters.resolve_plastics_path()) is not None:
@@ -73,7 +73,7 @@ def _tea_worker_environment() -> dict[str, str]:
 
 
 def _expected_live_runtime_versions() -> dict[str, str]:
-    """Read cache simulator pins plus the compatible Biorefineries release."""
+    """The package versions the stored grid was made with, and the Biorefineries release that goes with them."""
     generator = cache_payload().get("generator") or {}
     expected = {
         "biosteam": str(generator.get("biosteam_version") or "").strip(),
@@ -101,7 +101,7 @@ def _python_meets_live_requirement(version: str) -> bool:
 def _probe_live_runtime_versions(
     worker_python: str,
 ) -> tuple[Optional[dict[str, str]], Optional[str]]:
-    """Resolve distributions in the selected worker without importing BioSTEAM."""
+    """The versions installed in the worker's interpreter, read without importing BioSTEAM."""
     probe = (
         "import json, platform\n"
         "from importlib.metadata import version\n"
@@ -144,7 +144,7 @@ def _probe_live_runtime_versions(
 
 
 def _live_process_model_provenance(path: str) -> tuple[dict[str, Any], Optional[str]]:
-    """Hash the configured physics source against the admitted cache pin."""
+    """The hash of the configured process model, compared with the one the stored grid was made with."""
     expected = str(
         (cache_payload().get("generator") or {}).get("process_model_sha256") or ""
     ).strip().casefold()
@@ -177,7 +177,7 @@ def _live_process_model_provenance(path: str) -> tuple[dict[str, Any], Optional[
 
 
 def _live_cited_package_provenance(path: str) -> tuple[dict[str, Any], Optional[str]]:
-    """Hash the package files the expert table cites, not only process_model.py."""
+    """The hashes of the plastics package files that the parameter table cites."""
     root = Path(path).expanduser().resolve()
     try:
         cited = tea_polymer_parameters.cited_strap_source_provenance(root)
@@ -324,12 +324,9 @@ def live_engine_status() -> dict[str, Any]:
     return _handshake_status(known)
 
 
-# Live BioSTEAM never runs in this process. The 3.12 interpreter is a
-# subprocess that runpy-executes tea_worker.py across a JSON boundary.
-# Importing dissolve.tea_worker (or python -m dissolve.tea_worker) in that
-# interpreter loads dissolve.__init__ → registry → thermodynamics → duckdb.
-# ModuleNotFoundError: duckdb there is a wrong entry point, not a missing
-# live-TEA dependency. duckdb belongs to the parent engine.
+# BioSTEAM never runs in this process: another interpreter (Python 3.12) runs the file tea_worker.py and answers in
+# JSON. That interpreter must not import the dissolve package, which needs duckdb. "ModuleNotFoundError: duckdb" from it
+# means a wrong entry point, not a missing dependency.
 LIVE_TEA_EXECUTION_PATH = (
     "Live TEA is a two-environment path: this process never imports BioSTEAM; "
     "DISSOLVE_TEA_PYTHON runs src/dissolve/tea_worker.py as a subprocess via "
@@ -392,11 +389,9 @@ def _live_environment_problems(
 
 
 def live_environment_report() -> dict[str, Any]:
-    """Diagnose the two-environment live TEA path without importing BioSTEAM.
+    """What the doctor prints about live TEA: the interpreter and the plastics package it needs, and what is missing.
 
-    The default repo interpreter is 3.11; live execution needs 3.12 plus
-    unpublished plastics 0.1.4. Doctor uses this so that fact is visible
-    before anyone rediscovers it at the moment of failure.
+    BioSTEAM is not imported.
     """
     status = live_engine_status()
     configured_python = _configured_tea_python()
@@ -454,7 +449,7 @@ _LIVE_CHILD_HANDSHAKE_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 
 
 def _child_handshake_started(result: dict[str, Any]) -> bool:
-    """True when the documented child started and wrote named JSON."""
+    """True when the worker started and gave its refusal of the handshake polymer."""
     return (
         result.get("success") is False
         and result.get("error_type") == "unsupported_live_target"
@@ -468,11 +463,10 @@ def live_child_handshake(
     *,
     timeout_seconds: int = 30,
 ) -> dict[str, Any]:
-    """Launch the exact runpy child readiness claims to be ready.
+    """Start the worker as a run starts it, and let it refuse a polymer it has no model for.
 
-    A refused target binds bootstrap and JSON without BioSTEAM. Hashes
-    and dependency probes are not a substitute: they declared the
-    5c0f4be child ready while it died before writing JSON.
+    Matching hashes and versions do not show that the program can start and answer in JSON. This does, without the time
+    that importing BioSTEAM takes.
     """
     key = (
         _tea_worker_python(),
@@ -500,15 +494,10 @@ def live_child_handshake(
     return result
 
 
-# Execute the exact file whose digest the parent has admitted.
-# ``-m dissolve.tea_worker`` imports the package registry first,
-# leaking unrelated engine dependencies into the isolated TEA
-# environment before the worker can reach its JSON boundary.
-# Executing that file as a script is also unsafe: its package
-# directory becomes sys.path[0] and shadows the scientific
-# ``thermo`` package with the sibling dissolve module. A -c
-# bootstrap keeps the source root as sys.path[0], while runpy
-# still sets __file__ to the admitted path for the handshake.
+# Run exactly the file whose hash was checked. "-m dissolve.tea_worker" would import the whole package first, with
+# dependencies the TEA environment does not have. Running the file as a script would put its folder first on the import
+# path, where a module of this package can hide a scientific package of the same name. With -c the source root is first,
+# and runpy still sets __file__ to the checked path, which the worker reports back.
 LIVE_WORKER_RUNPY_BOOTSTRAP = (
     "import runpy,sys;"
     "worker_path=sys.argv.pop(1);"
@@ -522,10 +511,7 @@ def live_worker_runpy_argv(
     python: Optional[str] = None,
     worker_path: Optional[str] = None,
 ) -> list[str]:
-    """Exact argv ``_launch_live_worker`` uses. Tests must reuse this.
-
-    A refused target (PU) binds bootstrap and JSON without BioSTEAM.
-    """
+    """The command that starts the worker. Tests use it too, so that they start what a run starts."""
     return [
         python or _tea_worker_python(),
         "-c",
@@ -542,7 +528,7 @@ def _launch_live_worker(
     environment: dict[str, str],
     provenance: dict[str, Any],
 ) -> dict[str, Any]:
-    """Run one fresh worker and verify its source handshake."""
+    """Run one fresh worker and check that it ran the expected source file."""
     try:
         completed = subprocess.run(
             live_worker_runpy_argv(
@@ -735,12 +721,9 @@ def _checked_live_status() -> dict[str, Any]:
 def _require_live_parameter_standing(
     result: dict[str, Any], config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Refuse to serve a live number whose process standing is missing.
+    """Add the standing of the process parameters to a live result; a number without it is not served.
 
-    The parameter surface is the authority, not the worker's word.
-    Overlay standing from the table on every live success. A provisional
-    result without ``process_parameter_status`` is not served — same
-    shape as gate_tea (number + standing) and D-8 (structural flag).
+    The standing comes from the parameter table, whatever the worker reported.
     """
     polymer = str(
         config.get("target_plastic") or result.get("target_plastic") or ""

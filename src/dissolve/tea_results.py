@@ -30,11 +30,7 @@ def _sensitivity_row_process_fields(
     config: dict[str, Any],
     source: Any = None,
 ) -> dict[str, Any]:
-    """Executed twelve, comparison axes, and standing on a sensitivity row.
-
-    Rank reads these as process_rows at the recorded bases. Tornado stays
-    a tool-1 operation; this is not a rank_landscape payload.
-    """
+    """The plant and the main results of one sweep row, in the columns rank_landscape reads."""
     public = {
         public_name: config.get(internal)
         for internal, public_name in _DESIGN_POINT_PUBLIC_FIELDS
@@ -66,7 +62,7 @@ _SAFETY_STANDING_STATUSES = frozenset({
 
 
 def _comparison_safety_standing(source: Any = None) -> dict[str, Any]:
-    """Producer default: no safety call was made. Pass on a legal bound object."""
+    """The safety standing the result carries, else not_requested: costing makes no safety call."""
     if isinstance(source, dict):
         bound = source.get("safety_standing")
         if isinstance(bound, dict):
@@ -77,7 +73,7 @@ def _comparison_safety_standing(source: Any = None) -> dict[str, Any]:
 
 
 def _executed_stage_polymer(result: dict[str, Any]) -> str:
-    """Identity the stage actually costed. D-19 compares this to dissolved_polymer."""
+    """The polymer a stage was costed for, by its own result. It must be the one the step dissolves."""
     config = result.get("config") if isinstance(result.get("config"), dict) else {}
     for key in ("target_plastic", "target_polymer"):
         value = result.get(key)
@@ -121,10 +117,10 @@ def _finite_served_number(value: Any) -> bool:
 
 
 def _coerce_nonfinite_served_tea(result: dict[str, Any]) -> dict[str, Any]:
-    """Refuse success when a served TEA metric is not finite.
+    """Turn a success without a finite selling price, capital or operating cost into a failure.
 
-    Bound to the metric, not to an input such as 100 wt%. Idempotent on
-    already-failed results. Parent-side counterpart of the worker refusal.
+    It looks at the numbers, not at the inputs that can cause them (such as a feed of one polymer). The worker refuses
+    by the same rule. A failed result comes back unchanged.
     """
     if not isinstance(result, dict) or result.get("success") is not True:
         return result
@@ -152,10 +148,9 @@ def _coerce_nonfinite_served_tea(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _coerce_nonfinite_served_gwp(result: dict[str, Any]) -> dict[str, Any]:
-    """Type a success-with-null GWP so evaluate all-fail is not an untyped drop.
+    """Turn a success without a finite GWP into a failure with its own error type.
 
-    Not a D-23 TEA type. Idempotent on already-failed results. Evaluate-batch
-    only: sensitivity of an MSP axis must not die because GWP is missing.
+    Used for evaluate and for route stages. A sweep of the selling price does not need the GWP.
     """
     if not isinstance(result, dict) or result.get("success") is not True:
         return result
@@ -174,12 +169,7 @@ def _coerce_nonfinite_served_gwp(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _all_fail_error_code(failures: Sequence[dict[str, Any]]) -> str:
-    """Promote a homogeneous classified all-fail onto the envelope error_code.
-
-    Mixed or untyped failures stay ``no_simulation_result``. Same rule the
-    two older classified types already used; D-23 types and typed null GWP
-    join that set.
-    """
+    """The error code when every scenario failed: the failures' own type when they share one of the listed ones."""
     classified = {str(row.get("error_type") or "") for row in failures}
     if len(classified) == 1:
         token = next(iter(classified))
@@ -189,11 +179,7 @@ def _all_fail_error_code(failures: Sequence[dict[str, Any]]) -> str:
 
 
 def _evaluate_row_usable(row: dict[str, Any]) -> bool:
-    """Batch-evaluate counterpart of sensitivity's metric_value is not None.
-
-    A success flag with a null MSP is not a completed scenario. GWP is
-    required too so the comparison sort never calls float on None.
-    """
+    """A row that can be compared: a success with a finite selling price and GWP."""
     return bool(
         row.get("success")
         and _finite_served_number(row.get("msp_usd_per_kg"))
