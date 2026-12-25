@@ -1,7 +1,6 @@
 """Literature tests."""
 from __future__ import annotations
 
-import ast
 import copy
 import gzip
 import hashlib
@@ -104,16 +103,32 @@ def _projection(rows: list[dict]) -> list[dict]:
     return [{key: row[key] for key in IDENT_FIELDS} for row in rows]
 
 
-def test_a1l_production_weights_ident():
-    source = Path(research.__file__).read_text()
-    assert "_HYBRID_DENSE_WEIGHT = 0.55\n" in source
-    assert "_HYBRID_SPARSE_WEIGHT = 0.40\n" in source
+def test_a1l_production_weights_ident(monkeypatch):
     assert research._HYBRID_DENSE_WEIGHT == 0.55
     assert research._HYBRID_SPARSE_WEIGHT == 0.40
-    assert "engine_e2e" not in source
-    assert "low_retrieval_confidence=not rows or top_score < 0.15" in source
-    assert "_ABSTENTION_FLOOR" not in source
-    assert "_COVERAGE_FLOOR" not in source
+    index = _index([_chunk("c-a", "alpha solvent"), _chunk("c-b", "alpha beta gamma delta"), _chunk("c-c", "other")])
+    index["dense"]["vectors"] = [_unit(1.0), _unit(0.5), _unit(0.0)]
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
+    rows = research._search_index(index, "alpha", 3, "hybrid")
+    assert {row["chunk_id"] for row in rows} == {"c-a", "c-b"} and rows[0]["final_score"] != rows[1]["final_score"]
+    for row in rows:
+        parts = 0.55 * row["dense_score"] + 0.40 * row["sparse_score"] + row["section_boost"]
+        assert row["final_score"] == pytest.approx(parts, abs=1e-5)
+
+
+@pytest.mark.parametrize("top_score,low", [(0.1499, True), (0.15, False), (0.2, False), (None, True)])
+def test_a_weak_best_match_is_reported_as_low_confidence(monkeypatch, top_score, low):
+    index = _index([_chunk("c-a", "alpha methods solvent")])
+    search = research._search_index
+
+    def scored(*args, **kwargs):
+        return [] if top_score is None else [{**search(*args, **kwargs)[0], "final_score": top_score}]
+
+    monkeypatch.setattr(research, "_load_index", lambda knowledgebase: index)
+    monkeypatch.setattr(research, "_search_index", scored)
+    data = parse_tool_result(research.search_literature_corpus("alpha", retrieval_mode="sparse"))["data"]
+    assert (data["top_score"], data["low_retrieval_confidence"]) == (top_score or 0.0, low)
+    assert data["floor"] is None  # a floor comes from the index, and this one names none
 
 
 def test_a1l_search_defaults_and_ingest_home():
@@ -539,15 +554,15 @@ def test_c25_glyphs_and_elsevier_acute_on_fixture():
     assert "°C" in text
 
 
-def test_c26_figure_artifacts_missing_absent_from_code_and_payload():
-    source = inspect.getsource(research.build_canonical_document)
-    source += inspect.getsource(research._m3_repair)
-    source += Path(research.__file__).read_text(encoding="utf-8")
-    assert "figure_artifacts_missing" not in source
-    parsed = _parsed([_block(block_id="B1", kind="paragraph", text="plain")])
+def test_c26_a_figure_without_its_picture_is_not_flagged():
+    parsed = _parsed([
+        _block(block_id="B1", kind="paragraph", text="plain"),
+        _block(block_id="P1", kind="figure", text="a picture"),
+        _block(block_id="C1", kind="caption", text="Fig. 1", caption_ref="#/pictures/0"),
+    ])
     doc = research.build_canonical_document(parsed)
-    assert "figure_artifacts_missing" not in doc
-    assert "figure_artifacts_missing" not in (doc.get("quality_flags") or [])
+    assert doc["quality_flags"] == []
+    assert "figure_artifacts_missing" not in json.dumps(doc)
 
 
 @needs_audit
@@ -561,16 +576,16 @@ def test_measurement_scripts_deleted_the_block_key_allowlist():
         assert "figure_artifacts_missing" not in text
 
 
-def test_canonical_writer_has_no_key_allowlist_tuple():
-    tree = ast.parse(inspect.getsource(research.build_canonical_document))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Tuple, ast.List)) and len(node.elts) >= 6:
-            names = []
-            for elt in node.elts:
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                    names.append(elt.value)
-            if {"block_id", "kind", "reading_order", "page", "text"} <= set(names):
-                pytest.fail(f"allowlist of block keys in writer: {names}")
+def test_canonical_writer_keeps_every_key_the_parser_gives():
+    """Only the keys the writer replaces are dropped; one it has never seen is kept."""
+    unknown = {"parser_extra": "keep-me", "nested": {"rows": [1, 2.5, None]}, "flag": False}
+    given = _block(block_id="B1", kind="paragraph", text="plain", section_path=["Methods"], confidence=0.25,
+                   footnote_refs=["F1"], caption_ref="#/pictures/0", page=7, extra=unknown)
+    [block] = research.build_canonical_document(_parsed([given]))["blocks"]
+    replaced = {"section_path": "nearest_preceding_heading", _HEADING_FILL: "nearest_preceding_heading_origin"}
+    assert {key: block[replaced.get(key, key)] for key in given} == given
+    assert set(block) == set(given) - set(replaced) | set(replaced.values()) | {
+        "char_start", "char_end", "caption_ref_origin"}
 
 
 def test_picture_and_claim_store_as_other_not_figure():
