@@ -505,10 +505,13 @@ def pareto_front(candidates: Sequence[Candidate], x: str, y: str) -> list[Candid
     return sorted(front, key=lambda c: c.metric(x))
 
 
-def epsilon_front(problem: PathwayProblem, primary: str, bounded: str, steps: int = 20) -> list[dict[str, Any]]:
+def epsilon_front(
+    problem: PathwayProblem, primary: str, bounded: str, steps: int = 20,
+) -> tuple[list[dict[str, Any]], bool]:
     """Epsilon-constraint sweep: optimize the primary objective while the bounded metric is held to a moving limit.
 
-    The bounded metric sweeps from its worst to its best value over the candidates. Repeated answers collapse to one.
+    The bounded metric sweeps from its worst to its best value over the candidates. Returns the distinct answers, each at the
+    first limit that gave it, and whether the MILP agreed with enumeration at every limit, a repeated answer's included.
     """
     if primary == bounded or primary not in METRICS or bounded not in METRICS:
         raise ValueError(f"primary and bounded must be two different metrics from {METRICS}")
@@ -518,15 +521,17 @@ def epsilon_front(problem: PathwayProblem, primary: str, bounded: str, steps: in
     start, stop = (max(values), min(values)) if bounded == "emissions" else (min(values), max(values))
     points: list[dict[str, Any]] = []
     seen: set[str] = set()
+    agrees = True
     for k in range(max(2, steps)):
         epsilon = start + (stop - start) * k / (max(2, steps) - 1)
         answer = optimize(problem, objective, {bounded: (sense, epsilon)})
+        agrees = agrees and answer["agrees_with_enumeration"]
         cand = answer["candidate"]
         if cand is None or cand.label in seen:
             continue
         seen.add(cand.label)
-        points.append({"epsilon": epsilon, "candidate": cand, "agrees_with_enumeration": answer["agrees_with_enumeration"]})
-    return points
+        points.append({"epsilon": epsilon, "candidate": cand})
+    return points, agrees
 
 
 def with_location(technologies: Sequence[Technology], distances_mile: Mapping[str, float]) -> list[Technology]:

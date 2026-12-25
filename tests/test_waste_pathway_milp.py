@@ -188,10 +188,28 @@ def test_pareto_front_is_non_dominated_and_ordered():
 def test_epsilon_sweep_lands_on_the_exact_front():
     _, problem = _problem()
     front_labels = {c.label for c in wp.pareto_front(problem.candidates, "emissions", "profit")}
-    points = wp.epsilon_front(problem, primary="profit", bounded="emissions", steps=40)
-    assert points and all(p["agrees_with_enumeration"] for p in points)
+    points, agrees = wp.epsilon_front(problem, primary="profit", bounded="emissions", steps=40)
+    assert points and agrees is True
     assert {p["candidate"].label for p in points} <= front_labels
     assert {"no wash + lf"} <= {p["candidate"].label for p in points}
+
+
+def test_one_disagreement_anywhere_in_the_sweep_is_reported(monkeypatch):
+    _, problem = _problem()
+    points, agrees = wp.epsilon_front(problem, primary="profit", bounded="emissions", steps=30)
+    assert agrees is True and len(points) < 30  # so most limits repeat an answer
+    solve, solves = wp.solve_milp, []
+
+    def fails_at(step):
+        def milp(candidates, objective, limits):
+            solves.append(limits)
+            return (None, "failed") if len(solves) == step else solve(candidates, objective, limits)
+        return milp
+
+    for step in range(1, 31):
+        solves.clear()
+        monkeypatch.setattr(wp, "solve_milp", fails_at(step))
+        assert wp.epsilon_front(problem, primary="profit", bounded="emissions", steps=30) == (points, False), step
 
 
 def test_location_scenario_changes_only_downstream_distances():
@@ -389,8 +407,8 @@ def test_every_pair_of_metrics_gives_a_non_dominated_front(x, y):
 @pytest.mark.parametrize("bounded, primary", [(a, b) for a, b in _PAIRS] + [(b, a) for a, b in _PAIRS])
 def test_epsilon_sweep_in_either_direction_agrees_with_enumeration_and_stays_on_the_front(bounded, primary):
     _, problem = _problem()
-    points = wp.epsilon_front(problem, primary=primary, bounded=bounded, steps=40)
-    assert points and all(p["agrees_with_enumeration"] for p in points)
+    points, agrees = wp.epsilon_front(problem, primary=primary, bounded=bounded, steps=40)
+    assert points and agrees is True
     front = wp.pareto_front(problem.candidates, bounded, primary)
     keys = {(round(f.metric(bounded), 6), round(f.metric(primary), 6)) for f in front}
     for p in points:  # a point the sweep reports is non-dominated for this pair

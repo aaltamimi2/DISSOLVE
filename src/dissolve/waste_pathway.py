@@ -466,13 +466,13 @@ def _unwashed_options(problem: milp.PathwayProblem) -> list[dict[str, Any]]:
 def _front_answer(problem: milp.PathwayProblem, front: list[milp.Candidate], pareto: str, figure_file: str | None) -> dict[str, Any]:
     """One trade-off: the exact front, and whether the epsilon-constraint sweep of the MILP finds the same points."""
     bounded, primary = _FRONT_PAIRS[pareto]  # the sweep holds the first metric to a limit and optimizes the second
-    sweep = milp.epsilon_front(problem, primary=primary, bounded=bounded, steps=30)
+    sweep, sweep_agrees = milp.epsilon_front(problem, primary=primary, bounded=bounded, steps=30)
     return {
         "display": (f"Pareto front ({pareto.replace('_', ' ')}): {len(front)} non-dominated pathways."
                     + (f" Plot: {figure_file}" if figure_file else "")),
         "analysis_type": "waste_pathway_pareto", "pareto": pareto,
         "frontier_points": [_candidate_row(c) for c in front],
-        "epsilon_sweep_agrees_with_enumeration": all(p["agrees_with_enumeration"] for p in sweep),
+        "epsilon_sweep_agrees_with_enumeration": sweep_agrees,
         "epsilon_sweep_distinct_points": len(sweep),
     }
 
