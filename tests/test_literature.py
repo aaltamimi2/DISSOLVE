@@ -744,14 +744,6 @@ def _ingest_canonical(monkeypatch, tmp_path, canonical: dict, knowledgebase: str
     return research._ingest_inputs([str(path)], [], knowledgebase, 4)
 
 
-def _search_rows(payload: dict) -> list[dict]:
-    data = payload.get("data") or payload
-    value = data.get("results")
-    if isinstance(value, list) and value and isinstance(value[0], dict):
-        return value
-    return []
-
-
 def test_served_table_carries_caption_and_basis(monkeypatch, tmp_path):
     _ingest_canonical(monkeypatch, tmp_path, _canon())
     raw = research.search_literature_corpus(
@@ -773,62 +765,6 @@ def test_parser_supplied_section_may_be_served(monkeypatch, tmp_path):
 
 
 # --- from test_chunk_strategies.py: C6: S0–S5 chunkers and the one-paper scorer. Tiny fixtures. Not C3.
-def _block_chunk_strategies(block_id, kind, text, start, end, heading=None, caption_ref=None, page=1):
-    return {
-        "block_id": block_id, "kind": kind, "text": text,
-        "char_start": start, "char_end": end, "page": page,
-        "nearest_preceding_heading": list(heading or []),
-        "caption_ref": caption_ref, "caption_ref_origin": "bound" if caption_ref else "unbound",
-        "bbox": None, "confidence": 1.0, "footnote_refs": [],
-    }
-
-
-def _canon_chunk_strategies(*, parts: list[tuple[str, str, str]], tables=None, extra_text=""):
-    """parts: (block_id, kind, text). Join with newlines like the canonical builder."""
-    blocks = []
-    cursor = 0
-    texts = []
-    heading: list[str] = []
-    for block_id, kind, text in parts:
-        if texts:
-            cursor += 2
-        start = cursor
-        end = start + len(text)
-        if kind == "heading":
-            heading = [text]
-        blocks.append(_block_chunk_strategies(
-            block_id, kind, text, start, end, heading=heading,
-            page=4 if kind == "table" else 1,
-        ))
-        texts.append(text)
-        cursor = end
-    body = "\n\n".join(texts) + extra_text
-    table_rows = []
-    for block in blocks:
-        if block["kind"] == "table":
-            table_rows.append({
-                "table_id": block["block_id"], "page": 4,
-                "char_start": block["char_start"], "char_end": block["char_end"],
-                "caption_block_id": None, "row_count": 1, "column_count": 1,
-                "cells": [], "grid_complete": True,
-            })
-    return {
-        "schema": "dissolve.canonical-document.v1",
-        "source_pdf_sha256": "ab" * 32,
-        "canonical_text": body,
-        "blocks": blocks,
-        "tables": tables if tables is not None else table_rows,
-        "pages": 4,
-        "parser_backend": "docling",
-        "parser_version": "2.121.0",
-        "fallback_reason": None,
-    }
-
-
-def _pad(char: str, n: int) -> str:
-    return char * n
-
-
 # --- from test_corpus.py: corpus.py: the T5 build-and-grow path, on synthetic canonical documents (no papers needed).
 SHA_A, SHA_B, SHA_C = "a" * 64, "b" * 64, "c" * 64
 
@@ -1928,14 +1864,6 @@ def test_t5_body_only_text_drops_the_rebound(monkeypatch, tmp_path):
     assert not any(TOKEN_V in str(row.get("excerpt") or "") for row in rows)
     position = index["chunks"].index(_table_chunk(index, canonical))
     assert TOKEN_NOTE not in seen[position]
-
-
-def _table_sparse_score(query, chunks, corpus_of, table) -> float:
-    scores = passage_ranking._bm25(passage_ranking._tokens(query), passage_ranking._PassageTerms([corpus_of(chunk) for chunk in chunks]))
-    for score, chunk in zip(scores, chunks):
-        if chunk.get("char_start") == table["char_start"] and chunk.get("char_end") == table["char_end"]:
-            return float(score)
-    return 0.0
 
 
 # --- from test_bge_fusion.py: Synthetic BGE10 fusion and public retrieval-diagnostic tests. No real corpus.
@@ -3573,25 +3501,10 @@ SIDECAR_KB = "t5-promoted-unsealed"
 INDEX_SCHEMA = "dissolve.literature-index.v1"
 
 
-PRODUCT_CHUNK = "synth-product-chunk"
-
-
-SIDECAR_CHUNK = "synth-sidecar-chunk"
-
-
 INDEPENDENT_CHUNK = "synth-independent-chunk"
 
 
-PRODUCT_TEXT = "zympoly product solventblend"
-
-
-SIDECAR_TEXT = "helioxane sidecar solventblend"
-
-
 INDEPENDENT_TEXT = "zympoly independent solventblend"
-
-
-UNION_FLOOR = 0.25
 
 
 LEAK_MARKERS = (
@@ -3606,6 +3519,7 @@ LEAK_MARKERS = (
     "Not a gzipped file",
     "codec can't decode",
     "invalid start byte",
+    "manifest.json",
     "injected",
 )
 
@@ -3638,29 +3552,6 @@ def _write_gzip_json(path: Path, payload: object) -> None:
         json.dump(payload, handle)
 
 
-def _make_index(knowledgebase: str, chunk_id: str, text: str, doc_key: str) -> dict:
-    return {
-        "schema": INDEX_SCHEMA,
-        "knowledgebase": knowledgebase,
-        "documents": [{
-            "document_id": f"D-{doc_key}",
-            "sha256": hashlib.sha256(doc_key.encode("utf-8")).hexdigest(),
-            "title": f"Synthetic {doc_key}",
-            "source": "synthetic-local",
-        }],
-        "chunks": [{
-            "chunk_id": chunk_id,
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            "document_id": f"D-{doc_key}",
-            "title": f"Synthetic {doc_key}",
-            "source": "synthetic-local",
-            "text": text,
-            "body": text,
-        }],
-        "dense": None,
-    }
-
-
 def _abstention(floor: float) -> dict:
     return {
         "statistic": "query_idf_coverage",
@@ -3680,10 +3571,6 @@ def _public_search(query: str = QUERY, knowledgebase: str = PRODUCT_KB) -> dict:
             retrieval_mode="sparse",
         )
     )
-
-
-def _chunk_ids(index: dict) -> set[str]:
-    return {str(chunk.get("chunk_id") or "") for chunk in (index.get("chunks") or [])}
 
 
 def _assert_no_leak(text: str, query: str, paths: list[Path]) -> None:
@@ -3706,13 +3593,6 @@ def _assert_public_failure(parsed: dict, query: str, paths: list[Path]) -> None:
     _assert_no_leak(str(data.get("error") or ""), query, paths)
 
 
-def _assert_helper_refusal(knowledgebase: str, query: str, paths: list[Path]) -> None:
-    with pytest.raises(document_parse.LiteratureContractError) as caught:
-        research._load_index(knowledgebase)
-    message = str(caught.value)
-    _assert_no_leak(message, query, paths)
-
-
 @pytest.fixture
 def forbid_ranking(monkeypatch):
     monkeypatch.setattr(
@@ -3722,26 +3602,6 @@ def forbid_ranking(monkeypatch):
             AssertionError("ranking reached on failure path")
         ),
     )
-
-
-def _seed_product(paths: dict, *, floor: float | None = UNION_FLOOR, promoted: object = _OMIT) -> None:
-    _write_gzip_json(
-        paths["index_path"],
-        _make_index(PRODUCT_KB, PRODUCT_CHUNK, PRODUCT_TEXT, "product"),
-    )
-    manifest: dict = {"schema": "synthetic.product-manifest.v1", "knowledgebase": PRODUCT_KB}
-    if floor is not None:
-        manifest["abstention"] = _abstention(floor)
-    if promoted is not _OMIT:
-        manifest["promoted"] = promoted
-    _write_json(paths["manifest_path"], manifest)
-
-
-def _tracked(paths: dict, extra: list[Path] | None = None) -> list[Path]:
-    items = [paths["index_path"], paths["manifest_path"]]
-    if extra:
-        items.extend(extra)
-    return items
 
 
 # --- from test_profile_routing.py: Synthetic profile-routing and compatible-dense-union tests. No real corpus.
@@ -3832,16 +3692,6 @@ def _dense(
     return block
 
 
-def _minilm_dense_profile_routing(chunk_ids: list[str], axes: list[int], **meta: object) -> dict:
-    return _dense(
-        chunk_ids,
-        [_unit_profile_routing(MINILM_DIM, axis) for axis in axes],
-        model=MINILM_MODEL,
-        dim=MINILM_DIM,
-        **meta,
-    )
-
-
 def _bge_dense_profile_routing(chunk_ids: list[str], axes: list[int], **meta: object) -> dict:
     meta.setdefault("query_instruction", BGE_QUERY_INSTRUCTION)
     meta.setdefault("passage_instruction", BGE_PASSAGE_INSTRUCTION)
@@ -3863,54 +3713,6 @@ def _assert_helper_refusal_profile_routing(knowledgebase: str, query: str, paths
     with pytest.raises(document_parse.LiteratureContractError) as caught:
         research._load_index(knowledgebase)
     _assert_no_leak(str(caught.value), query, paths)
-
-
-def _assert_union_refusal(left: dict, right: dict) -> None:
-    original_left = json.dumps(left, sort_keys=True)
-    original_right = json.dumps(right, sort_keys=True)
-    with pytest.raises(document_parse.LiteratureContractError) as caught:
-        research._union_product_and_sidecar(left, right)
-    assert caught.value.code == "dense_union_incompatible"
-    assert json.dumps(left, sort_keys=True) == original_left
-    assert json.dumps(right, sort_keys=True) == original_right
-
-
-def _seed_product_profile_routing(paths: dict, *, floor: float | None = UNION_FLOOR, promoted: object = _OMIT, dense=None) -> None:
-    payload = _make_index_profile_routing(
-        PRODUCT_KB,
-        [(PRODUCT_CHUNK, PRODUCT_TEXT, "product")],
-        dense=dense,
-    )
-    _write_gzip_json(paths["index_path"], payload)
-    manifest: dict = {"schema": "synthetic.product-manifest.v1", "knowledgebase": PRODUCT_KB}
-    if floor is not None:
-        manifest["abstention"] = _abstention(floor)
-    if promoted is not _OMIT:
-        manifest["promoted"] = promoted
-    _write_json(paths["manifest_path"], manifest)
-
-
-def _seed_sidecar_profile_routing(tmp_path: Path, *, dense=None, extra: dict | None = None) -> Path:
-    sidecar_path = tmp_path / "sidecar.json.gz"
-    payload = _make_index_profile_routing(
-        SIDECAR_KB,
-        [(SIDECAR_CHUNK, SIDECAR_TEXT, "sidecar")],
-        dense=dense,
-    )
-    if extra:
-        payload.update(extra)
-    _write_gzip_json(sidecar_path, payload)
-    return sidecar_path
-
-
-def _seed_minilm_pair(paths: dict, *, product_dense=None, sidecar_dense=None) -> Path:
-    sidecar_path = _seed_sidecar_profile_routing(paths["tmp_path"], dense=sidecar_dense)
-    _seed_product_profile_routing(
-        paths,
-        promoted={"knowledgebase": SIDECAR_KB, "index_path": str(sidecar_path)},
-        dense=product_dense,
-    )
-    return sidecar_path
 
 
 def _bge_index_payload() -> dict:
@@ -3957,38 +3759,6 @@ def _seed_bge(paths: dict, *, relative: bool = False, mutate_manifest=None, muta
     }
 
 
-def _spy_paths(monkeypatch) -> list[Path]:
-    seen: list[Path] = []
-
-    def remember(path: Path) -> None:
-        try:
-            seen.append(path.resolve())
-        except OSError:
-            seen.append(path)
-
-    real_open = research.gzip.open
-
-    def fake_open(path, *args, **kwargs):
-        remember(Path(path))
-        return real_open(path, *args, **kwargs)
-
-    real_read_text = Path.read_text
-    real_read_bytes = Path.read_bytes
-
-    def fake_read_text(self, *args, **kwargs):
-        remember(self)
-        return real_read_text(self, *args, **kwargs)
-
-    def fake_read_bytes(self, *args, **kwargs):
-        remember(self)
-        return real_read_bytes(self, *args, **kwargs)
-
-    monkeypatch.setattr(research.gzip, "open", fake_open)
-    monkeypatch.setattr(Path, "read_text", fake_read_text)
-    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
-    return seen
-
-
 class TestProfileRouting:
     """Synthetic profile-routing and compatible-dense-union tests. No real corpus."""
 
@@ -4003,28 +3773,12 @@ class TestProfileRouting:
             "_dense_vectors",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
         )
-        index_path = tmp_path / "canonical" / "product.json.gz"
-        manifest_path = tmp_path / "canonical" / "manifest.json"
-        yield {
-            "index_path": index_path,
-            "manifest_path": manifest_path,
-            "tmp_path": tmp_path,
-        }
+        yield {"tmp_path": tmp_path}
 
     def test_explicit_bge10_selects_manifest_only(self, _isolate, monkeypatch):
-        sidecar_path = _seed_minilm_pair(_isolate)
         bge = _seed_bge(_isolate, relative=True)
         monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        real_open = research.gzip.open
-
-        def fake_open(path, *args, **kwargs):
-            resolved = Path(path).resolve()
-            if resolved in {_isolate["index_path"].resolve(), sidecar_path.resolve()}:
-                raise AssertionError("legacy path read")
-            return real_open(path, *args, **kwargs)
-
-        monkeypatch.setattr(research.gzip, "open", fake_open)
-        tracked = _tracked(_isolate, [sidecar_path, bge["index_path"], bge["manifest_path"]])
+        tracked = [bge["index_path"], bge["manifest_path"]]
         before = _snapshot(tracked)
         loaded = research._load_index(PRODUCT_KB)
         assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
@@ -4107,19 +3861,13 @@ class TestProfileRouting:
             mutate_manifest=None if case in skip_manifest else mutate_manifest,
             mutate_index=mutate_index if case in index_cases else None,
         )
-        if case == "missing_env":
-            monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
-        elif case == "empty_env":
+        if case == "empty_env":
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", "  ")
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
         elif case == "missing_file":
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"].with_name("absent.json")))
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
         elif case == "malformed":
             bge["manifest_path"].write_text("{", encoding="utf-8")
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
         elif case == "unreadable":
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
             real = Path.read_text
@@ -4130,10 +3878,9 @@ class TestProfileRouting:
                 return real(self, *args, **kwargs)
 
             monkeypatch.setattr(Path, "read_text", fake_read)
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
         else:
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-            tracked = _tracked(_isolate, [bge["index_path"], bge["manifest_path"]])
+        tracked = [bge["index_path"], bge["manifest_path"]]
         before = _snapshot(tracked)
         _assert_helper_refusal_profile_routing(PRODUCT_KB, QUERY, tracked)
         _assert_public_failure(_public_search(), QUERY, tracked)
