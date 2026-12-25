@@ -552,6 +552,58 @@ def test_washes_that_could_not_be_simulated_are_named_in_the_warnings(monkeypatc
     assert any("washes of PS could not be simulated" in w and "left in the residual" in w for w in out["warnings"])
 
 
+def _stub_screens(monkeypatch):
+    """Two solvents dissolve every polymer at 120 C and let it go on cooling, and nothing is left to look up."""
+    screens = {120.0: [_row("ethylene glycol", 12.0, 1.0), _row("toluene", 30.0, 2.0)]}
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(screens))
+    monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
+
+
+@pytest.mark.parametrize("choice", [{"include_shredder": False}, {"confirm_live_tea": True},
+                                    {"include_shredder": False, "pareto": "emissions_vs_profit"}])
+def test_without_the_engine_the_tool_gives_the_engines_refusal_and_no_answer_without_washes(monkeypatch, tea_engine, choice):
+    _stub_screens(monkeypatch)
+    tea_engine.take_down()
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, **choice))["data"]
+    engine_says = json.loads(dl.tea.evaluate_process(mode="evaluate"))["data"]
+    assert engine_says["error_code"] == "live_tea_unavailable" and engine_says["remediation"]
+    assert out == {**engine_says, "tool_name": "optimize_waste_pathway"}
+
+
+def test_an_engine_that_fails_one_check_and_then_works_is_not_reported_as_unavailable(monkeypatch):
+    _stub_screens(monkeypatch)
+    results = iter([dl.StageUnavailable("live_tea_unavailable", "the check timed out")])
+
+    def simulate(config, *, confirm_live_tea):
+        for failure in results:
+            raise failure
+        return dict(ROW)
+
+    monkeypatch.setattr(dl, "run_process_config", simulate)
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=1, include_shredder=False, confirm_live_tea=True))["data"]
+    assert out["success"] is True and out["washes_costed"] == 7
+    assert [item["reason"] for item in out["washes_that_failed"]] == ["live_tea_unavailable"]
+
+
+def test_without_the_engine_a_request_that_needs_no_wash_is_still_answered(tea_engine):
+    tea_engine.take_down()
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=0, include_shredder=False))["data"]
+    assert out["success"] is True and out["selected"]["pathway"].startswith("no wash")
+
+
+def test_a_wash_that_fails_is_filed_under_its_error_code_and_the_others_still_compete(monkeypatch, tea_engine):
+    _stub_screens(monkeypatch)
+    monkeypatch.setattr(tea_engine, "run", lambda config, timeout: {
+        "success": False, "error_type": "simulation_failed", "error": f"no convergence in {config['solvent']}"})
+    costed = dl.process_config(replace(_spec("LDPE", "toluene"), temperature_c=120.0))
+    dl._STAGE_ROWS[json.dumps(costed, sort_keys=True, default=str)] = dict(ROW)
+    out = json.loads(tool.optimize_waste_pathway(**REQUEST, max_washes=1, include_shredder=False, confirm_live_tea=True))["data"]
+    assert out["success"] is True and out["washes_costed"] == 1
+    failed = {(item["polymer"], item["solvent"]): item for item in out["washes_that_failed"]}
+    assert len(failed) == 7 and ("LDPE", "toluene") not in failed  # two solvents for each of four polymers, one of them costed
+    assert all(item["reason"] == "no_simulation_result" and "no convergence in" in item["detail"] for item in failed.values())
+
+
 def test_the_agent_is_told_never_to_invent_a_feed():
     from dissolve import agent as agent_module
     assert "Never invent or assume a feed" in agent_module.SYSTEM_PROMPT

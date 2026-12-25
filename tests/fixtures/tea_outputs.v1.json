@@ -1205,7 +1205,7 @@
    "emissions_vs_circularity": "b9ff5937ff",
    "emissions_vs_profit": "9c700b7eb9",
    "every option": "f3de76ba55",
-   "failed": "abbce6cd00",
+   "failed": "973df2515e",
    "no wash": "d69b83583a",
    "resale": "a03ca35c6d",
    "unconfirmed": "a23101bf75"
@@ -1419,7 +1419,7 @@
    "washes_that_failed (keys)": "edf92ff44f",
    "washes_that_failed.detail": "a6d4c68405",
    "washes_that_failed.polymer": "e0f74a118d",
-   "washes_that_failed.reason": "a6d4c68405",
+   "washes_that_failed.reason": "2fe85a69b2",
    "washes_that_failed.removed_before": "0433d81d2a",
    "washes_that_failed.solvent": "ea9785ddbb",
    "work_summary (keys)": "baf2a68ccf",
@@ -1736,9 +1736,9 @@
  },
  "tornadoes": {
   "answers": {
-   "chosen": "ff2b8bd9bd",
+   "chosen": "fe97dc1c47",
    "default": "d06cdd902a",
-   "failed": "d0d266bb6b",
+   "failed": "4bc3410a95",
    "unconfirmed": "548a07e88a"
   },
   "fields": {
@@ -1796,7 +1796,7 @@
    "seconds": "6456a40b2a",
    "sensitivity_rows (keys)": "0974df7f65",
    "sensitivity_rows.base_value": "6526c0b4cb",
-   "sensitivity_rows.failed_runs": "d01433a5a6",
+   "sensitivity_rows.failed_runs": "4971c4b9e5",
    "sensitivity_rows.group": "fd51c1972f",
    "sensitivity_rows.high_value": "485f0571a9",
    "sensitivity_rows.label": "6734481c3c",
@@ -1812,7 +1812,7 @@
    "simulations_needed": "87e01d5e06",
    "success": "dbb1b2942a",
    "tool_name": "275d07f53f",
-   "warnings": "13ca44754e"
+   "warnings": "711b6e1af6"
   }
  }
 }

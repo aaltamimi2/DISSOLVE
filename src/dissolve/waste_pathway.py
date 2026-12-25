@@ -330,7 +330,8 @@ def _upper_bounds(given: dict[str, float] | None) -> milp.CircularityBounds | No
 
 
 def _costed_table(build: Callable[..., data_layer.StageTable], confirmed: bool) -> data_layer.StageTable:
-    """The table of costed washes; a refusal when a screen failed or simulations are not confirmed or too many."""
+    """The table of costed washes; a refusal when a screen failed, simulations are not confirmed or too many, or the TEA engine
+    is not available."""
     limit = data_layer.live_run_limit()
     # under a live-run limit the washes are counted first, so a request over the limit starts no simulation at all
     table = build(confirm_live_tea=confirmed and limit is None)
@@ -353,6 +354,11 @@ def _costed_table(build: Callable[..., data_layer.StageTable], confirmed: bool) 
             f"{_SECONDS_PER_LIVE_STAGE * table.simulations_needed} s in all). Run again with confirm_live_tea=true to simulate them.",
             "live_tea_cost_confirmation_required",
             pending_stages=_pending_payload(table), stages_costed=len(table.washes), simulations_needed=table.simulations_needed)
+    engine_down = next((item for item in table.failed if item["reason"] == "live_tea_unavailable"), None)
+    # a wash costed in this call shows that the engine works; without one an answer would only be the best pathway without a wash
+    if engine_down and all(wash.session_reused for wash in table.washes.values()):
+        raise data_layer.Refusal(engine_down["detail"], "live_tea_unavailable", **{
+            key: engine_down[key] for key in data_layer.ENGINE_REFUSAL_FIELDS if key in engine_down})
     return table
 
 

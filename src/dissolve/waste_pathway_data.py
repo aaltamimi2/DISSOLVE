@@ -124,13 +124,17 @@ class Refusal(Exception):
         self.details = details
 
 
+ENGINE_REFUSAL_FIELDS = ("live_tea_reason", "remediation")  # what a TEA tool adds when the engine itself is unavailable
+
+
 class StageUnavailable(Exception):
     """A wash could not be costed; the reason is stated, never guessed."""
 
-    def __init__(self, kind: str, detail: str):
+    def __init__(self, kind: str, detail: str, **more: Any):
         super().__init__(f"{kind}: {detail}")
         self.kind = kind
         self.detail = detail
+        self.more = more  # the ENGINE_REFUSAL_FIELDS, when they were given
 
 
 WashKey = tuple[frozenset[str], str, str]  # polymers removed before it, the polymer it removes, the solvent
@@ -564,10 +568,10 @@ def run_process_config(config: Mapping[str, Any], *, confirm_live_tea: bool) -> 
                "wall_seconds": elapsed}  # kept with the row, so a reused wash still reports what its simulation took
         _STAGE_ROWS[key] = row
         return dict(row)
-    error = str(data.get("error_type") or data.get("error") or (rows[0].get("error_type") if rows else "") or "failed")
-    if "confirmation_required" in error or "live_tea_cost_confirmation" in json.dumps(payload)[:4000]:
-        raise StageUnavailable("live_tea_cost_confirmation_required", str(config.get("solvent")))
-    raise StageUnavailable(error, str(data.get("message") or (rows[0].get("error") if rows else "") or error))
+    failed = rows[0] if rows else {}
+    kind = str(data.get("error_code") or data.get("error_type") or failed.get("error_type") or "failed")
+    detail = str(data.get("message") or failed.get("error") or data.get("error") or kind)
+    raise StageUnavailable(kind, detail, **{key: data[key] for key in ENGINE_REFUSAL_FIELDS if key in data})
 
 
 # The film is shredded before the first wash. The group's Process_modeling notebook costs that as a stand-alone shredder plant
@@ -761,8 +765,8 @@ def build_stage_table(
                             table.pending.append(spec)
                         costed = True  # keep exploring so the caller sees every simulation the tree needs
                     else:
-                        table.failed.append({"polymer": spec.polymer, "solvent": spec.solvent,
-                                             "removed_before": sorted(removed), "reason": error.kind, "detail": error.detail})
+                        table.failed.append({"polymer": spec.polymer, "solvent": spec.solvent, "removed_before": sorted(removed),
+                                             "reason": error.kind, "detail": error.detail, **error.more})
                     continue
                 stage, recovery_source = wash_stage_from_row(
                     spec, row, shredder=table.shredder if not spec.removed_before else None,
