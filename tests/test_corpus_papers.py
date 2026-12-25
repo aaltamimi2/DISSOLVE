@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from dissolve import corpus_papers, research
+from dissolve import corpus_papers, literature_sources, research
 
 SHIPPED = research._SHIPPED_CORPUS_DIR
 SHA_A = "a" * 64
@@ -80,7 +80,7 @@ def test_the_resolver_keeps_only_what_the_paper_text_confirms(tmp_path, monkeypa
         return {"results": [_work("10.1000/aaa.1", "Selective dissolution of polyolefins from multilayer packaging films"),
                             _work("10.1000/bbb.2", "Catalytic pyrolysis of mixed plastic waste in a fluidized bed")]}
 
-    monkeypatch.setattr(research, "_request_json", fake_request_json)
+    monkeypatch.setattr(literature_sources, "_request_json", fake_request_json)
     monkeypatch.setattr(corpus_papers.time, "sleep", lambda s: None)
     summary = corpus_papers.build_papers(release, cache=tmp_path / "cache", openalex_key="secret-key", log=lambda m: None)
     payload = json.loads((release / corpus_papers.PAPERS_FILE).read_text(encoding="utf-8"))
@@ -99,13 +99,13 @@ def test_the_resolver_keeps_only_what_the_paper_text_confirms(tmp_path, monkeypa
 
 
 def test_the_cache_key_never_holds_the_api_key(tmp_path, monkeypatch):
-    monkeypatch.setattr(research, "_request_json", lambda url, **kw: {"results": []})
+    monkeypatch.setattr(literature_sources, "_request_json", lambda url, **kw: {"results": []})
     monkeypatch.setattr(corpus_papers.time, "sleep", lambda s: None)
     store = corpus_papers._Cache(tmp_path)
     store.get_json("https://api.openalex.org/works", {"filter": "doi:x", "api_key": "k1"}, source="openalex",
                    interval=0, secret_params=("api_key",))
     calls = []
-    monkeypatch.setattr(research, "_request_json", lambda url, **kw: calls.append(kw) or {"results": []})
+    monkeypatch.setattr(literature_sources, "_request_json", lambda url, **kw: calls.append(kw) or {"results": []})
     store.get_json("https://api.openalex.org/works", {"filter": "doi:x", "api_key": "k2"}, source="openalex",
                    interval=0, secret_params=("api_key",))
     assert calls == []  # a different key is the same request

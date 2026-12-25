@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from . import research
+from . import literature_sources, research
 from .document_parse import _sha256_file
 
 PAPERS_FILE = research._PAPERS_FILE
@@ -189,7 +189,7 @@ class _Cache:
             with gzip.open(path, "rt", encoding="utf-8") as handle:
                 return json.load(handle)
         time.sleep(interval)
-        payload = research._request_json(url, source=source, params=dict(params), timeout=60)
+        payload = literature_sources._request_json(url, source=source, params=dict(params), timeout=60)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         with gzip.open(temporary, "wt", encoding="utf-8") as handle:

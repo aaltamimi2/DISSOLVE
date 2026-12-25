@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import numpy
 import pytest
 
-from dissolve import corpus, document_parse, pair_reranker, passage_ranking, research
+from dissolve import corpus, document_parse, pair_reranker, passage_ranking, research, strict_check
 from dissolve.contracts import parse_tool_result
 
 # --- from test_literature.py: Literature tests.
@@ -2416,7 +2416,7 @@ class TestBgeFusion:
         parsed, prompts = self._strict(monkeypatch, [self._elements([]), self._elements(["P2"], ["P9"])])
         data = parsed["data"]
         assert data["result_count"] == 0 and data["results"] == []
-        assert data["reason"] == "verified_insufficient" and data["message"] == research.STRICT_INSUFFICIENT
+        assert data["reason"] == "verified_insufficient" and data["message"] == strict_check.STRICT_INSUFFICIENT
         # P9 does not exist among 8 passages, so that element is unsupported and the set is only PARTIAL
         assert [check["verdict"] for check in data["verification"]["checks"]] == ["UNSUPPORTED", "PARTIAL"]
         assert len(prompts) == 2
@@ -2425,9 +2425,9 @@ class TestBgeFusion:
         replies = ["not json", '{"elements": "P1"}', "```json\n{}\n```", self._elements(["P3"])]
         parsed, prompts = self._strict(monkeypatch, replies)
         checks = parsed["data"]["verification"]["checks"]
-        assert checks[0] == {"depth": 5, "passages": 5, "verdict": "UNSUPPORTED", "calls": research.STRICT_ATTEMPTS}
+        assert checks[0] == {"depth": 5, "passages": 5, "verdict": "UNSUPPORTED", "calls": strict_check.STRICT_ATTEMPTS}
         assert checks[1]["verdict"] == "SUPPORTED" and checks[1]["calls"] == 1
-        assert len(prompts) == research.STRICT_ATTEMPTS + 1
+        assert len(prompts) == strict_check.STRICT_ATTEMPTS + 1
 
     def test_strict_checks_once_when_twenty_would_read_the_same_passages(self, monkeypatch):
         parsed, prompts = self._strict(monkeypatch, [self._elements([])], count=4)
@@ -2444,12 +2444,12 @@ class TestBgeFusion:
         assert parsed["data"]["result_count"] == 5 and len(prompts) == 1
 
     def test_strict_verdict_reads_only_listed_passage_ids(self):
-        assert research.strict_verdict([{"passage_ids": ["P1"]}, {"passage_ids": ["P2"]}], 5) == "SUPPORTED"
-        assert research.strict_verdict([{"passage_ids": ["P1"]}, {"passage_ids": []}], 5) == "PARTIAL"
-        assert research.strict_verdict([{"passage_ids": ["P6"]}], 5) == "UNSUPPORTED"
-        assert research.strict_verdict([{"passage_ids": ["passage 1"]}], 5) == "UNSUPPORTED"
+        assert strict_check.strict_verdict([{"passage_ids": ["P1"]}, {"passage_ids": ["P2"]}], 5) == "SUPPORTED"
+        assert strict_check.strict_verdict([{"passage_ids": ["P1"]}, {"passage_ids": []}], 5) == "PARTIAL"
+        assert strict_check.strict_verdict([{"passage_ids": ["P6"]}], 5) == "UNSUPPORTED"
+        assert strict_check.strict_verdict([{"passage_ids": ["passage 1"]}], 5) == "UNSUPPORTED"
         for reply in (None, [], "P1", [{"passage_ids": "P1"}], [["P1"]]):
-            assert research.strict_verdict(reply, 5) is None
+            assert strict_check.strict_verdict(reply, 5) is None
 
     def test_bge_recipe_library_is_fused_like_the_product(self, monkeypatch):
         product = _index_bge_fusion(_three(abstract=True))

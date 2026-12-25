@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import html
 import importlib
 import json
 import math
@@ -18,16 +17,17 @@ import threading
 import time
 import zlib
 from array import array
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 from .contracts import tool_error, tool_success
 from .document_parse import LiteratureContractError, _now, _sha256_file
+from .literature_sources import (
+    ResearchNetworkError, _clean, _request_bytes, _search_arxiv, _search_google_patents, _search_google_scholar,
+    _search_patentsview, _search_wos,
+)
 from .pair_reranker import (
     PAIR_RERANK_MODE, PAIR_RERANKER_ID, PAIR_RERANKER_REVISION, WINDOW, pair_rerank_enabled, reorder_window,
 )
@@ -35,11 +35,10 @@ from .passage_ranking import (
     _HYBRID_DENSE_WEIGHT, _HYBRID_SPARSE_WEIGHT, Candidate, _abstention_floor, _boosted_ranking, _match_words,
     _RankedCandidates, _tokens, _zscore_ranking, coverage_star, fuse_rrf60,
 )
+from .strict_check import STRICT_DEPTHS, _strictly_verified
 
 _INDEX_SCHEMA = "dissolve.literature-index.v1"
-_HTTP_LIMIT = 25 * 1024 * 1024
 _MAX_DOCUMENTS = 40
-_USER_AGENT = "DISSOLVE-v11/0.4 literature client"
 _SUPPORTED_SCHOLAR = {"arxiv", "google_scholar", "web_of_science"}
 _SUPPORTED_PATENTS = {"google_patents", "patentsview"}
 _INGEST_SUFFIXES = frozenset({".pdf", ".html", ".htm", ".xhtml", ".md", ".markdown", ".txt", ".json"})
@@ -75,16 +74,6 @@ _BGE_RECIPE = {
 _BGE_UNIT_NORM_TOLERANCE = 1e-5
 
 
-class ResearchNetworkError(RuntimeError):
-    """Network failure whose message never contains a credential-bearing URL."""
-
-
-def _clean(value: Any, limit: int = 4_000) -> str:
-    text = html.unescape(str(value or ""))
-    text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", text).strip()[:limit]
-
-
 def _items(value: Any) -> list[str]:
     if value is None:
         return []
@@ -107,213 +96,6 @@ def _table(headers: tuple[str, ...], rows: list[tuple[Any, ...]]) -> str:
         "|" + "|".join("---" for _ in headers) + "|",
         *("| " + " | ".join(str(value) for value in row) + " |" for row in rows),
     ])
-
-
-def _request_bytes(
-    endpoint: str,
-    *,
-    source: str,
-    params: Optional[dict[str, Any]] = None,
-    headers: Optional[dict[str, str]] = None,
-    timeout: int = 30,
-) -> bytes:
-    query = urlencode(params or {}, doseq=True)
-    url = endpoint + (("&" if "?" in endpoint else "?") + query if query else "")
-    request = Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})})
-    try:
-        with urlopen(request, timeout=timeout) as response:  # noqa: S310 - explicit user search/download
-            declared = int(response.headers.get("Content-Length") or 0)
-            if declared > _HTTP_LIMIT:
-                raise ResearchNetworkError(f"{source} response exceeded the 25 MB limit")
-            payload = response.read(_HTTP_LIMIT + 1)
-    except HTTPError as error:
-        raise ResearchNetworkError(f"{source} request failed with HTTP {error.code}") from error
-    except (URLError, TimeoutError, OSError) as error:
-        raise ResearchNetworkError(f"{source} request failed") from error
-    if len(payload) > _HTTP_LIMIT:
-        raise ResearchNetworkError(f"{source} response exceeded the 25 MB limit")
-    return payload
-
-
-def _request_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    try:
-        value = json.loads(_request_bytes(*args, **kwargs).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ResearchNetworkError(f"{kwargs.get('source', 'remote')} returned invalid JSON") from error
-    if not isinstance(value, dict):
-        raise ResearchNetworkError(f"{kwargs.get('source', 'remote')} returned an invalid payload")
-    return value
-
-
-def _citation_result(
-    *, title: Any, source: str, url: Any = None, authors: Any = None,
-    year: Any = None, doi: Any = None, abstract: Any = None,
-    pdf_url: Any = None, **extra: Any,
-) -> dict[str, Any]:
-    if isinstance(authors, str):
-        authors = [part.strip() for part in re.split(r",| and ", authors) if part.strip()]
-    authors = list(authors or [])[:12]
-    try:
-        parsed_year = int(str(year)[:4]) if year not in (None, "", "N/A") else None
-    except (TypeError, ValueError):
-        parsed_year = None
-    return {
-        "title": _clean(title, 400) or "Untitled",
-        "source": source,
-        "authors": [_clean(item, 120) for item in authors],
-        "year": parsed_year,
-        "doi": _clean(doi, 200) or None,
-        "url": _clean(url, 1_000) or None,
-        "pdf_url": _clean(pdf_url, 1_000) or None,
-        "abstract": _clean(abstract, 1_200) or None,
-        **{key: value for key, value in extra.items() if value not in (None, "")},
-    }
-
-
-class _ArxivHTMLParser(HTMLParser):
-    """Parse arXiv's structured search result cards without scraping prose."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.rows: list[dict[str, Any]] = []
-        self.row: Optional[dict[str, Any]] = None
-        self.field: Optional[str] = None
-        self.abstract_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
-        attributes = dict(attrs)
-        classes = set((attributes.get("class") or "").split())
-        if tag == "li" and "arxiv-result" in classes:
-            self.row = {key: [] for key in ("title", "authors", "abstract", "submitted")}
-            return
-        if self.row is None:
-            return
-        if self.abstract_depth:
-            self.abstract_depth += 1
-        if tag == "span" and "abstract-full" in classes:
-            self.field, self.abstract_depth = "abstract", 1
-        elif tag == "p":
-            self.field = ("title" if {"title", "is-5"} <= classes else
-                          "authors" if "authors" in classes else
-                          "submitted" if "is-size-7" in classes else None)
-        elif tag == "a" and attributes.get("href"):
-            href = str(attributes["href"])
-            if "/abs/" in href and not self.row.get("url"):
-                self.row["url"] = href
-            if "/pdf/" in href and not self.row.get("pdf_url"):
-                self.row["pdf_url"] = href
-
-    def handle_endtag(self, tag: str) -> None:
-        if self.row is None:
-            return
-        if self.abstract_depth:
-            self.abstract_depth -= 1
-            if not self.abstract_depth:
-                self.field = None
-        elif tag == "p":
-            self.field = None
-        if tag == "li":
-            text = {key: _clean(" ".join(self.row[key])) for key in ("title", "abstract", "submitted")}
-            authors = [_clean(value, 120) for value in self.row["authors"]
-                       if re.search(r"[A-Za-z]", value) and "authors:" not in value.casefold()]
-            year = re.search(r"\b(?:19|20)\d{2}\b", text["submitted"])
-            self.rows.append(_citation_result(
-                title=text["title"], source="arXiv", authors=authors, year=year.group() if year else None,
-                url=self.row.get("url"), pdf_url=self.row.get("pdf_url"), abstract=text["abstract"],
-            ))
-            self.row = None
-
-    def handle_data(self, data: str) -> None:
-        if self.row is not None and self.field and _clean(data):
-            self.row[self.field].append(data)
-
-
-def _search_arxiv_html(query: str, limit: int) -> list[dict[str, Any]]:
-    parser = _ArxivHTMLParser()
-    payload = _request_bytes("https://arxiv.org/search/", source="arXiv search",
-        params={"query": query, "searchtype": "all", "abstracts": "show", "size": 25, "order": ""})
-    parser.feed(payload.decode("utf-8", errors="replace"))
-    return parser.rows[:limit]
-
-
-def _search_arxiv(query: str, limit: int) -> list[dict[str, Any]]:
-    terms = _tokens(query)[:10]
-    search = " AND ".join(f"all:{term}" for term in terms) or f'all:"{query.strip()}"'
-    try:
-        payload = _request_bytes("https://export.arxiv.org/api/query", source="arXiv",
-            params={"search_query": search, "start": 0, "max_results": limit, "sortBy": "relevance"})
-        root = ElementTree.fromstring(payload)
-    except (ResearchNetworkError, ElementTree.ParseError):
-        return _search_arxiv_html(query, limit)
-    atom = "{http://www.w3.org/2005/Atom}"
-    arxiv = "{http://arxiv.org/schemas/atom}"
-    rows: list[dict[str, Any]] = []
-    for entry in root.findall(f"{atom}entry"):
-        url = (entry.findtext(f"{atom}id") or "").replace("http://", "https://")
-        links = {item.attrib.get("type"): item.attrib.get("href") for item in entry.findall(f"{atom}link")}
-        rows.append(_citation_result(
-            title=entry.findtext(f"{atom}title"), source="arXiv", url=url,
-            authors=[node.findtext(f"{atom}name") for node in entry.findall(f"{atom}author")],
-            year=entry.findtext(f"{atom}published"), doi=entry.findtext(f"{arxiv}doi"),
-            abstract=entry.findtext(f"{atom}summary"), pdf_url=links.get("application/pdf"),
-            journal=entry.findtext(f"{arxiv}journal_ref"),
-        ))
-    return rows
-
-
-def _search_google_scholar(query: str, limit: int, year_low: int | None, year_high: int | None) -> list[dict[str, Any]]:
-    key = os.getenv("SERPAPI_KEY")
-    if not key:
-        raise KeyError("SERPAPI_KEY")
-    data = _request_json(
-        "https://serpapi.com/search", source="Google Scholar",
-        params={"engine": "google_scholar", "api_key": key, "q": query, "num": limit,
-                "as_ylo": year_low or "", "as_yhi": year_high or ""},
-    )
-    rows = []
-    for item in list(data.get("organic_results") or [])[:limit]:
-        publication = item.get("publication_info") or {}
-        raw_authors = publication.get("authors") or []
-        authors = [entry.get("name") for entry in raw_authors if isinstance(entry, dict)]
-        resources = item.get("resources") or []
-        pdf = next((entry.get("link") for entry in resources if str(entry.get("file_format")).casefold() == "pdf"), None)
-        summary = str(publication.get("summary") or "")
-        year_match = re.search(r"\b(?:19|20)\d{2}\b", summary)
-        rows.append(_citation_result(
-            title=item.get("title"), source="Google Scholar", url=item.get("link"),
-            authors=authors, year=year_match.group() if year_match else None,
-            abstract=item.get("snippet"), pdf_url=pdf,
-            cited_by=((item.get("inline_links") or {}).get("cited_by") or {}).get("total"),
-        ))
-    return rows
-
-
-def _search_wos(query: str, limit: int, year_low: int | None, year_high: int | None) -> list[dict[str, Any]]:
-    key = os.getenv("WOS_STARTER_API_KEY")
-    if not key:
-        raise KeyError("WOS_STARTER_API_KEY")
-    wos_query = query if re.search(r"\b(?:TS|TI|AU|SO|PY)=", query, re.I) else f"TS=({query})"
-    if (year_low or year_high) and "PY=" not in wos_query.upper():
-        wos_query += f" AND PY=({year_low or 1900}-{year_high or 2100})"
-    data = _request_json(
-        "https://api.clarivate.com/apis/wos-starter/v1/documents", source="Web of Science",
-        params={"db": "WOS", "q": wos_query, "limit": limit, "page": 1, "sortField": "PY+D"},
-        headers={"X-ApiKey": key, "Accept": "application/json"},
-    )
-    rows = []
-    for item in list(data.get("hits") or [])[:limit]:
-        source = item.get("source") or {}
-        identifiers = item.get("identifiers") or {}
-        authors = [entry.get("displayName") for entry in ((item.get("names") or {}).get("authors") or [])]
-        uid = item.get("uid")
-        rows.append(_citation_result(
-            title=item.get("title"), source="Web of Science",
-            url=f"https://www.webofscience.com/wos/woscc/full-record/{uid}" if uid else None,
-            authors=authors, year=source.get("publishYear"), doi=identifiers.get("doi"),
-            journal=source.get("sourceTitle"),
-            cited_by=((item.get("citations") or [{}])[0]).get("count", 0),
-        ))
-    return rows
 
 
 def _save_pdfs(rows: list[dict[str, Any]], knowledgebase: str, max_save: int, kind: str) -> dict[str, Any]:
@@ -402,73 +184,6 @@ def search_scholarly_literature(
             "Results are not attached automatically to thermodynamic calculations or plots.",
         ],
     )
-
-
-def _search_google_patents(
-    query: str, limit: int, after: str | None, before: str | None, assignee: str | None,
-) -> list[dict[str, Any]]:
-    key = os.getenv("SERPAPI_KEY")
-    if not key:
-        raise KeyError("SERPAPI_KEY")
-    data = _request_json(
-        "https://serpapi.com/search", source="Google Patents",
-        params={"engine": "google_patents", "api_key": key, "q": query, "num": limit,
-                "after": after or "", "before": before or "", "assignee": assignee or ""},
-    )
-    rows = []
-    for item in list(data.get("organic_results") or [])[:limit]:
-        patent_id = _clean(item.get("patent_id"), 100)
-        rows.append(_citation_result(
-            title=item.get("title"), source="Google Patents", url=item.get("link"),
-            authors=item.get("inventor") or item.get("inventors"), year=item.get("publication_date") or item.get("filing_date"),
-            abstract=item.get("snippet"), pdf_url=item.get("pdf"), patent_id=patent_id,
-            assignee=_clean(item.get("assignee"), 200) or None,
-        ))
-    return rows
-
-
-def _search_patentsview(
-    query: str, limit: int, after: str | None, before: str | None, assignee: str | None,
-    patent_number: str | None,
-) -> list[dict[str, Any]]:
-    key = os.getenv("PATENTSVIEW_API_KEY")
-    if not key:
-        raise KeyError("PATENTSVIEW_API_KEY")
-    endpoint = "https://search.patentsview.org/api/v1/patent/"
-    params: dict[str, Any] = {}
-    if patent_number:
-        endpoint += re.sub(r"^US", "", re.sub(r"[^A-Za-z0-9]", "", patent_number), flags=re.I) + "/"
-    else:
-        conditions: list[dict[str, Any]] = [{"_or": [
-            {"_text_any": {"patent_title": query}}, {"_text_any": {"patent_abstract": query}},
-        ]}]
-        if after:
-            conditions.append({"_gte": {"patent_date": after}})
-        if before:
-            conditions.append({"_lte": {"patent_date": before}})
-        if assignee:
-            conditions.append({"_contains": {"assignees.assignee_organization": assignee}})
-        query_object = conditions[0] if len(conditions) == 1 else {"_and": conditions}
-        fields = ["patent_id", "patent_title", "patent_date", "patent_abstract", "assignees.assignee_organization", "inventors.inventor_name_first", "inventors.inventor_name_last"]
-        params = {"q": json.dumps(query_object), "f": json.dumps(fields), "o": json.dumps({"size": limit})}
-    data = _request_json(endpoint, source="PatentsView", params=params, headers={"X-Api-Key": key, "Accept": "application/json"})
-    hits = data.get("patents") if isinstance(data.get("patents"), list) else [data]
-    rows = []
-    for item in hits[:limit]:
-        patent_id = _clean(item.get("patent_id"), 100)
-        inventors = [
-            " ".join(filter(None, (entry.get("inventor_name_first"), entry.get("inventor_name_last"))))
-            for entry in (item.get("inventors") or [])
-        ]
-        assignees = item.get("assignees") or []
-        rows.append(_citation_result(
-            title=item.get("patent_title"), source="PatentsView",
-            url=f"https://patents.google.com/patent/US{patent_id}", authors=inventors,
-            year=item.get("patent_date"), abstract=item.get("patent_abstract"), patent_id=patent_id,
-            assignee=_clean((assignees[0] if assignees else {}).get("assignee_organization"), 200) or None,
-            pdf_url=f"https://patents.google.com/patent/US{patent_id}/download" if patent_id else None,
-        ))
-    return rows
 
 
 def search_patent_literature(
@@ -1277,87 +992,6 @@ def _citation(who: str | None, record: Mapping[str, Any]) -> str:
     parts = [f"{who} ({record['year']})" if who and record.get("year") else who or record.get("year"),
              record.get("title"), where or None, f"https://doi.org/{record['doi']}" if record.get("doi") else None]
     return ". ".join(str(part).rstrip(".") for part in parts if part) + "."
-
-
-# --- /literature strict: the paper's strict verifier ---------------------------------------------------------------
-#: A model call checks that the top 5 passages establish every element of the question, then the top 20; the search
-#: returns the first set it finds SUPPORTED, or no passages (fresh confirmation set: 97.2% of answerable questions
-#: answered, every unanswerable one declined). Same prompt and rule as the paper's I4 verifier.
-STRICT_DEPTHS = (5, 20)
-STRICT_ATTEMPTS = 3
-STRICT_VERIFIER_PROMPT = (
-    "You check whether retrieved passages contain everything needed to answer a question, before any answer is "
-    "written.\n\n"
-    "1. List every element the question requests: each value, fact or relationship, for the material, property and "
-    "conditions the question names. Split compound requests into separate elements.\n"
-    "2. For each element, give the ids of the passages that state it for exactly that material and those conditions, "
-    "or an empty list if no passage does. A passage about the right material but a different property, condition or "
-    "value does not state the element. Topically similar text does not count.\n"
-    "Judge only from the passage text; use no outside knowledge and no tools.\n\n"
-    "Reply with only this JSON object: {{\"elements\": [{{\"element\": \"short phrase\", \"passage_ids\": [\"P2\"]}}]}}\n\n"
-    "QUESTION:\n{question}\n\nPASSAGES:\n{passages}\n"
-)
-STRICT_INSUFFICIENT = (
-    "The verifier found that the retrieved passages do not establish every requested element. Tell the user the "
-    "corpus does not support an answer."
-)
-
-
-def strict_verdict(elements: Any, count: int) -> str | None:
-    """SUPPORTED when every element cites one of P1..P<count>, UNSUPPORTED when none does, PARTIAL otherwise; None for
-    a reply that is not a list of elements with passage-id lists."""
-    if not isinstance(elements, list) or not elements:
-        return None
-    supported = []
-    for element in elements:
-        ids = element.get("passage_ids") if isinstance(element, dict) else None
-        if not isinstance(ids, list):
-            return None
-        supported.append(any(
-            isinstance(x, str) and x.startswith("P") and x[1:].isdigit() and 1 <= int(x[1:]) <= count for x in ids
-        ))
-    return "SUPPORTED" if all(supported) else "UNSUPPORTED" if not any(supported) else "PARTIAL"
-
-
-def _strict_check(index: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], question: str,
-                  verifier: Callable[[str], str]) -> tuple[str, int]:
-    """(verdict, calls) for one passage set. A reply that is not the requested JSON is asked again, up to
-    STRICT_ATTEMPTS times, and then counts as UNSUPPORTED."""
-    full = {chunk["chunk_id"]: chunk for chunk in index.get("chunks") or []}
-    passages = "\n\n".join(
-        f"[P{n}] ({row.get('title') or '?'}, page {row.get('page')})\n"
-        f"{full.get(row['chunk_id'], {}).get('text') or row.get('excerpt') or ''}"
-        for n, row in enumerate(rows, 1)
-    )
-    prompt = STRICT_VERIFIER_PROMPT.format(question=question, passages=passages)
-    for attempt in range(1, STRICT_ATTEMPTS + 1):
-        reply = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(verifier(prompt) or "").strip())
-        try:
-            data = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])
-        except (ValueError, json.JSONDecodeError):
-            continue
-        verdict = strict_verdict(data.get("elements") if isinstance(data, dict) else None, len(rows))
-        if verdict is not None:
-            return verdict, attempt
-    return "UNSUPPORTED", STRICT_ATTEMPTS
-
-
-def _strictly_verified(index: Mapping[str, Any], ranked: list[dict[str, Any]], question: str,
-                       verifier: Callable[[str], str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    checks: list[dict[str, Any]] = []
-    for depth in STRICT_DEPTHS:
-        rows = ranked[:depth]
-        if not rows:
-            break
-        verdict, calls = _strict_check(index, rows, question, verifier)
-        checks.append({"depth": depth, "passages": len(rows), "verdict": verdict, "calls": calls})
-        if verdict == "SUPPORTED":
-            return rows, {"verification": {"rule": "strict", "verdict": verdict, "depth_used": depth, "checks": checks}}
-        if len(ranked) <= depth:  # a deeper check would read the same passages
-            break
-    verdict = checks[-1]["verdict"] if checks else "UNSUPPORTED"
-    return [], {"reason": "verified_insufficient", "message": STRICT_INSUFFICIENT,
-                "verification": {"rule": "strict", "verdict": verdict, "depth_used": None, "checks": checks}}
 
 
 def search_literature_corpus(
