@@ -1736,7 +1736,7 @@
  },
  "tornadoes": {
   "answers": {
-   "chosen": "fe97dc1c47",
+   "chosen": "8db417592c",
    "default": "d06cdd902a",
    "failed": "4bc3410a95",
    "unconfirmed": "548a07e88a"
@@ -1759,7 +1759,7 @@
    "base.solvent_price_usd_per_kg": "e56dfdaf82",
    "base.target_mass_percent": "d63869e896",
    "basis": "5134dfe098",
-   "display": "6a79116a4f",
+   "display": "3ed6bcf793",
    "error": "e64124d200",
    "error_code": "6607acf481",
    "figure_data_file": "b01dc0f81a",
@@ -1774,7 +1774,7 @@
    "ranking.msp_usd_per_kg": "71fee0681c",
    "ranking.tci_usd": "96967cc6ed",
    "ranking.total_energy_mj_per_kg": "82a0f04b4c",
-   "run_qualifications (keys)": "1490579483",
+   "run_qualifications (keys)": "afb60a1173",
    "run_qualifications.base": "f1bb2c4c74",
    "run_qualifications.dissolution_capacity:high": "6d39124435",
    "run_qualifications.dissolution_capacity:low": "6f58dbf0b9",
@@ -1784,6 +1784,7 @@
    "run_qualifications.irr:low": "b2ef292da7",
    "run_qualifications.labor_cost_usd_per_employee_yr:high": "ce3f33cd10",
    "run_qualifications.labor_cost_usd_per_employee_yr:low": "042c25682e",
+   "run_qualifications.operating_days:high": "dffcf1d6b3",
    "run_qualifications.operating_days:low": "85a37119ce",
    "run_qualifications.precipitation_temperature_c:high": "f0e3f57dfe",
    "run_qualifications.precipitation_temperature_c:low": "6dd87d0fd7",
@@ -1794,25 +1795,26 @@
    "run_qualifications.solvent_price_usd_per_kg:high": "042c25682e",
    "run_qualifications.solvent_price_usd_per_kg:low": "042c25682e",
    "seconds": "6456a40b2a",
-   "sensitivity_rows (keys)": "0974df7f65",
+   "sensitivity_rows (keys)": "4876903e5b",
    "sensitivity_rows.base_value": "6526c0b4cb",
-   "sensitivity_rows.failed_runs": "4971c4b9e5",
+   "sensitivity_rows.failed_runs": "3c05e131a0",
    "sensitivity_rows.group": "fd51c1972f",
-   "sensitivity_rows.high_value": "485f0571a9",
+   "sensitivity_rows.high_value": "42243c512a",
    "sensitivity_rows.label": "6734481c3c",
    "sensitivity_rows.low_value": "9df661f143",
-   "sensitivity_rows.metrics": "ac26f7be9f",
+   "sensitivity_rows.metrics": "e9a468ba01",
    "sensitivity_rows.parameter": "d70f300d79",
+   "sensitivity_rows.range_note": "5b58baf097",
    "sensitivity_rows.unit": "bbe51a410b",
    "simulations (keys)": "917c4331dc",
    "simulations.distinct_runs": "3dd70cb2e5",
-   "simulations.failed": "c8caf2d597",
-   "simulations.live": "2312d50bd9",
+   "simulations.failed": "3f0ab39148",
+   "simulations.live": "a41352497c",
    "simulations.stored_or_reused": "3e279a7418",
    "simulations_needed": "87e01d5e06",
    "success": "dbb1b2942a",
    "tool_name": "275d07f53f",
-   "warnings": "711b6e1af6"
+   "warnings": "62e8a8b443"
   }
  }
 }

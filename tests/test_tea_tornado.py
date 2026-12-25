@@ -52,6 +52,35 @@ def test_default_ranges_follow_each_parameters_own_rule():
     assert tt.default_range("lang_factor", 3.0, None) is None  # no rule: the caller must give a range
 
 
+def test_a_default_range_stops_where_the_process_model_stops(toy):
+    out = _call(parameters=["operating_days", "irr"])
+    days, irr = out["sensitivity_rows"]
+    assert (days["low_value"], days["high_value"]) == (pytest.approx(315.36), 366.0)
+    assert days["range_note"] == "315.36 to 385.44, cut to the values the process model accepts" and "range_note" not in irr
+    asked = _call(parameters=["operating_days"], ranges={"operating_days": [300, 400]})["sensitivity_rows"][0]
+    assert asked["high_value"] == 400.0 and "range_note" not in asked  # the caller's own range is left as given
+    almost_pure = _call(parameters=["target_mass_percent"], target_mass_percent=99.5)["sensitivity_rows"][0]
+    assert almost_pure["high_value"] == almost_pure["base_value"] == 99.5  # never cut past the base
+    nearly = _call(parameters=["target_mass_percent"], target_mass_percent=95, relative_range=0.05)["sensitivity_rows"][0]
+    assert nearly["high_value"] == pytest.approx(99.75) and "range_note" not in nearly  # it is accepted, so it is not cut
+    untaxed = _call(parameters=["income_tax"], process_overrides={"income_tax": 0})["sensitivity_rows"][0]
+    assert (untaxed["low_value"], untaxed["high_value"]) == (0.0, 0.05)
+
+
+@pytest.mark.parametrize("relative_range", [None, 0.05, 0.4, 0.95])
+def test_every_default_range_passes_the_check_of_a_process_config(relative_range):
+    numeric = tt._numeric_public_defaults("C1")
+    base = tt._base_config("LDPE", "p-Xylene", target_mass_percent=60.0, capacity=20000.0, temperature=120.0, price=1.0,
+                           energy_case="C1", overrides={})
+    for name in set(numeric) - {"finance_years"}:  # only whole numbers of years
+        start = base.get(name, numeric[name])
+        for value in (start, 0.9 if name in tt.tea_schema._FRACTION_EXAMPLES else 0.95 * tt._accepted(name, 1e6)):
+            if tt.default_range(name, value, relative_range):
+                move = tt._move(name, value, None, relative_range)
+                for moved in (move.low, move.high):
+                    tt.tea._scenario_config({**base, name: moved})
+
+
 def test_it_refuses_input_it_cannot_run(toy):
     cases = [({"polymer": "unobtainium"}, "invalid_input"), ({"solvent": "not a solvent"}, "no_costable_solvent"),
              ({"metrics": ["profit"]}, "invalid_input"), ({"metrics": ["msp_usd_per_kg", "msp_usd_per_kg"]}, "invalid_input"),

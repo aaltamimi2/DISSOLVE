@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from . import tea, tea_tornado_plot as plotting, thermodynamics, waste_pathway_data as data_layer
+from . import tea, tea_schema, tea_tornado_plot as plotting, thermodynamics, waste_pathway_data as data_layer
 from .contracts import tool_error, tool_success
 from .figure_support import _open_file, draw_saved, save_snapshot
 
@@ -83,6 +83,18 @@ def default_range(name: str, base: float, relative_range: float | None) -> tuple
     return (min(rule[1], base), max(rule[2], base))
 
 
+def _accepted(name: str, value: float) -> float:
+    """The end of a range as it is if the check of a process_config lets it through, else the last value that it does (99% where
+    it refuses 100% and more)."""
+    if name in tea_schema._FRACTIONS_BELOW_ONE:
+        return 0.99 if value >= 1 else max(value, 0.0)
+    if name == "target_mass_percent":
+        return 99.0 if value >= 100 else max(value, 0.0)
+    highest = 1.0 if name in tea_schema._FRACTION_EXAMPLES else {
+        "operating_days": tea_schema._MAX_OPERATING_DAYS, "centrifuged_plastic_solvent_content_pct": 100.0, "startup_months": 12.0}.get(name)
+    return value if highest is None else min(max(value, 0.0), highest)
+
+
 def _base_config(polymer: str, solvent: str, *, target_mass_percent: float, capacity: float, temperature: float,
                  price: float, energy_case: str, overrides: dict[str, float]) -> dict[str, Any]:
     spec = data_layer.StageSpec(frozenset(), polymer, solvent, float(temperature), float(capacity), float(target_mass_percent))
@@ -102,6 +114,7 @@ class Move:
     base: float
     low: float
     high: float
+    range_note: str | None = None  # why the range is not the usual one
 
     def config(self, base_config: dict[str, Any], value: float) -> dict[str, Any]:
         return base_config if value == self.base else {**base_config, self.name: value}
@@ -129,6 +142,7 @@ def _move(name: str, base_value: float | None, explicit: Any, relative_range: fl
     """Where a parameter goes: the caller's range for it, or a default range about its base."""
     if base_value is None:
         raise data_layer.Refusal(f"{name} has no base value: set it in process_overrides")
+    note = None
     if explicit is not None:
         if not isinstance(explicit, (list, tuple)) or len(explicit) != 2 or not all(isinstance(v, (int, float)) for v in explicit):
             raise data_layer.Refusal(f"ranges[{name!r}] must be [low, high] in the parameter's own units")
@@ -138,10 +152,12 @@ def _move(name: str, base_value: float | None, explicit: Any, relative_range: fl
         if found is None:
             raise data_layer.Refusal(f"{name} needs a range (its base is {base_value}, so no default range applies): give ranges[{name!r}]",
                                      "range_required")
-        low, high = found
+        low, high = min(_accepted(name, found[0]), base_value), max(_accepted(name, found[1]), base_value)
+        if (low, high) != found:
+            note = f"{found[0]:g} to {found[1]:g}, cut to the values the process model accepts"
     if low == high or (low == float(base_value) and high == float(base_value)):
         raise data_layer.Refusal(f"the range of {name} is empty")
-    return Move(name, float(base_value), float(low), float(high))
+    return Move(name, float(base_value), float(low), float(high), note)
 
 
 def _run_all(configs: dict[str, dict[str, Any]], confirmed: bool, asked: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
@@ -193,7 +209,8 @@ def _sensitivity_row(move: Move, base: dict[str, float], at_low: dict[str, float
                       "swing_pct_of_base": swing / abs(base_m) * 100.0 if swing is not None and base_m else None}
     known = PARAMETERS.get(move.name) or Parameter(move.name, "", "process", ())
     return {"parameter": move.name, "label": known.label, "unit": known.unit, "group": known.group, "base_value": move.base,
-            "low_value": move.low, "high_value": move.high, "metrics": metrics, "failed_runs": errors}
+            "low_value": move.low, "high_value": move.high, "metrics": metrics, "failed_runs": errors,
+            **({"range_note": move.range_note} if move.range_note else {})}
 
 
 def _sensitivities(plan: list[Move], base: dict[str, Any], base_values: dict[str, float], rows: dict[str, dict[str, Any]],
