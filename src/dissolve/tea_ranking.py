@@ -1108,22 +1108,9 @@ def quality_block(
     n_landscape = len(landscape)
     n_frontier = len(frontier)
     sparse = n_frontier == 1 or cheapest_equals_lowest_y
-    if n_frontier == 1:
-        knee_status = "endpoint_only_no_interior_knee"
-    elif cheapest_equals_lowest_y:
-        knee_status = "endpoint_only_no_interior_knee"
-    elif n_frontier > 2:
-        knee_status = "interior_tradeoff"
-    else:
-        knee_status = "endpoint_only_no_interior_knee"
-    marked = []
     frontier_pairs = {point.get("pair_id") for point in frontier}
-    for point in landscape:
-        copied = dict(point)
-        copied["is_frontier"] = copied.get("pair_id") in frontier_pairs
-        marked.append(copied)
     return {
-        "landscape_points": marked,
+        "landscape_points": [{**point, "is_frontier": point.get("pair_id") in frontier_pairs} for point in landscape],
         "frontier_points": frontier,
         "n_landscape_points": n_landscape,
         "n_frontier_points": n_frontier,
@@ -1138,7 +1125,9 @@ def quality_block(
         "frontier_tradeoff": frontier_tradeoff(
             frontier, cheapest_equals_lowest_y=cheapest_equals_lowest_y,
         ),
-        "knee_status": knee_status,
+        "knee_status": (
+            "interior_tradeoff" if n_frontier > 2 and not cheapest_equals_lowest_y else "endpoint_only_no_interior_knee"
+        ),
         "cheapest_equals_lowest_y": cheapest_equals_lowest_y,
         "sparse_frontier": sparse,
         "grouping": grouping,
