@@ -138,18 +138,7 @@ def test_anthropic_request_and_reply(provider):
     assert provider.requests[1][2] == {**request, "tool_choice": {"type": "none"}}
 
 
-@pytest.mark.xfail(strict=True, raises=RuntimeError, reason="google-genai closes a client nothing holds any more, and "
-                   "complete() holds none: every direct Google call ends in 'the client has been closed'")
-def test_google_can_be_called(provider):
-    provider.replies.append(_google_reply({"text": "Done."}))
-    assert _complete(provider, "google_genai:gemini-x")["text"] == "Done."
-
-
-def test_google_request_and_reply(provider, monkeypatch):
-    from google import genai
-    held, client = [], genai.Client
-    # see the test above
-    monkeypatch.setattr(genai, "Client", lambda **kwargs: held.append(client(**kwargs)) or held[-1])
+def test_google_request_and_reply(provider):
     provider.replies += [_google_reply({"text": "Wait."},
                                        {"functionCall": {"name": "calculate", "args": {"operation": "ratio"}}},
                                        {"functionCall": {"id": "b2", "name": "calculate"}}),
@@ -171,8 +160,7 @@ def test_google_request_and_reply(provider, monkeypatch):
         {"role": "model", "parts": [{"text": "It is 3."}]},
         {"role": "user", "parts": [{"text": "and now?"}]}]
     assert body["tools"] == [{"functionDeclarations": [{
-        "name": "calculate", "description": "Arithmetic.",
-        "parameters": {"type": "OBJECT", "properties": {"operation": {"type": "STRING"}}, "required": ["operation"]}}]}]
+        "name": "calculate", "description": "Arithmetic.", "parameters_json_schema": TOOL["parameters"]}]}]
     assert "toolConfig" not in body
     assert _complete(provider, "google_genai:gemini-x", tool_choice="none")["text"] == "Done."
     assert provider.requests[1][2] == {**body, "toolConfig": {"functionCallingConfig": {"mode": "NONE"}}}
@@ -215,3 +203,16 @@ def test_a_turn_with_anthropic(provider):
     first, second = (body for _, _, body in provider.requests)
     assert [tool["name"] for tool in first["tools"]] == [tool["name"] for tool in agent.tool_schemas()]
     assert [row["data"]["result"] for row in _tool_results(second)] == [164.0]
+
+
+def test_a_turn_with_google(provider):
+    """Every offered tool goes out with the schema the other providers get."""
+    provider.replies += [_google_reply({"functionCall": {"name": "calculate", "args": SUM}}),
+                         _google_reply({"text": "It is 164."})]
+    result = agent.run_turn("How far apart?", session=new_session(), model="google_genai:gemini-x", api_key_env="THE_KEY")
+    assert (result.status, result.answer) == ("ok", "It is 164.")
+    first, second = (body for _, _, body in provider.requests)
+    assert first["tools"] == [{"functionDeclarations": [
+        {"name": tool["name"], "description": tool["description"], "parameters_json_schema": tool["parameters"]}
+        for tool in agent.tool_schemas()]}]
+    assert second["contents"][-1]["parts"][0]["functionResponse"]["response"]["data"]["result"] == 164.0

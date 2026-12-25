@@ -171,9 +171,12 @@ def _ask_anthropic(messages, tools, *, model, key, tool_choice, api_base):
 def _ask_google(messages, tools, *, model, key, tool_choice, api_base):
     from google import genai
     from google.genai import types
-    decls = [types.FunctionDeclaration(name=t["name"], description=t.get("description") or "", parameters=t["parameters"]) for t in tools]
+    # parameters= takes a dialect that has no ["string", "null"], the type of an optional argument
+    decls = [types.FunctionDeclaration(name=t["name"], description=t.get("description") or "",
+                                       parameters_json_schema=t["parameters"]) for t in tools]
     sys = next((m.get("content") or "" for m in messages if m["role"] == "system"), "")
-    resp = genai.Client(api_key=key).models.generate_content(
+    client = genai.Client(api_key=key)  # held until the reply is read: the SDK closes a client nothing refers to
+    resp = client.models.generate_content(
         model=model, contents=_gen_contents(messages),
         config=types.GenerateContentConfig(
             system_instruction=sys, **({"tools": [types.Tool(function_declarations=decls)]} if decls else {}),
