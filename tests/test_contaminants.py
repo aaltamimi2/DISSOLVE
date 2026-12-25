@@ -1473,6 +1473,13 @@ def test_boltzmann_combine_of_one_conformer_is_that_conformer():
     assert cl.boltzmann_combine([2.5], [0.0]) == pytest.approx(2.5)
 
 
+def test_boltzmann_combine_counts_every_copy_of_a_conformer():
+    """The sum is not normalised, which leaves a solvent/solvent difference alone and nothing else."""
+    copies = [cl.boltzmann_combine([value] * 4, [0.0] * 4) for value in (2.0, -1.0)]
+    assert copies == pytest.approx([2.0 - math.log(4), -1.0 - math.log(4)])
+    assert copies[0] - copies[1] == pytest.approx(3.0)
+
+
 def test_boltzmann_combine_refuses_mismatched_lengths():
     with pytest.raises(cl.CosmoError):
         cl.boltzmann_combine([1.0, 2.0], [0.0])

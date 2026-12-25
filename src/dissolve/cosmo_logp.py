@@ -788,7 +788,8 @@ def boltzmann_combine(
         exp(-mu_ens/RT) = SUM_k exp(-(mu_k + dE_k)/RT)
         ln gamma_ens    = -ln SUM_k exp(-ln gamma_k - dE_k/RT)
 
-    More accessible states lower the ensemble gamma below any single conformer.
+    More accessible states lower the ensemble gamma below any single conformer. The sum is not normalised: n copies
+    of one conformer lower ln gamma by ln n. That cancels between two solvents, not between a solvent and a polymer.
 
     MEASURED, AND WORTH KNOWING BEFORE SPENDING DFT TIME ON THIS: for DEP the
     six-conformer ensemble shifted ln gamma by -0.97 with standard deviation
