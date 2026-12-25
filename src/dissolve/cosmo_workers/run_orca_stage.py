@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Stage 1: geometry + COSMO surface for one molecule. Emits .orcacosmo.
+"""Geometry + COSMO surface for one molecule. Emits .orcacosmo.
 
-    PYTHONPATH=src python3 scripts/cosmo/run_orca_stage.py \
+    python3 src/dissolve/cosmo_workers/run_orca_stage.py \
         --xyz dep.xyz --tag dep --outdir ~/cosmo-artifacts/stage1
 
 Runs SERIAL by default. The shared_openmpi418 ORCA build wants libmpi.so.40,

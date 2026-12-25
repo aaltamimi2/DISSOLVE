@@ -12,7 +12,7 @@ and checked against that asset:
 
     python -m dissolve.plastchem_release --families plastchem_db_v1.0.xlsx   (writes data/plastchem_families.json)
 
-The temperature extension (logP at 25-160 °C, A-13, 2026-10-23) is packed from a release cut against that asset:
+The temperature extension (logP at 25-160 °C) is packed from a release cut against that asset:
 
     python -m dissolve.plastchem_release --temperature /mnt/r/plastchem-euler/releases/temperature/partition_by_temperature.duckdb
     (writes data/plastchem_partition_by_temperature.parquet)
@@ -39,10 +39,9 @@ from .plastchem_store import (
 
 
 # Plastic additives are asked about by abbreviation ("does DEHP leach"), and PlastChem names them in full. Each
-# abbreviation maps by CAS number to the release's own entry (checked by name when this list was made, 2026-09-24;
-# the flame retardants from TBBPA on by CAS and name on 2026-10-08, promotion-v5); an abbreviation whose CAS the
-# release lacks adds nothing. Ambiguous ones (DOP, NP, TPP) are left out on purpose, and HBCDD too: its generic CAS
-# is one isomer's.
+# abbreviation maps by CAS number to the release's own entry (check the entry's name before adding one); an abbreviation
+# whose CAS the release lacks adds nothing. Ambiguous ones (DOP, NP, TPP) are left out on purpose, and HBCDD too: its
+# generic CAS is one isomer's.
 _ABBREVIATIONS = {
     "DEHP": "117-81-7", "DBP": "84-74-2", "BBP": "85-68-7", "BBzP": "85-68-7", "DINP": "20548-62-3",
     "DIDP": "26761-40-0", "DEP": "84-66-2", "DMP": "131-11-3", "DIBP": "84-69-5", "DEHA": "103-23-1",
@@ -136,9 +135,9 @@ def promote_opencosmo_release(
     elements = _release_elements([smiles for (smiles,) in con.execute(
         "SELECT smiles FROM contaminants WHERE computed AND smiles IS NOT NULL").fetchall()])
     rows = con.execute("SELECT id, inchikey, name, cas, plastchem_id, perceived_inchikey FROM contaminants").fetchall()
-    # a row lists every PlastChem entry it serves, a salt served through its neutral parent too (A-13); it answers to
-    # each ID on its own, and to its whole CAS field and each number in it: PlastChem joins several with ";"
-    # (Tetrabromobisphenol A is "25639-54-7;79-94-7", and 79-94-7 alone found nothing)
+    # a row lists every PlastChem entry it serves, a salt served through its neutral parent too; it answers to each ID
+    # on its own, and to its whole CAS field and each number in it: PlastChem joins several with ";"
+    # (Tetrabromobisphenol A is "25639-54-7;79-94-7")
     aliases = {(_key(value), cid) for cid, inchikey, name, cas, pid, perceived in rows
                for value in (name, cas, *_cas_numbers(cas), inchikey, perceived, *(f"plastchem {i}" for i in _ids(pid)))
                if value}
@@ -198,7 +197,7 @@ def promote_temperature_release(
     contaminants that asset computed (once final, every one), the grid's 28 temperatures, and every solvent and polymer
     for each contaminant.
     The integers are copied unchanged, keyed by InChIKey and sorted by it so a few contaminants read a few row groups,
-    and zstd-compressed: release 2 went from 141 MB of DuckDB to 21 MB. The copy is checked against the cut, row for
+    and zstd-compressed, to a seventh of the cut's size. The copy is checked against the cut, row for
     row, before it replaces the asset."""
     import tempfile
 
@@ -245,9 +244,9 @@ def promote_temperature_release(
         [full]).fetchone()[0]
     if short:
         raise ValueError(f"{short} contaminants in {release.name} lack part of the {grid}-cell grid")
-    # every contaminant served has logP at 25-160 °C once the run is final (owner, 2026-10-24: "every contaminant
-    # released should have 25-160C"): a final cut holds exactly the contaminants the served asset computed, so it lacks
-    # none and names none as outside the run (served_not_in_run); a partial cut may name only contaminants it lacks
+    # every contaminant served has logP at 25-160 °C once the run is final (owner decision): a final cut holds exactly
+    # the contaminants the served asset computed, so it lacks none and names none as outside the run
+    # (served_not_in_run); a partial cut may name only contaminants it lacks
     declared = set(json.loads(meta.get("served_not_in_run") or "[]"))
     lacking = {key for (key,) in con.execute(
         """SELECT inchikey FROM s.contaminants WHERE computed
@@ -344,7 +343,7 @@ def _publication_labels(release: Path, ids: dict[str, int], aliases: set[tuple[s
 def _parent_aliases(release: Path, ids: dict[str, int], aliases: set[tuple[str, int]],
                     families: set[str] = frozenset(), withheld: set[str] | None = None) -> set[tuple[str, int]]:
     """The names and CAS numbers of PlastChem entries served through their computed neutral parent (a salt, an ion, a
-    hydrate: "Potassium laurate" finds lauric acid), from the release's parent-aliases.csv (A-13)."""
+    hydrate: "Potassium laurate" finds lauric acid), from the release's parent-aliases.csv."""
     return _release_labels(release / "parent-aliases.csv", "parent alias", ids, aliases, families, withheld)
 
 
@@ -458,8 +457,7 @@ _FAMILY_SPECS: tuple[dict[str, Any], ...] = (
      "description": "salicylate esters", "examples": ("Methyl salicylate", "Homosalate", "2-Ethylhexyl salicylate")},
     {"name": "Parabens", "term": "parabens", "group": "parabens", "aliases": ("paraben", "4-hydroxybenzoates"),
      "description": "4-hydroxybenzoate esters", "examples": ("Methylparaben", "Propylparaben", "Butylparaben")},
-    # A-13 (2026-10-08): families of the coverage campaign's sulfur, phosphorus and silicon compounds, each added once
-    # three of its members were computed and named
+    # a family is added once three of its members, its examples, are computed and named
     # PlastChem flags salts by their counter-ion too (melamine phosphate): the structure served must hold the element
     {"name": "Organophosphates", "term": "organophosphates", "group": "organophosphates", "elements": ("P",),
      "aliases": ("organophosphate", "organophosphorus compounds", "phosphate esters", "organophosphate esters"),
@@ -509,9 +507,9 @@ def _family_basis(spec: dict[str, Any]) -> str:
 
 
 def _outside_reason(row: dict[str, Any], mol: Any, held: frozenset[str] = frozenset("CHNO")) -> str:
-    """Why a PlastChem entry of a family is not in the release. Since the coverage campaign (A-13, 2026-10-08) computes
-    every simulable PlastChem structure, lightest first, a neutral closed-shell molecule built from the elements the
-    release holds (`held`) is not computed yet, unless it is above 700 g/mol and too flexible for one conformer."""
+    """Why a PlastChem entry of a family is not in the release. The campaign computes every simulable PlastChem structure,
+    lightest first, so a neutral closed-shell molecule built from the elements the release holds (`held`) is not computed
+    yet, unless it is above 700 g/mol and too flexible for one conformer."""
     if row["inorganic_compounds"] or row["organometallics"]:
         return "contains a metal"
     if row["UVCBs"] or row["polymers"] or row["mixtures"]:
@@ -608,7 +606,7 @@ def build_families(workbook: str | Path, out: str | Path | None = None, *, asset
     """Write data/plastchem_families.json from the PlastChem workbook: each family's members by InChIKey (the screens
     evaluate those the asset computed) and, for the entries the asset lacks, their names and why. An entry is a member
     through the row that serves it: its own InChIKey, or a row whose plastchem_id lists it (a salt served through its
-    neutral parent, A-13), whose structure the patterns are then matched on. Refuses an alias that names a contaminant
+    neutral parent), whose structure the patterns are then matched on. Refuses an alias that names a contaminant
     or another family, and an example that does not resolve to one of the family's members."""
     from rdkit import Chem, RDLogger
 

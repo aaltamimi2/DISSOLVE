@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """JSON stdin → ln(γ^∞) on stdout. File-path loads cosmo_logp (no dissolve import).
 
-P-4b engine bridge. Request is JSON. No shell. User SMILES is not argv.
+Request is JSON. No shell. User SMILES is not argv.
 ``{"solute", "solvent"}`` asks for one value, ``{"pairs": [[solute, solvent], ...]}`` for a list, null where one failed.
 """
 from __future__ import annotations

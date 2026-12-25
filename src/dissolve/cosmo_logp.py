@@ -1,4 +1,4 @@
-"""COSMO-RS partition coefficients for contaminants. ORCA_LOGP_SCOPE.v1.
+"""COSMO-RS partition coefficients for contaminants.
 
 Reproduces the per-solvent logD our contaminant corpus reports, from first
 principles: SMILES -> conformers -> ORCA DFT + COSMO surface -> openCOSMO-RS
@@ -64,7 +64,7 @@ BOHR_TO_ANGSTROM = 0.529177210903
 HARTREE_TO_KCAL = 627.5094740631
 GAS_CONSTANT_KCAL = 0.0019872041          # kcal/(mol K)
 STANDARD_T = 298.15                        # K
-MAX_CONCURRENT_DFT = 4  # measured safe vs ~6 GiB; P-4c caps serial ORCA at 4 via flock
+MAX_CONCURRENT_DFT = 4  # measured safe in ~6 GiB; acquire_dft_slot holds every ORCA run to it
 DFT_MAXCORE_MB = 1500  # per process, not per job; 4 × 1500 ≈ 6 GiB
 
 # --- level of theory: fixed by the openCOSMO-RS 24a parameterisation ----
@@ -89,8 +89,7 @@ MIN_PAIRS_PASSING = 3
 DEP_SMILES = "CCOC(=O)c1ccccc1C(=O)OCC"
 DEP_INCHIKEY = "FLKPEMZONWLCSK-UHFFFAOYSA-N"
 
-#: L1 target (CONTAMINANT_COSMO_LADDER_SPEC.v1, ADMIT 0c07e6fc).
-#: InChIKey perceived from the local COSMObase Turbomole file
+#: Dibutyl phthalate. InChIKey perceived from the local COSMObase Turbomole file
 #: ``dibutylphthalate_c0.cosmo`` (same library as DEP) via
 #: ``parse_cosmo_geometry`` + obabel -- not a registry fetch.
 #: CAS from ``contaminant_cas_phthalates.local.v1.json``.
@@ -98,13 +97,13 @@ DEP_INCHIKEY = "FLKPEMZONWLCSK-UHFFFAOYSA-N"
 DBP_SMILES = "CCCCOC(=O)c1ccccc1C(=O)OCCCC"
 DBP_INCHIKEY = "DOIRQSBPFJWKBE-UHFFFAOYSA-N"
 
-#: L2 target. InChIKey perceived from the local COSMObase Turbomole file
+#: Butyl benzyl phthalate. InChIKey perceived from the local COSMObase Turbomole file
 #: ``butylbenzylphthalate_c0.cosmo`` via ``parse_cosmo_geometry`` + obabel.
 #: CAS from ``contaminant_cas_phthalates.local.v1.json``. Not a registry fetch.
 BBP_SMILES = "CCCCOC(=O)c1ccccc1C(=O)OCc1ccccc1"
 BBP_INCHIKEY = "IRIAEXORFWYRCZ-UHFFFAOYSA-N"
 
-#: L3 target. InChIKey perceived from the local COSMObase Turbomole file
+#: Di(2-ethylhexyl) phthalate. InChIKey perceived from the local COSMObase Turbomole file
 #: ``di-2-ethylhexylphthalate_c0.cosmo``. That geometry specifies both
 #: 2-ethylhexyl stereocenters (``…-PMACEKPBSA-N``). The no-stereo catalog
 #: key ``BJQHLKABXJIVAM-UHFFFAOYSA-N`` is the same connectivity and is
@@ -130,22 +129,22 @@ ANCHOR_PAIRS: tuple[tuple[str, str, float], ...] = (
     ("hexane", "water", 2.41),
     ("dichloromethane", "methanol", 1.79),      # water-free
 )
-#: Same four solvent pairs as DEP; the numbers are DBP's rows in pin
-#: ``866d769b…``, ``logd.solvent_key`` (not ``solvent_normalized``).
+#: Same four solvent pairs as DEP; the numbers are DBP's rows of the ``logd``
+#: table by ``solvent_key`` (not ``solvent_normalized``).
 DBP_ANCHOR_PAIRS: tuple[tuple[str, str, float], ...] = (
     ("dichloromethane", "water", 7.05),
     ("cyclohexanol", "water", 5.17),
     ("hexane", "water", 4.98),
     ("dichloromethane", "methanol", 2.18),      # water-free
 )
-#: BBP's rows in the same pin / the same four pairs.
+#: BBP's rows, the same four pairs.
 BBP_ANCHOR_PAIRS: tuple[tuple[str, str, float], ...] = (
     ("dichloromethane", "water", 7.18),
     ("cyclohexanol", "water", 5.04),
     ("hexane", "water", 4.61),
     ("dichloromethane", "methanol", 2.14),      # water-free
 )
-#: DEHP's rows in the same pin / the same four pairs. Not literature logP.
+#: DEHP's rows, the same four pairs. Not literature logP.
 DEHP_ANCHOR_PAIRS: tuple[tuple[str, str, float], ...] = (
     ("dichloromethane", "water", 9.98),
     ("cyclohexanol", "water", 8.13),
@@ -174,7 +173,8 @@ SOLVENT_FILE_ALIASES = {
     "diphenyl ether": "diphenylether", "ethyl acetate": "ethylacetate",
 }
 
-#: Distinct ``logd.solvent_key`` values in pin ``866d769b…``. Coverage is a
+#: The distinct ``logd.solvent_key`` values of the table, kept here because this
+#: module loads without the package (a test compares the two). Coverage is a
 #: number over this set, not over COSMObase. ``xylene`` is in the table and
 #: is not ``o-xylene``; do not silently substitute.
 TABLE_SOLVENT_KEYS = frozenset({
@@ -188,8 +188,8 @@ TABLE_SOLVENT_KEYS = frozenset({
     "triethylamine", "water", "xylene",
 })
 
-#: Stage-1 ``.orcacosmo`` solvents. Five files, not nine: the other four
-#: ``.orcacosmo`` names are solutes (dep/dbp/bbp/dehp).
+#: Table solvents with an ``.orcacosmo`` surface. The other four surfaces
+#: beside theirs are solutes (dep/dbp/bbp/dehp).
 ORCA_ROUTE_SOLVENTS = frozenset({
     "water", "methanol", "dichloromethane", "hexane", "cyclohexanol",
 })
@@ -219,14 +219,14 @@ COSMO_IN_WORKER_ENV = "DISSOLVE_COSMO_IN_WORKER"
 COSMO_TIMEOUT_ENV = "DISSOLVE_COSMO_TIMEOUT"
 DEFAULT_COSMO_TIMEOUT_S = 120.0
 
-#: Stage-1 ORCA solvent file stems.
+#: File stem of each solvent's ORCA surface.
 ORCA_SOLVENT_FILE_STEMS = {
     "dichloromethane": "dcm",
     "water": "water",
     "methanol": "methanol",
     "hexane": "hexane",
     "cyclohexanol": "cyclohexanol",
-    #: Wave-0 library molecule. Not a table key; COSMObase 2002 is not a 24a stand-in.
+    #: Not one of the table solvents; COSMObase 2002 is not a 24a stand-in for it.
     "1-octanol": "octanol",
 }
 
@@ -234,19 +234,20 @@ ORCA_SOLVENT_FILE_STEMS = {
 OCTANOL_SMILES = "CCCCCCCCO"
 OCTANOL_INCHIKEY = "KBPLFHHGFOOTCA-UHFFFAOYSA-N"
 
-#: P-4d solvent ORCA library. This SHA starts DFT for wave 0 only.
+#: Solvents an ORCA surface can be asked for, in the order they are planned.
+#: Only wave 0 is started; the others are refused by name.
 P4D_WAVE0_SOLVENTS = frozenset({"1-octanol"})
 P4D_WAVE1_SOLVENTS = frozenset({
     "toluene", "ethanol", "acetone", "tetrahydrofuran", "ethyl acetate",
     "heptane", "cyclohexane", "dimethyl sulfoxide", "n,n-dimethylformamide",
     "isopropanol", "1-propanol", "benzene",
 })
-#: Remaining table keys except xylene. Not started in this SHA.
+#: The remaining table keys except xylene.
 P4D_WAVE2_SOLVENTS = (
     TABLE_SOLVENT_KEYS - ORCA_ROUTE_SOLVENTS - P4D_WAVE1_SOLVENTS - {"xylene"}
 )
 
-#: InChIKey → stage-1 solute stem. No guessing for an unknown SMILES.
+#: InChIKey → file stem of the solute's ORCA surface. No guessing for an unknown SMILES.
 SOLUTE_ORCA_STEM_BY_INCHIKEY = {
     DEP_INCHIKEY: "dep",
     DBP_INCHIKEY: "dbp",
@@ -427,7 +428,7 @@ def verify_identity(structure: str | Path, expected_inchikey: str, *, scratch: s
 
 
 def ingest_smiles(smiles: str) -> dict[str, Any]:
-    """P-1: parse a user SMILES claim. No DFT. Bind identity on InChIKey.
+    """Parse a user SMILES claim. No DFT. Bind identity on InChIKey.
 
     A SMILES is a claim about a molecule; the InChIKey computed from it is
     the fact. Atom count and rotatable bonds are reported before any ORCA
@@ -689,8 +690,8 @@ def ln_gamma_infinite_dilution(
     ``NotImplementedError: More than one conformer not supported``. The
     ensemble is therefore combined explicitly -- see `boltzmann_combine`.
 
-    When this interpreter cannot import opencosmorspy, P-4b bridges to the
-    isolated COSMO interpreter via subprocess (JSON stdin/stdout, no shell).
+    When this interpreter cannot import opencosmorspy, the isolated COSMO
+    interpreter computes it in a subprocess (JSON stdin/stdout, no shell).
     """
     try:
         import numpy as np
@@ -964,7 +965,7 @@ def cosmotherm_file_for(
 def resolve_solvent(
     name: str, *, solvents_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """P-2: which routes can serve this solvent. No DFT. No silent fallback.
+    """Which routes can serve this solvent. No DFT. No silent fallback.
 
     A COSMObase hit is labelled 2002 / Turbomole and is never presented as 24a.
     ``xylene`` does not become ``o-xylene``. A missing name is
@@ -1246,7 +1247,7 @@ def _surface_pairs(
 
 
 # ======================================================================
-# P-4c -- async solute DFT job. CLI must not block. Four serial ORCA slots.
+# Background DFT jobs. The CLI must not block. Four serial ORCA slots.
 # ======================================================================
 
 def _jobs_root(jobs_dir: str | Path | None = None) -> Path:
@@ -1609,7 +1610,7 @@ def submit_solute_dft_job(
     runner: Callable[..., dict[str, Any]] | None = None,
     background: bool = True,
 ) -> dict[str, Any]:
-    """P-4c: return a job handle immediately. Do not block the CLI on DFT."""
+    """Return a job handle immediately. Do not block the CLI on DFT."""
     ingested = ingest_smiles(smiles)
     estimate = estimate_dft_cost(
         int(ingested.get("n_atoms") or 1),
@@ -1714,7 +1715,7 @@ def submit_solute_dft_job(
 def solute_dft_job_status(
     handle: str, *, jobs_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """P-4c status query. Missing handle is a named refuse, not a hang."""
+    """The state of a job. Missing handle is a named refuse, not a hang."""
     token = "" if handle is None else str(handle).strip()
     if not token:
         return {
@@ -1752,7 +1753,7 @@ def _stamp_orca_24a_surface(path: Path) -> Path:
 
 
 def _solvent_library_disposition(key: str) -> str:
-    """Where a named solvent sits in the P-4d waves. xylene is never o-xylene."""
+    """Which wave of the solvent library a name belongs to. xylene is never o-xylene."""
     if key == "xylene":
         return "xylene_hole"
     if key in P4D_WAVE0_SOLVENTS:
@@ -1772,7 +1773,7 @@ def submit_solvent_dft_job(
     runner: Callable[..., dict[str, Any]] | None = None,
     background: bool = True,
 ) -> dict[str, Any]:
-    """P-4d wave 0: return a handle immediately. Only 1-octanol DFT is started."""
+    """Return a job handle immediately. Only 1-octanol (wave 0) DFT is started."""
     query = "" if name is None else str(name).strip()
     key = canonical_solvent_key(query)
     artifacts = _artifacts_root(artifacts_dir)
@@ -1907,7 +1908,7 @@ def compute_delta_logd(
     artifacts_dir: str | Path | None = None,
     ln_gamma: Callable[..., float] | None = None,
 ) -> dict[str, Any]:
-    """P-3: Δ logD vs a named reference, with provenance. No new DFT.
+    """Δ logD vs a named reference, with provenance. No new DFT.
 
     Default reference is water. A single-phase absolute is refused. A COSMObase
     number is labelled 2002 / Turbomole and is never presented as 24a.
@@ -2043,11 +2044,10 @@ def compute_delta_logd_batch(
     artifacts_dir: str | Path | None = None,
     ln_gamma: Callable[..., float] | None = None,
 ) -> dict[str, Any]:
-    """P-4: one SMILES per line. A failure does not abort the rest. No new DFT.
+    """Δ logD for a file with one SMILES per line. A failure does not abort the rest. No new DFT.
 
     Each non-empty line is computed independently via ``compute_delta_logd``.
-    Empty lines are skipped and named. DFT is not started; concurrency is
-    serialised at ``MAX_CONCURRENT_DFT`` (4) if a later slice launches ORCA.
+    Empty lines are skipped and named.
     """
     path = Path(source)
     base = {
@@ -2137,7 +2137,7 @@ def octanol_water_sanity(
     artifacts_dir: str | Path | None = None,
     ln_gamma: Callable[..., float] | None = None,
 ) -> dict[str, Any]:
-    """P-4e: octanol/water Δ vs a caller-supplied literature logP.
+    """Octanol/water Δ vs a caller-supplied literature logP.
 
     A sanity check, never a gate, never ``validated``. Does not start DFT.
     COSMObase 2002 1-octanol is not an ORCA 24a Kow.

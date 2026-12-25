@@ -237,7 +237,7 @@ def _boiling_refusal(tool: str, solvent: str, boiling: Optional[float], temperat
     """A one-solvent answer above 25 °C in a solvent the solubility screens would leave out at 1 atm: one boiling at or
     below the temperature, or (require_atmospheric true) one without a recorded boiling point. The refusal gives the
     boiling point, the highest grid temperature below it, and require_atmospheric false for the liquid under pressure
-    (owner, 2026-10-23: rows past the boiling point only when the user asks)."""
+    (rows past the boiling point are given only when the user asks)."""
     reason = thermo._atmospheric_exclusion_reason(boiling, temperature_c)
     if not thermo._atmospheric_exclusion_applies(reason, require_atmospheric):
         return None
@@ -276,15 +276,14 @@ def _temperature_fields(release: tuple[Path, dict[str, str]], temperature_c: int
         },
         **_pressure_fields(require_atmospheric),
         # the count is a scalar, so it stays in the compact view the agent sees of a large screen, which drops lists
-        # of rows: the 3,490 names of a full screen of release 2 never reached it, nor did how many there were
+        # of rows
         "not_at_temperature_count": len(not_at),
         "not_at_temperature_contaminants": list(not_at)[:_NOT_AT_LISTED],
     }
     final = meta.get("status") == "final"
     if not_at and final:
-        # what a final cut lacks is outside the run's structure set: 25 °C value and no other (release 4 lacked Acid
-        # fuchsine FB; since v14 the packer refuses a final cut that lacks any). The cause comes first, in plain words:
-        # "not in the structure set the run computed" came back from the model as "lacks high-temperature parameters"
+        # what a final cut lacks is outside the run's structure set: a 25 °C value and no other (the packer refuses a
+        # final cut that lacks any). The cause comes first, in plain words, or the model invents one
         fields["not_at_temperature_reason"] = (
             "computed at 25 °C only: the temperature run computed " + (meta.get("structure_set") or "a structure set")
             + f", which does not include {'it' if len(not_at) == 1 else 'them'}.")
@@ -307,8 +306,7 @@ def _temperature_fields(release: tuple[Path, dict[str, str]], temperature_c: int
 def _not_in_extension(release: tuple[Path, dict[str, str]], count: int) -> str:
     """How a display line ends for the contaminants an answer above 25 °C has no value for: not in the extension yet
     while the release is partial; once it is final, computed at 25 °C only, since the final cut lacks for good what the
-    run never had (release 4: Acid fuchsine FB, served by promotion-v13 but outside the v14 structure set the run
-    computed; since v14 the packer refuses a final cut that lacks any)."""
+    run never had (the packer refuses a final cut that lacks any)."""
     verb = "is" if count == 1 else "are"
     return (f"{verb} computed at 25 °C only." if release[1].get("status") == "final"
             else f"{verb} not in the temperature extension yet.")
@@ -322,9 +320,8 @@ def _require_atmospheric_refusal(tool: str, require_atmospheric: Any) -> str | N
 
 
 def _plastchem_coverage(meta: dict[str, Any]) -> str:
-    """What the PlastChem release covers, from the elements the promotion recorded (C, H, N and O before the halogen
-    tier, which added F, Cl, Br and I; the coverage campaign added S, P and Si) and whether it lists salts with their
-    neutral parent (promotion-v4 onward)."""
+    """What the PlastChem release covers, from the elements the promotion recorded (C, H, N and O when it recorded none)
+    and whether it lists salts with their neutral parent."""
     elements = [e for e in (meta.get("elements") or "C,H,N,O").split(",") if e]
     outside = [name for symbol, name in (("F", "fluorine"), ("Cl", "chlorine"), ("Br", "bromine"), ("I", "iodine"),
                                          ("S", "sulfur"), ("P", "phosphorus"), ("Si", "silicon"), ("B", "boron"))
@@ -388,7 +385,7 @@ def _leaching_verdict(logp: Any, miscible: Any, polymer_status: str) -> str:
 
 def _plastchem_solvent(con: duckdb.DuckDBPyConnection, solvent: str, tool: str) -> tuple[str | None, str | None]:
     """The panel's key for a solvent, or a refusal that names the panel and its close relatives: "xylene" is mixed or
-    p-xylene, and the panel computed o-xylene (2026-09-25)."""
+    p-xylene, and the panel computed o-xylene."""
     panel = [row[0] for row in con.execute("SELECT DISTINCT solvent FROM partition ORDER BY 1").fetchall()]
     keys = set(_solvent_keys(solvent)) | {_key(solvent)}
     solvent_key = next((key for key in panel if key in keys), None)
@@ -633,9 +630,9 @@ def _partition_sweep(con: duckdb.DuckDBPyConnection, tool: str, product: str, ma
                      release: tuple[Path, dict[str, str]] | None = None,
                      require_atmospheric: Optional[bool] = None) -> str:
     """Every panel solvent, or the ones listed, for the named contaminants (or a structural class): which solvents
-    pull them out of the polymer. "Which solvents separate bisphenol A from EVOH?" took 20 one-solvent calls and hit
-    the 30-round limit with no answer (2026-10-05); this ranks the 32 panel solvents in one call. Above 25 °C a solvent
-    the solubility screens would leave out at 1 atm is left out here too, and listed with its boiling point."""
+    pull them out of the polymer. One call ranks the whole panel, because one call per solvent runs into the agent's
+    round limit. Above 25 °C a solvent the solubility screens would leave out at 1 atm is left out here too, and listed
+    with its boiling point."""
     requested = _requested(contaminants)
     every = not requested or [_key(item) for item in requested] == ["all"]
     if every and selection is None:

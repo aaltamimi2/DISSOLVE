@@ -40,11 +40,10 @@ _UNCOVERED_FAMILY_ALIASES = {
 }
 _ATM_MARGIN = 1.0
 _MAX_T = 160.0
-# A wash runs at least this far below the solvent's recorded normal boiling point (owner decision D1, 2026-10-05). An
-# engineering margin for an open wash, not a safety clearance; STRAP windows keep _ATM_MARGIN. A chloroform wash had
-# been placed at 60 °C, 1.2 °C below its boiling point.
+# A wash runs at least this far below the solvent's recorded normal boiling point (owner decision). An engineering
+# margin for an open wash, not a safety clearance; STRAP windows keep _ATM_MARGIN.
 _WASH_MARGIN_C = 10.0
-# CHEM21 bands a wash solvent may carry and still be chosen without the user naming it (owner decision D7). Hazardous and
+# CHEM21 bands a wash solvent may carry and still be chosen without the user naming it (owner decision). Hazardous and
 # unscored solvents stay visible in every screen but are never picked automatically. CHEM21 ranks screening priority;
 # it is not process-safety clearance.
 WASH_AUTO_BANDS = frozenset({"recommended", "problematic"})
@@ -95,8 +94,8 @@ class _ResolvedContaminant:
         return self.resolution_basis == "cas_verified"
 
 
-# Standard acronyms for the workbook's 26 PFAS, which it names in full: "Which wash solvents remove PFOA from LDPE"
-# came back unsupported (2026-09-24). Each points at the workbook's own entry; one it lacks adds nothing.
+# Standard acronyms for the workbook's 26 PFAS, which it names in full. Each points at the workbook's own entry; one it
+# lacks adds nothing.
 _PFAS_ACRONYMS = {
     "PFBA": "perfluorobutanoic acid", "PFPeA": "perfluoropentanoic acid", "PFHxA": "perfluorohexanoic acid",
     "PFHpA": "perfluoroheptanoic acid", "PFOA": "perfluorooctanoic acid", "PFNA": "perfluorononanoic acid",
@@ -439,7 +438,7 @@ def wash_conditions(solvent: str, maximum: Optional[float]) -> dict[str, Any]:
 
 
 def wash_safety(solvent: str) -> dict[str, Any]:
-    """The solvent's stored CHEM21 band and sub-scores, and whether a wash may use it without being named (D7)."""
+    """The solvent's stored CHEM21 band and sub-scores, and whether a wash may use it without being named."""
     scores = safety.score_chem21_she(solvent)
     band = scores.get("chem21_default_ranking")
     subs = [scores.get(key) for key in ("chem21_safety_score", "chem21_health_score", "chem21_environment_score")]
@@ -887,8 +886,8 @@ def _leaching(inputs: dict[str, Any]) -> dict[str, Any]:
     computed_by_pair = _index_computed_deltas(inputs.get("computed_deltas"))
     rows = []
     for solvent in list(dict.fromkeys(_key(item) for item in candidates)):
-        # The polymer's solubility exists only at grid nodes, so a wash runs at a node (review finding A06-R1), now at
-        # least _WASH_MARGIN_C below the boiling point, with the regime read at that node.
+        # The polymer's solubility exists only at grid nodes, so a wash runs at a node, at least _WASH_MARGIN_C below
+        # the boiling point, with the regime read at that node.
         conditions = wash_conditions(solvent, inputs["maximum"])
         safety_fields = wash_safety(solvent)
         if conditions["unavailable"]:
@@ -1240,8 +1239,8 @@ def compare_contaminant_removal_modes(
         return error
     leaching, strap = _leaching(inputs), _strap(inputs)
     # One row per (route, solvent), passing rows first: STRAP in the screen's order, washes in the one safety-first
-    # order. The rows are the result's page; the two whole screens nested inside it made a payload the agent could not
-    # page or return (unaddressable_result, 2026-10-05).
+    # order. The rows are the result's page: with the two whole screens nested inside it, the agent could neither page
+    # nor return the result.
     strap_rows = [{
         "route": "strap", "solvent": row["solvent"], "passes": bool(row["passes"]),
         "verdict": "pass" if row["passes"] else "fail",
@@ -1347,8 +1346,8 @@ def strap_at_stage(
     """STRAP removal judged at a separation stage's own dissolution temperature, never another one: the target
     dissolves there, every other polymer present stays at or below the precipitation proxy there, the target
     precipitates on cooling to a stored node below it, and every contaminant stays miscible, with positive logD, in
-    both the dissolution and the cooling regime. The standalone STRAP screen searches for its own best window;
-    stamping its winner on a stage run at another temperature described a process the plan does not run (audit CA01).
+    both the dissolution and the cooling regime. The standalone STRAP screen searches for its own best window, which
+    is not the temperature this stage runs at.
     Verdicts: pass, fail, or not_checkable when evidence is absent (never a failure of the solvent)."""
     out: dict[str, Any] = {
         "polymer": str(target_polymer), "solvent": str(solvent), "dissolution_c": float(dissolution_c),

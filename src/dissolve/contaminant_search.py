@@ -1,13 +1,11 @@
-"""Search PlastChem contaminants by structure (owner, 2026-10-05): the elements a compound contains or lacks, named
+"""Search PlastChem contaminants by structure: the elements a compound contains or lacks, named
 functional groups, and a molecular-weight range. Features come from each compound's SMILES (RDKit), computed once per
 release and kept in memory.
 
-The release holds compounds built from the elements its campaign tiers computed: C, H, N and O, F, Cl, Br and I since
-the halogen tier of 2026-10-06, and S, P and Si since the coverage campaign (A-13, promotion-v4, 2026-10-08); the
-compound sets of Zhou et al., Green Chem. 2026 came in with promotion-v3. When an element is held only by those paper
-sets, a search for it says so (the campaign computed no other compound with it). A search for an element no compound
-holds (boron, selenium) is valid and finds nothing, and the result names the elements the release does hold. The
-curated workbook's 26 PFAS, which store no structures, are also reached as the PFAS family."""
+The release holds the campaign's own compounds and the compound sets of Zhou et al., Green Chem. 2026. When an element
+is held only by those sets, a search for it says so (the campaign computed no other compound with it). A search for an
+element no compound holds (boron, selenium) is valid and finds nothing, and the result names the elements the release
+does hold. The curated workbook's 26 PFAS, which store no structures, are also reached as the PFAS family."""
 from __future__ import annotations
 
 import math
@@ -126,8 +124,8 @@ _PAPER_SETS = "the PFAS, brominated flame retardants and phthalates of Zhou et a
 
 
 def paper_only_elements() -> list[str]:
-    """Elements that only the paper's compound sets bring into the release (sulfur: its PFAS sulfonic acids); the
-    campaign computed no other compound containing them."""
+    """Elements that only the compound sets of Zhou et al. bring into the release; the campaign computed no other compound
+    containing them."""
     asset = _asset_key()
     if not asset:
         return []
@@ -295,8 +293,8 @@ def release_elements() -> list[str]:
 
 
 def scope_note(filters: dict[str, Any]) -> Optional[str]:
-    """Said when a search asks for an element that only the paper's compound sets bring into the release (sulfur), so a
-    match is not read as the campaign covering compounds with that element."""
+    """Said when a search asks for an element that only the compound sets of Zhou et al. bring into the release, so a match
+    is not read as the campaign covering compounds with that element."""
     asked = set(filters["elements_all_of"]) | {e for options in filters["elements_any_of"] for e in options}
     only_paper = [e for e in paper_only_elements() if e in asked]
     if not only_paper:

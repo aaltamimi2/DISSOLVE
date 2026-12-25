@@ -1,4 +1,4 @@
-"""Contaminant removal for a chosen separation plan, with no setting to switch it on (owner, 2026-10-05).
+"""Contaminant removal for a chosen separation plan, with no setting to switch it on (owner decision).
 
 When a separation question names contaminants, the planner's best route is assessed both ways at every stage: STRAP
 (the stage's own dissolution, at its own temperature, keeps the contaminant in solution while the polymer precipitates

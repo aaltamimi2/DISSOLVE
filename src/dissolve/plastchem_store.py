@@ -23,12 +23,12 @@ from .contracts import tool_error
 _LOCAL = threading.local()
 _PLASTCHEM_ASSET = Path(str(files("dissolve").joinpath("data/plastchem_opencosmo.duckdb")))
 _PLASTCHEM_FAMILIES = Path(str(files("dissolve").joinpath("data/plastchem_families.json")))
-# The temperature extension (A-13, 2026-10-23): the same partition, same surfaces and polymer ensembles, at 25-160 °C
-# in 5 °C steps, packed by plastchem_release.promote_temperature_release. 25 °C is still read from the asset above.
+# The temperature extension: the same partition, same surfaces and polymer ensembles, at 25-160 °C in 5 °C steps, packed
+# by plastchem_release.promote_temperature_release. 25 °C is still read from the asset above.
 _PLASTCHEM_TEMPERATURE_ASSET = Path(str(files("dissolve").joinpath("data/plastchem_partition_by_temperature.parquet")))
 _LOGP_GRID_C = tuple(range(25, 165, 5))
-_SERVED_CONVENTION = "normalized"  # owner, 2026-09-23 ("may revisit"); the existing convention is stored beside it
-_MISCIBLE_BASIS = "15 wt%"  # the paper's cutoff; the owner set its basis to wt% (2026-09-23)
+_SERVED_CONVENTION = "normalized"  # the owner's choice; the other convention, "existing", is stored beside it
+_MISCIBLE_BASIS = "15 wt%"  # the miscibility cutoff; its basis, wt%, is the owner's choice
 
 
 def _key(value: Any) -> str:
@@ -112,8 +112,7 @@ def _resolve_plastchem(con: duckdb.DuckDBPyConnection, requested: Sequence[str]
 
 def _in_plastchem(names: Sequence[str]) -> list[str]:
     """The names the PlastChem screen computes, contaminants or families. A workbook screen that refuses them says so,
-    so the agent can turn to it: "compare removal of bisphenol A from HDPE" stopped at the workbook's refusal
-    (2026-09-24)."""
+    so the agent can turn to it."""
     con = _plastchem()
     if con is None:
         return []
@@ -183,6 +182,6 @@ def _logp_at(con: duckdb.DuckDBPyConnection, release: tuple[Path, dict[str, str]
 
 
 def _boiling_points(release: tuple[Path, dict[str, str]]) -> dict[str, float]:
-    """The panel solvents' normal boiling points (°C) the cut was flagged with: the paper workbook's, which the served
+    """The panel solvents' normal boiling points (°C) the cut was flagged with: the curated workbook's, which the served
     miscibility's high-temperature regime also uses."""
     return json.loads(release[1].get("solvent_boiling_points_c") or "{}")
