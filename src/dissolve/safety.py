@@ -152,7 +152,6 @@ def _property_rows() -> dict[str, tuple[Any, ...]]:
     return index
 
 
-@lru_cache(maxsize=1_024)
 def _local_properties(query: str) -> dict[str, Any]:
     candidates = [query]
     alias = thermo._aliases().get(_fold(query))
@@ -215,7 +214,6 @@ def _first_gscore_row(
     return min((row for row in found if row), key=lambda row: row[0], default=None)
 
 
-@lru_cache(maxsize=1_024)
 def _gscore(name: str, cas_number: str = "") -> dict[str, Any]:
     gsk, green = _gscore_rows()
     row = _first_gscore_row(gsk, name, cas_number)
@@ -942,16 +940,18 @@ _PEROXIDE_CLASS_LABELS = {
 }
 
 
+@lru_cache(maxsize=1)
+def _chem21_payloads(digest: str) -> dict[int, str]:
+    """The stored CHEM21 scores, as JSON text by PubChem CID, of the snapshot with this digest."""
+    return dict(_load_snapshot()["connection"].execute("SELECT cid, payload FROM chem21_scores").fetchall())
+
+
 def _snapshot_chem21(cid: Optional[int]) -> Optional[dict[str, Any]]:
     """The CHEM21 scores the snapshot build computed for this compound, or None when it holds none."""
     if cid is None:
         return None
-    connection = _load_snapshot()["connection"]
-    try:
-        row = connection.execute("SELECT payload FROM chem21_scores WHERE cid = ?", [int(cid)]).fetchone()
-    except duckdb.CatalogException:  # a snapshot built before the scores were stored
-        return None
-    return json.loads(row[0]) if row else None
+    payload = _chem21_payloads(_load_snapshot()["digest"]).get(int(cid))
+    return json.loads(payload) if payload else None
 
 
 @lru_cache(maxsize=1)
