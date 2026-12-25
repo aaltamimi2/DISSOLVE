@@ -2988,66 +2988,13 @@ def _stored_route_named_remainder(solvent: str) -> dict[str, Any]:
 
 def _flowsheet_switch_deltas(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Public extras that differ from the projected production plant."""
-    projected_switches = _project_flowsheet_switches(config)
-    deltas = [
-        {
-            "field": key,
-            "recorded_value": default,
-            "requested_value": projected_switches[key],
-        }
-        for key, default in _FLOWSHEET_SWITCH_DEFAULTS.items()
-        if projected_switches[key] != default
+    defaults = {**_FLOWSHEET_SWITCH_DEFAULTS, **_coefficient_defaults_for(config)}
+    requested = {**_project_flowsheet_switches(config), **_project_coefficients(config)}
+    return [
+        {"field": key, "recorded_value": default, "requested_value": requested[key]}
+        for key, default in defaults.items()
+        if not _sheet_values_match(default, requested[key])
     ]
-    projected_coefficients = _project_coefficients(config)
-    for key, default in _coefficient_defaults_for(config).items():
-        requested = projected_coefficients[key]
-        if default is None and requested is None:
-            continue
-        if default is None or requested is None:
-            deltas.append({
-                "field": key,
-                "recorded_value": default,
-                "requested_value": requested,
-            })
-            continue
-        if isinstance(default, str) or isinstance(requested, str):
-            if requested != default:
-                deltas.append({
-                    "field": key,
-                    "recorded_value": default,
-                    "requested_value": requested,
-                })
-            continue
-        if isinstance(default, (tuple, list)) or isinstance(requested, (tuple, list)):
-            left = tuple(default)
-            right = tuple(requested)
-            if key == "duration":
-                matched = left == right
-            else:
-                matched = (
-                    len(left) == len(right)
-                    and all(
-                        math.isclose(
-                            float(a), float(b), rel_tol=0, abs_tol=1e-12,
-                        )
-                        for a, b in zip(left, right)
-                    )
-                )
-            if not matched:
-                deltas.append({
-                    "field": key,
-                    "recorded_value": list(default),
-                    "requested_value": list(requested),
-                })
-            continue
-        if math.isclose(float(requested), float(default), rel_tol=0, abs_tol=1e-12):
-            continue
-        deltas.append({
-            "field": key,
-            "recorded_value": default,
-            "requested_value": requested,
-        })
-    return deltas
 
 
 def _scenario_config(
@@ -3157,6 +3104,14 @@ def _config_key(config: dict[str, Any]) -> str:
         else:
             normalized[key] = round(float(value), 10)
     return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+
+def _key_without(config: dict[str, Any], field: str) -> dict[str, Any]:
+    """The serve key without one field: plants for which it is the same differ in that field only, if at all.
+    Switches and coefficients count, so a stored plant that burns its leftover is never read as a price point."""
+    key = json.loads(_config_key(config))
+    key.pop(field, None)
+    return key
 
 
 def cache_record_stored_basis(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -4256,64 +4211,6 @@ def _require_live_parameter_standing(
     return attached
 
 
-def _same_config(
-    left: dict[str, Any], right: dict[str, Any], varying: set[str],
-) -> bool:
-    for key in _CONFIG_FIELDS:
-        if key in varying:
-            continue
-        if key in {"solvent", "target_plastic"}:
-            if _key(left.get(key)) != _key(right.get(key)):
-                return False
-        elif key == "energy_case":
-            if str(left.get(key)).upper() != str(right.get(key)).upper():
-                return False
-        elif not math.isclose(float(left.get(key)), float(right.get(key)), rel_tol=0, abs_tol=1e-9):
-            return False
-    left_switches = _project_flowsheet_switches(left)
-    right_switches = _project_flowsheet_switches(right)
-    for key in _FLOWSHEET_SWITCH_DEFAULTS:
-        if key in varying:
-            continue
-        if left_switches[key] != right_switches[key]:
-            return False
-    left_coeff = _project_coefficients(left)
-    right_coeff = _project_coefficients(right)
-    for key in set(left_coeff) | set(right_coeff):
-        if key in varying:
-            continue
-        if key not in left_coeff or key not in right_coeff:
-            return False
-        left_value = left_coeff[key]
-        right_value = right_coeff[key]
-        if left_value is None and right_value is None:
-            continue
-        if left_value is None or right_value is None:
-            return False
-        if isinstance(left_value, str) or isinstance(right_value, str):
-            if left_value != right_value:
-                return False
-            continue
-        if isinstance(left_value, (tuple, list)) or isinstance(right_value, (tuple, list)):
-            left_seq = tuple(left_value)
-            right_seq = tuple(right_value)
-            if key == "duration":
-                if left_seq != right_seq:
-                    return False
-            elif len(left_seq) != len(right_seq) or not all(
-                math.isclose(float(a), float(b), rel_tol=0, abs_tol=1e-12)
-                for a, b in zip(left_seq, right_seq)
-            ):
-                return False
-            continue
-        if not math.isclose(
-            float(left_value), float(right_value),
-            rel_tol=0, abs_tol=1e-12,
-        ):
-            return False
-    return True
-
-
 _ENERGY_INTENSITY_FIELDS = (
     "electricity_consumed_mj_per_kg", "heating_duty_mj_per_kg",
     "cooling_duty_mj_per_kg", "total_energy_mj_per_kg",
@@ -4371,6 +4268,12 @@ def _linear_slope(
     return sum((x - x_mean) * (y - y_mean) for x, y in points) / denominator
 
 
+def _one_field_variants(records: list[dict[str, Any]], field: str) -> list[list[dict[str, Any]]]:
+    """For each record, the records (itself included) whose plant differs from its plant in this field only."""
+    keys = [_key_without(record["config"], field) for record in records]
+    return [[other for other, other_key in zip(records, keys) if other_key == key] for key in keys]
+
+
 def _screening_estimate(
     config: dict[str, Any], failed_evaluation: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -4384,33 +4287,24 @@ def _screening_estimate(
             "success": False, "error": "No cached polymer analog is available.",
             "error_type": "surrogate_unavailable", "config": config,
         }
-    def support(row: dict[str, Any]) -> int:
-        return sum(
-            sum(_same_config(item["config"], row["config"], {field}) for item in analogs)
-            for field in (
-                "processing_capacity", "solvent_price", "dissolution_temperature_c",
-            )
+    variants = {
+        field: _one_field_variants(analogs, field)
+        for field in ("processing_capacity", "solvent_price", "dissolution_temperature_c")
+    }
+
+    def distance(position: int) -> tuple[float, ...]:
+        plant = analogs[position]["config"]
+        return (
+            -sum(len(rows[position]) for rows in variants.values()),
+            abs(float(plant["target_plastic_percent"]) - config["target_plastic_percent"]),
+            abs(float(plant["dissolution_temperature_c"]) - config["dissolution_temperature_c"]),
+            abs(math.log(float(plant["processing_capacity"]) / config["processing_capacity"])),
         )
 
-    base = min(analogs, key=lambda row: (
-        -support(row),
-        abs(float(row["config"]["target_plastic_percent"]) - config["target_plastic_percent"]),
-        abs(float(row["config"]["dissolution_temperature_c"]) - config["dissolution_temperature_c"]),
-        abs(math.log(float(row["config"]["processing_capacity"]) / config["processing_capacity"])),
-    ))
+    chosen = min(range(len(analogs)), key=distance)
+    base = analogs[chosen]
     base_config = base["config"]
-    scale_rows = [
-        row for row in analogs
-        if _same_config(row["config"], base_config, {"processing_capacity"})
-    ]
-    price_rows = [
-        row for row in analogs
-        if _same_config(row["config"], base_config, {"solvent_price"})
-    ]
-    temperature_rows = [
-        row for row in analogs
-        if _same_config(row["config"], base_config, {"dissolution_temperature_c"})
-    ]
+    scale_rows, price_rows, temperature_rows = (rows[chosen] for rows in variants.values())
     metrics = {
         "msp_usd_per_kg": ("tea", "msp_usd_per_kg"),
         "tci_usd": ("tea", "tci_usd"),
@@ -8768,17 +8662,10 @@ def analyze_tea_sensitivity(
     except ValueError as error:
         return tool_error(tool, str(error), error_code="invalid_sensitivity_basis")
     if not requested_values:
-        # Exact one-at-a-time variants: every serve-key field but the swept one equals the baseline's, switches and
-        # coefficients included, so a stored plant that burns its leftover is never read as a price point.
-        def _key_without_field(config: dict[str, Any]) -> dict[str, Any]:
-            key = json.loads(_config_key(config))
-            key.pop(field, None)
-            return key
-
-        baseline_key = _key_without_field(baseline)
+        baseline_key = _key_without(baseline, field)
         requested_values = sorted({
             float(record["config"][field]) for record in _records()
-            if _key_without_field(record["config"]) == baseline_key
+            if _key_without(record["config"], field) == baseline_key
         })
     requested_values = list(dict.fromkeys([float(baseline[field]), *requested_values]))
     if len(requested_values) < 2:
