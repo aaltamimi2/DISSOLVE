@@ -37,8 +37,9 @@ from .contracts import tool_error, tool_success
 # --- local documents: one file and its identity, for the parsers.
 
 
-def _sha_bytes(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _local_acquisition(path: Path, library_id: str) -> dict[str, Any]:
@@ -46,7 +47,7 @@ def _local_acquisition(path: Path, library_id: str) -> dict[str, Any]:
     source = path.expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(str(source))
-    source_sha = _sha_bytes(source.read_bytes())
+    source_sha = _sha256_file(source)
     return {
         "schema": "dissolve.acquire.v1", "library_id": library_id,
         "document": {
@@ -142,11 +143,6 @@ class RerankBlocked(RuntimeError):
         super().__init__("rerank_blocked")
 
 
-def _hash_pair_file(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
-
 def _pinned_reranker_snapshot() -> Path:
     """The pinned reranker's Hugging Face snapshot, downloaded on first use."""
     hub = importlib.import_module("huggingface_hub")
@@ -175,7 +171,7 @@ def _verify_pair_artifacts(directory: Path) -> str:
     """The resolved path of ``directory``, once every file of the reranker there has its pinned hash."""
     for name, expected in PAIR_RERANKER_FILE_SHA256.items():
         path = directory / name
-        if not path.is_file() or _hash_pair_file(path) != expected:
+        if not path.is_file() or _sha256_file(path) != expected:
             raise RerankBlocked
     return str(directory.resolve())
 
@@ -326,6 +322,9 @@ ANSWER_RULE = (
 #: The release the package ships: 89 papers, 4,432 T5 chunks, BGE-base vectors.
 _SHIPPED_CORPUS_DIR = Path(__file__).resolve().parent / "data" / "corpus"
 _RELEASE_MANIFEST = "manifest.json"
+#: Titles, authors and DOIs of a release's papers; corpus_papers.py writes it.
+_PAPERS_FILE = "papers.json"
+_PAPERS_SCHEMA = "dissolve.corpus-papers.v1"
 _BGE_MODEL_ID = "BAAI/bge-base-en-v1.5"
 _BGE_DIM = 768
 _BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
@@ -586,6 +585,18 @@ def _search_wos(query: str, limit: int, year_low: int | None, year_high: int | N
     return rows
 
 
+def _save_pdfs(rows: list[dict[str, Any]], knowledgebase: str, max_save: int, kind: str) -> dict[str, Any]:
+    """Ingest the PDFs of the first search results that have one, at most five; a failure is reported, not raised."""
+    urls = [row["pdf_url"] for row in rows if row.get("pdf_url")][:max(1, min(max_save, 5))]
+    failure = f"No downloadable {kind} was returned."
+    if urls:
+        try:
+            return _ingest_inputs([], urls, knowledgebase, len(urls), {row.get("pdf_url"): row for row in rows})
+        except (OSError, ValueError, RuntimeError) as error:
+            failure = str(error)[:200]
+    return {"documents_added": 0, "chunks_added": 0, "failures": [failure]}
+
+
 def search_scholarly_literature(
     query: str,
     sources: Optional[list[str]] = None,
@@ -638,16 +649,7 @@ def search_scholarly_literature(
     deduplicated = deduplicated[:limit]
     for index, row in enumerate(deduplicated, 1):
         row["citation_id"] = f"C{index}"
-    save_result = None
-    if save_to_corpus:
-        urls = [row["pdf_url"] for row in deduplicated if row.get("pdf_url")][:max(1, min(max_save, 5))]
-        try:
-            metadata = {row["pdf_url"]: row for row in deduplicated if row.get("pdf_url")}
-            save_result = _ingest_inputs([], urls, knowledgebase, len(urls), metadata) if urls else {
-                "documents_added": 0, "chunks_added": 0, "failures": ["No downloadable PDF was returned."],
-            }
-        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
-            save_result = {"documents_added": 0, "chunks_added": 0, "failures": [str(error)[:200]]}
+    save_result = _save_pdfs(deduplicated, knowledgebase, max_save, "PDF") if save_to_corpus else None
     if not completed and not deduplicated:
         return tool_error(
             tool, "No requested scholarly source was available.", error_code="research_sources_unavailable",
@@ -773,16 +775,7 @@ def search_patent_literature(
         return tool_error(tool, str(error), error_code="research_request_failed", source=source)
     for index, row in enumerate(rows, 1):
         row["citation_id"] = f"C{index}"
-    save_result = None
-    if save_to_corpus:
-        urls = [row["pdf_url"] for row in rows if row.get("pdf_url")][:max(1, min(max_save, 5))]
-        try:
-            metadata = {row["pdf_url"]: row for row in rows if row.get("pdf_url")}
-            save_result = _ingest_inputs([], urls, knowledgebase, len(urls), metadata) if urls else {
-                "documents_added": 0, "chunks_added": 0, "failures": ["No downloadable patent PDF was returned."],
-            }
-        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
-            save_result = {"documents_added": 0, "chunks_added": 0, "failures": [str(error)[:200]]}
+    save_result = _save_pdfs(rows, knowledgebase, max_save, "patent PDF") if save_to_corpus else None
     return tool_success(
         tool,
         display=_table(("Citation", "Patent", "Year", "Assignee", "Title"), [
@@ -1970,7 +1963,7 @@ def _onnx_query_encoder() -> _OnnxQueryEncoder | None:
         held = _ENCODERS.get(("onnx-int8", str(model_path)))
         if held is not None:
             return held[1]
-        if not model_path.is_file() or _hash_pair_file(model_path) != BGE_ONNX_INT8_SHA256:
+        if not model_path.is_file() or _sha256_file(model_path) != BGE_ONNX_INT8_SHA256:
             raise RuntimeError("bge_onnx_model_mismatch")
         hub = importlib.import_module("huggingface_hub")
         tokenizer = Path(hub.hf_hub_download(_BGE_MODEL_ID, "tokenizer.json", revision=_BGE_ENCODER_REVISION))
@@ -2672,26 +2665,32 @@ def _rag90_rows(index: dict[str, Any], query: str, top_k: int) -> list[dict[str,
     return _ranked_search_rows(index, ranked, len(ranked))
 
 
-_PAPER_RECORDS: dict[tuple[str, float], dict[str, Any]] = {}
+_PAPERS: dict[tuple[str, float], dict[str, Any]] = {}
+
+
+def _release_dir() -> Path:
+    """The release the search serves: DISSOLVE_BGE10_MANIFEST, the working release, else the shipped one."""
+    manifest = _declared_bge10_manifest_path()
+    return manifest.parent if manifest is not None else _SHIPPED_CORPUS_DIR
+
+
+def _papers_file(directory: Path) -> dict[str, Any]:
+    """The papers.json of the release in ``directory``; {} if it has none of the known schema. Read again only when
+    it changes."""
+    path = directory / _PAPERS_FILE
+    if not path.is_file():
+        return {}
+    key = (str(path), path.stat().st_mtime)
+    if key not in _PAPERS:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        _PAPERS[key] = payload if payload.get("schema") == _PAPERS_SCHEMA else {}
+    return _PAPERS[key]
 
 
 def _paper_records() -> dict[str, Any]:
-    """sha256 -> bibliographic record from papers.json of the served release, then of the shipped one (corpus_papers.py
-    writes them); read again only when a file changes."""
-    from .corpus_papers import PAPERS_FILE, SCHEMA
-
-    manifest = _declared_bge10_manifest_path()
-    merged: dict[str, Any] = {}
-    for directory in (_SHIPPED_CORPUS_DIR, manifest.parent if manifest is not None else None):
-        path = (directory / PAPERS_FILE) if directory is not None else None
-        if path is None or not path.is_file():
-            continue
-        key = (str(path), path.stat().st_mtime)
-        if key not in _PAPER_RECORDS:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            _PAPER_RECORDS[key] = payload.get("papers") or {} if payload.get("schema") == SCHEMA else {}
-        merged.update(_PAPER_RECORDS[key])
-    return merged
+    """sha256 -> bibliographic record: the served release's own, then the shipped one's for papers it does not cover."""
+    return {**(_papers_file(_SHIPPED_CORPUS_DIR).get("papers") or {}),
+            **(_papers_file(_release_dir()).get("papers") or {})}
 
 
 def _attach_paper_records(index: Mapping[str, Any], rows: list[dict[str, Any]]) -> None:

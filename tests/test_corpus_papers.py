@@ -140,7 +140,7 @@ def test_full_text_search_groups_passages_by_paper_in_order_of_their_best_passag
     with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
         index = json.load(handle)
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
-    monkeypatch.setattr(corpus_papers, "release_dir", lambda: release)
+    monkeypatch.setattr(research, "_release_dir", lambda: release)
     order = [f"T5-{SHA_A[:12]}-0001", f"T5-{SHA_B[:12]}-0001", f"T5-{SHA_A[:12]}-0002", f"T5-{SHA_A[:12]}-0003",
              f"T5-{SHA_A[:12]}-0004"]
     monkeypatch.setattr(research, "_search_index", lambda index, query, top_k, mode, **kw: [
@@ -157,7 +157,7 @@ def test_with_the_rag90_engine_the_papers_panel_shows_the_engines_own_order(tmp_
     with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
         index = json.load(handle)
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
-    monkeypatch.setattr(corpus_papers, "release_dir", lambda: release)
+    monkeypatch.setattr(research, "_release_dir", lambda: release)
     monkeypatch.setenv("DISSOLVE_LITERATURE_ENGINE", "rag90")
     monkeypatch.setattr(research, "_search_index",
                         lambda *a, **k: pytest.fail("the panel ranked with the served hybrid while rag90 serves"))

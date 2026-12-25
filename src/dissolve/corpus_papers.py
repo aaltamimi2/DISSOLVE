@@ -33,11 +33,10 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import research
 
-PAPERS_FILE = "papers.json"
-SCHEMA = "dissolve.corpus-papers.v1"
+PAPERS_FILE = research._PAPERS_FILE
+SCHEMA = research._PAPERS_SCHEMA
 SUPPORT_MIN = 0.92
 FRONT_PASSAGES = 3
-SHIPPED = research._SHIPPED_CORPUS_DIR
 OPENALEX_WORKS = "https://api.openalex.org/works"
 CROSSREF_WORKS = "https://api.crossref.org/works"
 _DOI = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>|]+)", re.I)
@@ -52,20 +51,6 @@ _SELECT = ",".join([
 # --- reading ----------------------------------------------------------------------------------------------------------
 
 
-def release_dir() -> Path:
-    """The release the literature search serves (DISSOLVE_BGE10_MANIFEST, the working release, else the shipped one)."""
-    manifest = research._declared_bge10_manifest_path()
-    return manifest.parent if manifest is not None else SHIPPED
-
-
-def _records(directory: Path) -> dict[str, Any]:
-    path = Path(directory) / PAPERS_FILE
-    if not path.is_file():
-        return {}
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    return payload if payload.get("schema") == SCHEMA else {}
-
-
 def load_papers(index: Mapping[str, Any] | None = None, directory: Path | None = None) -> dict[str, Any]:
     """Every paper of the served index with its record (or why it has none), its passage count and its last page.
 
@@ -73,8 +58,8 @@ def load_papers(index: Mapping[str, Any] | None = None, directory: Path | None =
     SHA-256, so a corpus grown with ``add`` lists its new papers as unresolved until ``papers`` runs again.
     """
     index = index if index is not None else research._load_index(research._PRODUCT_KNOWLEDGEBASE)
-    own = _records(directory if directory is not None else release_dir())
-    shipped = _records(SHIPPED)
+    own = research._papers_file(Path(directory) if directory is not None else research._release_dir())
+    shipped = research._papers_file(research._SHIPPED_CORPUS_DIR)
     records = {**(shipped.get("papers") or {}), **(own.get("papers") or {})}
     reasons = {**(shipped.get("unresolved") or {}), **(own.get("unresolved") or {})}
     passages: dict[str, int] = defaultdict(int)
@@ -290,7 +275,7 @@ def build_papers(directory: Path, *, hints: Sequence[Path] = (), mailto: str | N
     _openalex(store, works, {sha: candidates[sha] for sha in unresolved}, polite, openalex_key)
     second, unresolved = _confirm({sha: candidates[sha] for sha in unresolved}, works, fronts, hint)
     papers.update(second)
-    payload = {"schema": SCHEMA, "built_at": _now(), "release_gzip_sha256": _sha256_file(directory / "index.json.gz"),
+    payload = {"schema": SCHEMA, "built_at": _now(), "release_gzip_sha256": research._sha256_file(directory / "index.json.gz"),
                "support_min": SUPPORT_MIN,
                "sources": ["crossref query.bibliographic and query.title", "openalex works by DOI"],
                "papers": dict(sorted(papers.items())), "unresolved": dict(sorted(unresolved.items()))}
@@ -349,14 +334,6 @@ def _confirm(candidates: Mapping[str, Mapping[str, list[str]]], works: Mapping[s
             best = f"best candidate title support {scored[0][0]:.2f}" if scored else "no candidate DOI found in OpenAlex"
             unresolved[sha] = f"no candidate confirmed by the paper's own text ({best})"
     return papers, unresolved
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def openalex_key_from_file(path: Path | None = None) -> str | None:

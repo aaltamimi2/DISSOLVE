@@ -43,8 +43,8 @@ T5_TARGET = 1_400
 BGE_ID = research._BGE_MODEL_ID
 BASE_KB = research._PRODUCT_KNOWLEDGEBASE
 RELEASE_INDEX = "index.json.gz"
-RELEASE_MANIFEST = "manifest.json"
-SHIPPED = Path(__file__).resolve().parent / "data" / "corpus"
+RELEASE_MANIFEST = research._RELEASE_MANIFEST
+SHIPPED = research._SHIPPED_CORPUS_DIR
 #: The answer gate: 5th percentile of query_idf_coverage, calibrated 2026-09-09 against the
 #: private benchmark. Nobody can recalibrate it without that benchmark, so it ships as is. The
 #: served search has not applied it since 2026-10-08 (research.literature_gate_on).
@@ -58,7 +58,7 @@ _METADATA_KEYS = ("title", "source", "url", "doi", "year")
 def canonical_from_file(path: Path) -> dict[str, Any]:
     """Parse one document with Docling into the canonical document the chunker reads."""
     path = Path(path)
-    sha = _sha256(path.read_bytes())
+    sha = research._sha256_file(path)
     started = time.perf_counter()
     parsed = research.parse_experiment_document(_local_acquisition(path, f"corpus-{sha[:12]}"), backend="docling")
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
@@ -188,8 +188,8 @@ def working_release(corpus: Path | None = None) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         for name in (RELEASE_INDEX, RELEASE_MANIFEST):
             shutil.copyfile(SHIPPED / name, directory / name)
-        if (SHIPPED / "papers.json").is_file():
-            shutil.copyfile(SHIPPED / "papers.json", directory / "papers.json")
+        if (SHIPPED / research._PAPERS_FILE).is_file():
+            shutil.copyfile(SHIPPED / research._PAPERS_FILE, directory / research._PAPERS_FILE)
     return directory
 
 
@@ -281,7 +281,7 @@ def _papers(sources: Iterable[Path], present: set[str]) -> Iterable[tuple[str, d
             if canonical.get("schema") != research._CANONICAL_DOCUMENT_SCHEMA or not sha:
                 raise ValueError(f"{source.name}: a JSON source must be a canonical document")
         else:
-            sha = _sha256(source.read_bytes())
+            sha = research._sha256_file(source)
             if sha in present:
                 continue
             canonical = canonical_from_file(source)
@@ -346,7 +346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus = args.corpus or research._corpus_dir()
     if args.command == "papers":
         from . import corpus_papers
-        directory = args.corpus or corpus_papers.release_dir()
+        directory = args.corpus or research._release_dir()
         result = corpus_papers.build_papers(directory, hints=args.hint, mailto=args.mailto,
                                             openalex_key=corpus_papers.openalex_key_from_file())
     elif args.command == "prefetch":

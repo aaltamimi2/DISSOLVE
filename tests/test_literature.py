@@ -2666,7 +2666,7 @@ def _touch_pair_dir(path: Path) -> Path:
 def _pass_hashes(monkeypatch):
     monkeypatch.setattr(
         research,
-        "_hash_pair_file",
+        "_sha256_file",
         lambda path: research.PAIR_RERANKER_FILE_SHA256[Path(path).name],
     )
 
@@ -2882,7 +2882,7 @@ class TestBgeReranker:
             hash_calls.append(Path(path).name)
             return research.PAIR_RERANKER_FILE_SHA256[Path(path).name]
 
-        monkeypatch.setattr(research, "_hash_pair_file", counted_hash)
+        monkeypatch.setattr(research, "_sha256_file", counted_hash)
         ranked = [_row("c0"), _row("c1")]
         research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
         research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
@@ -2927,7 +2927,7 @@ class TestBgeReranker:
             import_calls.append(name)
             raise ImportError("synthetic import failure")
 
-        monkeypatch.setattr(research, "_hash_pair_file", counted_hash)
+        monkeypatch.setattr(research, "_sha256_file", counted_hash)
         monkeypatch.setattr(research.importlib, "import_module", fail_import)
         ranked = [_row("a")]
         with pytest.raises(research.RerankBlocked):
@@ -2962,7 +2962,7 @@ class TestBgeReranker:
                 return "0" * 64
             return research.PAIR_RERANKER_FILE_SHA256[Path(path).name]
 
-        monkeypatch.setattr(research, "_hash_pair_file", selective_hash)
+        monkeypatch.setattr(research, "_sha256_file", selective_hash)
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(other))
         with pytest.raises(research.RerankBlocked):
             research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
