@@ -171,13 +171,21 @@ def test_a1l_sparse_mode_ident_and_refuse_skips_encoder(monkeypatch, tmp_path):
 
 # --- from test_abstention_a2a4.py: A-2A4 coverage + P5 floor. Fixtures only. No MiniLM. No gold needles.
 def test_a2a4_idf_is_ident_bm25_formula():
-    n_docs = 2
-    df = {"zxqalpha": 1}
-    got = research._idf_value("zxqalpha", n_docs, df)
-    want = math.log(1.0 + (n_docs - 1 + 0.5) / (1 + 0.5))
-    assert got == want
-    missing = research._idf_value("zxqabsent", n_docs, df)
-    assert missing == math.log(1.0 + (n_docs + 0.5) / 0.5)
+    terms = research._PassageTerms(["zxqalpha zxqalpha methods", "other words"])
+    assert terms.idf("zxqalpha") == math.log(1.0 + (2 - 1 + 0.5) / (1 + 0.5))
+    assert terms.idf("zxqabsent") == math.log(1.0 + (2 + 0.5) / 0.5)
+
+
+def test_a_corpus_changed_in_memory_is_counted_again_and_two_are_held():
+    """The word counts are kept between searches; a passage added or edited since must still be found."""
+    index = {"chunks": [{"chunk_id": "a", "text": "zxqalpha methods"}, {"chunk_id": "b", "text": "other words"}]}
+    assert research.coverage_star(index, "zxqbeta") == 0.0
+    index["chunks"][1]["text"] = "zxqbeta words"
+    assert research.coverage_star(index, "zxqbeta") == 1.0
+    index["chunks"].append({"chunk_id": "c", "text": "zxqgamma"})
+    assert research.coverage_star(index, "zxqgamma") == 1.0
+    assert research._passage_terms(index["chunks"]) is research._passage_terms([dict(c) for c in index["chunks"]])
+    assert len(research._PASSAGE_TERMS) == 2
 
 
 def test_a2a4_coverage_star_is_max_over_sparse_gated():
@@ -1810,8 +1818,7 @@ def test_t5_body_only_text_drops_the_rebound(monkeypatch, tmp_path):
 
 
 def _table_sparse_score(query, chunks, corpus_of, table) -> float:
-    rows = [{"text": corpus_of(chunk)} for chunk in chunks]
-    scores = research._bm25(research._tokens(query), rows)
+    scores = research._bm25(research._tokens(query), research._PassageTerms([corpus_of(chunk) for chunk in chunks]))
     for score, chunk in zip(scores, chunks):
         if chunk.get("char_start") == table["char_start"] and chunk.get("char_end") == table["char_end"]:
             return float(score)

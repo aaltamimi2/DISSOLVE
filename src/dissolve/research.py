@@ -2527,48 +2527,75 @@ def ingest_literature_documents(
     )
 
 
-def _idf_maps(chunks: Sequence[Mapping[str, Any]]) -> tuple[int, Counter, list[set[str]]]:
-    token_sets = [set(_tokens(chunk_sparse_corpus(chunk))) for chunk in chunks]
-    n_docs = len(chunks)
-    document_frequency: Counter = Counter(token for tokens in token_sets for token in tokens)
-    return n_docs, document_frequency, token_sets
+class _PassageTerms:
+    """What BM25 and the coverage statistic need to know of a corpus: which passages hold a word, how often, and how
+    long each passage is."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self.texts = texts
+        self.lengths: list[int] = []
+        self.postings: dict[str, tuple[array, array]] = {}  # word -> numbers of the passages with it, counts there
+        for number, text in enumerate(texts):
+            tokens = _tokens(text)
+            self.lengths.append(len(tokens))
+            for token, count in Counter(tokens).items():
+                numbers, counts = self.postings.setdefault(token, (array("i"), array("i")))
+                numbers.append(number)
+                counts.append(count)
+        self.average_length = max(statistics.fmean(self.lengths), 1.0) if texts else 1.0
+
+    def passages_with(self, token: str) -> tuple[Sequence[int], Sequence[int]]:
+        return self.postings.get(token, ((), ()))
+
+    def idf(self, token: str) -> float:
+        count = len(self.passages_with(token)[0])
+        return math.log(1.0 + (len(self.texts) - count + 0.5) / (count + 0.5))
 
 
-def _idf_value(token: str, n_docs: int, document_frequency: Mapping[str, int]) -> float:
-    count = int(document_frequency.get(token, 0))
-    return math.log(1.0 + (n_docs - count + 0.5) / (count + 0.5))
+#: The terms of the last two corpora counted (the served one and a library), newest first. They are looked up by the
+#: passage texts themselves, so a corpus that grew, was replaced or was edited in memory is counted again.
+_PASSAGE_TERMS: tuple[_PassageTerms, ...] = ()
+
+
+def _passage_terms(chunks: Sequence[Mapping[str, Any]]) -> _PassageTerms:
+    """The terms of ``chunks``, counted on the first search of a corpus: 0.5 s for the shipped 4,432 passages."""
+    global _PASSAGE_TERMS
+    texts = [chunk_sparse_corpus(chunk) for chunk in chunks]
+    for held in _PASSAGE_TERMS:
+        if held.texts == texts:  # a comparison of references where the index is the one already held
+            return held
+    terms = _PassageTerms(texts)
+    _PASSAGE_TERMS = (terms, *_PASSAGE_TERMS[:1])
+    return terms
 
 
 def _coverage_from_sparse(
     query: str,
     chunks: Sequence[Mapping[str, Any]],
+    terms: _PassageTerms,
     sparse_raw: Sequence[float],
 ) -> tuple[dict[str, float], float]:
-    n_docs, document_frequency, token_sets = _idf_maps(chunks)
     query_tokens = set(_tokens(query))
-    query_mass = sum(_idf_value(token, n_docs, document_frequency) for token in query_tokens)
+    query_mass = sum(terms.idf(token) for token in query_tokens)
+    matched: list[list[float]] = [[] for _ in terms.texts]
+    for token in query_tokens:
+        value = terms.idf(token)
+        for number in terms.passages_with(token)[0]:
+            matched[number].append(value)
     coverage_by_id: dict[str, float] = {}
     gated: list[float] = []
-    for chunk, tokens, raw in zip(chunks, token_sets, sparse_raw):
-        if query_mass <= 0:
-            value = 0.0
-        else:
-            matched = sum(
-                _idf_value(token, n_docs, document_frequency)
-                for token in query_tokens
-                if token in tokens
-            )
-            value = matched / query_mass
-        coverage_by_id[str(chunk["chunk_id"])] = value
+    for chunk, values, raw in zip(chunks, matched, sparse_raw):
+        coverage = sum(values) / query_mass if query_mass > 0 else 0.0
+        coverage_by_id[str(chunk["chunk_id"])] = coverage
         if float(raw) > 0:
-            gated.append(value)
+            gated.append(coverage)
     return coverage_by_id, (max(gated) if gated else 0.0)
 
 
 def coverage_star(index: Mapping[str, Any], query: str) -> float:
     chunks = list(index.get("chunks") or [])
-    sparse_raw = _bm25(_tokens(query), [{"text": chunk_sparse_corpus(chunk)} for chunk in chunks])
-    _coverage_by_id, star = _coverage_from_sparse(query, chunks, sparse_raw)
+    terms = _passage_terms(chunks)
+    _coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, _bm25(_tokens(query), terms))
     return star
 
 
@@ -2688,7 +2715,7 @@ def _bm25_query_tokens(query: str) -> list[str]:
     return tokens + extra
 
 
-def _query_sparse_raw(query: str, rows: list[dict[str, Any]]) -> list[float]:
+def _query_sparse_raw(query: str, terms: _PassageTerms) -> list[float]:
     """Production query-side BM25.
 
     The lexicon helper is always called. Chunks that already match the raw
@@ -2698,10 +2725,10 @@ def _query_sparse_raw(query: str, rows: list[dict[str, Any]]) -> list[float]:
     """
     expanded = _bm25_query_tokens(query)
     raw_tokens = _tokens(query)
-    raw_scores = _bm25(raw_tokens, rows)
+    raw_scores = _bm25(raw_tokens, terms)
     if expanded == raw_tokens:
         return raw_scores
-    exp_scores = _bm25(expanded, rows)
+    exp_scores = _bm25(expanded, terms)
     raw_max = max(raw_scores, default=0.0)
     fused: list[float] = []
     for raw, exp in zip(raw_scores, exp_scores):
@@ -2714,27 +2741,14 @@ def _query_sparse_raw(query: str, rows: list[dict[str, Any]]) -> list[float]:
     return fused
 
 
-def _bm25(query_tokens: list[str], chunks: list[dict[str, Any]]) -> list[float]:
-    token_lists = [_tokens(item["text"]) for item in chunks]
-    lengths = [len(items) for items in token_lists]
-    average = statistics.fmean(lengths) if lengths else 1.0
-    document_frequency = Counter(token for items in token_lists for token in set(items))
-    scores = []
-    for items in token_lists:
-        frequency = Counter(items)
-        score = 0.0
-        for token in set(query_tokens):
-            count = frequency.get(token, 0)
-            if not count:
-                continue
-            inverse = math.log(1.0 + (len(chunks) - document_frequency[token] + 0.5) / (document_frequency[token] + 0.5))
-            score += inverse * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * len(items) / max(average, 1.0)))
-        scores.append(score)
+def _bm25(query_tokens: list[str], terms: _PassageTerms) -> list[float]:
+    scores = [0.0] * len(terms.lengths)
+    for token in set(query_tokens):
+        inverse = terms.idf(token)
+        for number, count in zip(*terms.passages_with(token)):
+            scores[number] += inverse * count * 2.2 / (
+                count + 1.2 * (0.25 + 0.75 * terms.lengths[number] / terms.average_length))
     return scores
-
-
-def _cosine(left: list[float], right: list[float]) -> float:
-    return sum(a * b for a, b in zip(left, right))
 
 
 def _chunk_paper_sha256(index: Mapping[str, Any], chunk: Mapping[str, Any]) -> str | None:
@@ -2803,7 +2817,10 @@ def _dense_query_scores(index: Mapping[str, Any], chunks: Sequence[Mapping[str, 
     sink = _QUERY_VECTOR_SINK.get()
     if sink is not None:
         sink.append([float(value) for value in query_vector])
-    return [max(0.0, _cosine(query_vector, vector)) for vector in ordered]
+    import numpy
+    query_row = numpy.array(query_vector, dtype=float)
+    cosines = (value for block in _row_blocks(ordered) for value in _sums_in_order(block * query_row).tolist())
+    return [max(0.0, value) for value in cosines]
 
 
 def _section_boost(chunk: Mapping[str, Any]) -> float:
@@ -2856,8 +2873,7 @@ def _hybrid_passage_parts(
 ) -> list[tuple[float, float, float, dict[str, Any]]]:
     """Sparse-gated hybrid signals. Coefficients are applied by the caller."""
     chunks = list(index.get("chunks") or [])
-    rows = [{"text": chunk_sparse_corpus(chunk)} for chunk in chunks]
-    sparse_raw = _query_sparse_raw(query, rows)
+    sparse_raw = _query_sparse_raw(query, _passage_terms(chunks))
     if max(sparse_raw, default=0.0) <= 0:
         return []
     sparse_max = max(sparse_raw)
@@ -2989,9 +3005,9 @@ def _rank_candidate_tuples(
     dense_w = _HYBRID_DENSE_WEIGHT if w_dense is None else float(w_dense)
     sparse_w = _HYBRID_SPARSE_WEIGHT if w_sparse is None else float(w_sparse)
     chunks = list(index.get("chunks") or [])
-    rows = [{"text": chunk_sparse_corpus(chunk)} for chunk in chunks]
-    sparse_raw = _query_sparse_raw(query, rows)
-    coverage_by_id, star = _coverage_from_sparse(query, chunks, sparse_raw)
+    terms = _passage_terms(chunks)
+    sparse_raw = _query_sparse_raw(query, terms)
+    coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
     floor = _abstention_floor(index)
     gated = floor is not None and star < floor
     no_sparse_match = max(sparse_raw, default=0.0) <= 0
@@ -3124,10 +3140,9 @@ def _zero_hit_reason(index: Mapping[str, Any], query: str, *, gate: bool = True)
     chunks = list(index.get("chunks") or [])
     if not chunks:
         return "empty_corpus"
-    sparse_raw = _query_sparse_raw(
-        query, [{"text": chunk_sparse_corpus(chunk)} for chunk in chunks],
-    )
-    _coverage_by_id, star = _coverage_from_sparse(query, chunks, sparse_raw)
+    terms = _passage_terms(chunks)
+    sparse_raw = _query_sparse_raw(query, terms)
+    _coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
     floor = _abstention_floor(index)
     if gate and floor is not None and star < floor:
         return "abstained_below_floor"
