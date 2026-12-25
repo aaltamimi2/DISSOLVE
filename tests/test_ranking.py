@@ -13,6 +13,7 @@ from dissolve import (
     safety,
     separation,
     tea,
+    tea_campaigns,
     tea_ranking,
 )
 from dissolve.agent import (
@@ -30,7 +31,7 @@ tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, 
 
 
 # --- from test_rank_campaign_handle.py: A campaign lookup handle is a process_rows rank source. Not a live child.
-_SEALED = tea_ranking.SHIPPED_CAMPAIGN
+_SEALED = tea_campaigns.SHIPPED_CAMPAIGN
 
 
 _CANONICAL = (
@@ -105,7 +106,7 @@ def _public_from_record(record: dict, **overrides) -> dict:
 
 def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -136,7 +137,7 @@ def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_p
 
 def test_campaign_handle_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -182,7 +183,7 @@ def test_campaign_handle_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path):
 
 def test_ldpe_campaign_lookup_handle_is_one_polymer_front(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -214,7 +215,7 @@ def test_disagreeing_fingerprint_on_campaign_handle_mismatches(
     monkeypatch, tmp_path,
 ):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
     session = new_session()
     with bind_tool_session(session):
         lookup = _data(tea.lookup_admitted_process_records(
@@ -294,7 +295,7 @@ def test_campaign_lookup_basis_is_not_cache_exact():
 
 def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -377,7 +378,7 @@ def _write_registry_rank_handle_inherit(tmp_path: Path, entries: dict) -> Path:
 
 def _minimal_definition(**overrides):
     definition = {
-        "schema": tea_ranking.CAMPAIGN_DEFINITION_SCHEMA_V2,
+        "schema": tea_campaigns.CAMPAIGN_DEFINITION_SCHEMA_V2,
         "fixed_fields": {
             "target_plastic_percent": 55.0,
             "processing_capacity": 20_000.0,
@@ -404,7 +405,7 @@ def _mini(tmp_path, rows, definition=None):
     root = tmp_path / "mini_campaign"
     root.mkdir()
     run_definition = definition if definition is not None else _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(run_definition)
+    canonical = tea_campaigns.canonical_json_digest(run_definition)
     run_path = root / "run_definition.json"
     run_path.write_text(json.dumps(run_definition), encoding="utf-8")
     rows_path = root / "process_rows.jsonl"
@@ -436,7 +437,7 @@ def _mini(tmp_path, rows, definition=None):
 
 
 def _rank(monkeypatch, registry_path: Path, **kwargs):
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry_path))
+    monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry_path))
     return _data(tea.rank_landscape(**kwargs))
 
 
@@ -469,7 +470,7 @@ def test_rank_points_without_normalized_twelve_are_not_an_inherit_source(
     monkeypatch, tmp_path,
 ):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row(canonical, "a", "LDPE", "Toluene", 1.0, 0.4),
         _success_row(canonical, "b", "LDPE", "Xylene", 2.0, 0.8),
@@ -497,7 +498,7 @@ def test_tornado_inherits_from_a_ranked_cache_identity(monkeypatch, tmp_path):
     record = _route_c1()
     cfg = record["config"]
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row(
             canonical, "cache-hit", cfg["target_plastic"], "Dodecane",
@@ -553,7 +554,7 @@ def test_grouped_fronts_flatten_for_inherit(monkeypatch, tmp_path):
     record = _route_c1()
     cfg = record["config"]
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row(
             canonical, "cache-hit", "LDPE", "Dodecane",
@@ -715,7 +716,7 @@ def test_evaluated_safety_standing_is_carried_not_filtered(monkeypatch, tmp_path
         {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
         {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
     ])
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     toluene = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
     toluene["safety_standing"] = {
         "status": "evaluated",
@@ -747,7 +748,7 @@ def test_unavailable_safety_standing_is_carried(monkeypatch, tmp_path):
         {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
         {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
     ])
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     missing = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
     missing["safety_standing"] = {"status": "unavailable"}
     sibling = _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
@@ -767,7 +768,7 @@ def test_illegal_safety_status_is_not_copied(monkeypatch, tmp_path):
         {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
         {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
     ])
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     bad = _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
     bad["safety_standing"] = {"status": "fail", "excluded": True}
     sibling = _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8)
@@ -814,7 +815,7 @@ def test_epsilon_not_applicable_on_process_rows(monkeypatch, tmp_path):
 
 def test_one_usable_row_is_landscape_too_small(monkeypatch, tmp_path):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
         _fail_row(canonical, "p2", "LDPE", "priced_solvent_unmodellable"),
@@ -829,7 +830,7 @@ def test_one_usable_row_is_landscape_too_small(monkeypatch, tmp_path):
 
 def test_two_point_total_order_serves_sparse_frontier(monkeypatch, tmp_path):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row_rank_landscape(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4),
         _success_row_rank_landscape(canonical, "p2", "LDPE", "Xylene", 2.0, 0.8),
@@ -856,7 +857,7 @@ def test_two_point_total_order_serves_sparse_frontier(monkeypatch, tmp_path):
 
 def test_pareto_returns_landscape_and_frontier(monkeypatch, tmp_path):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 1.0),
         _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 2.0),
@@ -881,7 +882,7 @@ def test_pareto_returns_landscape_and_frontier(monkeypatch, tmp_path):
 
 def test_default_grouping_does_not_mix_polymers(monkeypatch, tmp_path):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 1.0),
         _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 0.5),
@@ -914,7 +915,7 @@ def test_default_grouping_does_not_mix_polymers(monkeypatch, tmp_path):
 
 def test_sort_has_no_frontier_array(monkeypatch, tmp_path):
     definition = _minimal_definition()
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
         _success_row_rank_landscape(canonical, "b", "LDPE", "Xylene", 2.0, 0.8),
         _success_row_rank_landscape(canonical, "a", "LDPE", "Toluene", 1.0, 0.4),
@@ -991,7 +992,7 @@ def test_quantile_type7_matches_the_spec():
 
 
 def test_cache_lookup_still_default(monkeypatch, tmp_path):
-    monkeypatch.delenv(tea_ranking.REGISTRY_ENV, raising=False)
+    monkeypatch.delenv(tea_campaigns.REGISTRY_ENV, raising=False)
     data = _data(tea.lookup_admitted_process_records(target_polymer="LDPE"))
     assert data["success"] is True
     assert data["engine_mode"] == "cache"
@@ -1049,7 +1050,7 @@ def _two_row_mini(tmp_path):
         {"config_sent": {"target_plastic": "LDPE", "solvent": "toluene"}},
         {"config_sent": {"target_plastic": "LDPE", "solvent": "xylene"}},
     ])
-    canonical = tea_ranking.canonical_json_digest(definition)
+    canonical = tea_campaigns.canonical_json_digest(definition)
     toluene = _success_row_screen_to_economics_order(canonical, "p1", "LDPE", "Toluene", 1.0, 0.4)
     toluene["safety_standing"] = {
         "status": "evaluated",
@@ -1730,10 +1731,10 @@ def test_a_polymer_with_one_usable_design_is_named_in_a_grouped_frontier():
 
 def test_two_names_for_one_requested_campaign_field_that_disagree_are_refused():
     """B05-R6: target_mass_percent 60 and target_plastic_percent 80 became one field holding 80."""
-    with pytest.raises(tea_ranking.CampaignConsumeError) as error:
-        tea_ranking.publicize_requested_fields({"target_mass_percent": 60, "target_plastic_percent": 80})
+    with pytest.raises(tea_campaigns.CampaignConsumeError) as error:
+        tea_campaigns.publicize_requested_fields({"target_mass_percent": 60, "target_plastic_percent": 80})
     assert error.value.error_code == "conflicting_process_field"
-    assert tea_ranking.publicize_requested_fields(
+    assert tea_campaigns.publicize_requested_fields(
         {"target_mass_percent": 60, "target_plastic_percent": 60},
     )["target_mass_percent"] == 60
 
@@ -1874,7 +1875,7 @@ def _enum(prop):
 
 def test_a_campaign_file_that_cannot_be_read_is_named(monkeypatch, tmp_path):
     def answer(registry: Path) -> dict:
-        monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
+        monkeypatch.setenv(tea_campaigns.REGISTRY_ENV, str(registry))
         return _data(tea.rank_landscape(source="process_rows", campaign_fingerprint=_CANONICAL))
 
     torn = tmp_path / "torn.json"
