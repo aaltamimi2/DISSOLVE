@@ -9,20 +9,21 @@ rebuilding the PubChem safety snapshot the validation found broken. The entries 
 
 ## Contaminants
 
-### Define the contaminant families by structure (added 2026-09-25)
+### Define the contaminant families by structure (added 2026-09-25, counts checked 2026-12-25)
 
-**Problem.** Nine of the eleven families are PlastChem's own group columns, and those are narrower than the plain
-names suggest. A user who asks for "slip agents" gets 8 compounds and is told that is all of them.
+**Problem.** Thirteen of the fifteen families rest on PlastChem's own group columns, and those are narrower than the
+plain names suggest. A user who asks for "slip agents" gets 8 compounds and is told that is all of them.
 
-**Evidence.** The families were checked against the served release, which holds 5,830 computed contaminants:
+**Evidence.** The families were checked against the served release, which holds 8,903 computed contaminants
+(promotion-v14):
 
 | Family | In the family | Missing from it, although computed |
 |---|---|---|
 | Slip agents | 8 (group `aliphatic_primary_amides`, at least 12 carbons) | More plain fatty amides: pentadecanamide, hexadecenamide, linoleamide, cis-11-eicosenamide, tetracosanamide and 12-hydroxystearamide. Also 9-octadecenamide and 13-docosenamide, which are the oleamide and erucamide entries with the double bond unspecified or trans. Two-chain and bis-amides: N-erucylstearamide, N-octadec-9-enylhexadecanamide, N,N'-ethylenebismyristamide and N,N'-hexane-1,6-diyldistearamide |
-| Phthalates | 92 since 15c5155a (2026-10-07: PlastChem's group plus every ortho-phthalate diester; 89 computed) | Still missing: the computed monoesters MEHP, monoethyl phthalate and monobenzyl phthalate |
-| Bisphenols | 25 | Bisphenol E (1,1-bis(4-hydroxyphenyl)ethane) and bisphenol C (2,2-bis(4-hydroxy-3-methylphenyl)propane) |
+| Phthalates | 94 (PlastChem's group plus every ortho-phthalate diester; 91 computed) | The monoesters MEHP, monoethyl phthalate and monobenzyl phthalate |
+| Bisphenols | 34 | Bisphenol E (1,1-bis(4-hydroxyphenyl)ethane) and 2,2-bis(4-hydroxy-3-methylphenyl)propane (79-97-0). Both this one and a dichloroethylene compound (14868-03-2) are called bisphenol C; only the second is a member |
 | Parabens | 7 | Octylparaben (octyl 4-hydroxybenzoate) |
-| Aromatic amines | 17 | PlastChem's group is REACH Annex XVII's list of 22 restricted carcinogenic amines (17 computed, 5 outside the release). Aniline and p-toluidine are not members |
+| Aromatic amines | 22 | PlastChem's group is REACH Annex XVII's list of 22 restricted carcinogenic amines, all computed. Aniline and p-toluidine are not members; 340 computed compounds have a primary aromatic amine group |
 
 - Antioxidants and UV stabilizers are defined by structure (SMARTS patterns in `plastchem_release._SMARTS`) and do not have this problem.
 - Some of the best-known slip agents are computed since promotion-v2 (the 500–700 g/mol tier, amendment A-11) but
@@ -35,7 +36,7 @@ names suggest. A user who asks for "slip agents" gets 8 compounds and is told th
 - Membership becomes the PlastChem group plus a structural pattern for the family. For slip agents, that means every fatty amide: plain, two-chain and bis-amides. Surfactant ethanolamides, betaines and sarcosines are excluded.
 - Rebuild `data/plastchem_families.json` with `python -m dissolve.plastchem_release --families <workbook>`. The workbook is `plastchem_db_v1.0.xlsx` (sha256 df4ccad3…), which is not in the repo. Members that were not computed go to `outside_release`, so answers name them.
 - Owner decision: should "aromatic amines" mean all primary aromatic amines (recommended), or stay the REACH list under a clearer name?
-- Tests: one counterfactual per family, such as bisphenol E resolving under "bisphenols". Live check: a question about slip agents names EBS as not computed.
+- Tests: one counterfactual per family, such as bisphenol E resolving under "bisphenols". Live check: an answer about slip agents includes EBS, which is computed.
 
 ### Solid contaminants: miscibility is overstated below the melting point (added 2026-09-24, seen again 2026-09-25)
 
@@ -50,7 +51,7 @@ real solid dissolves less. The log P values are not affected, because partitioni
 
 **Proposed fix.**
 - Quick: the tool and the answer rules say the check is liquid–liquid, and answers warn when the contaminant may be solid at the stated temperature.
-- Proper: pull PubChem experimental melting points for the 5,830 contaminants. Mark each miscibility result below the melting point as an upper bound, or correct it with the ideal-solubility equation. The correction needs the enthalpy of fusion, which PubChem rarely has.
+- Proper: pull PubChem experimental melting points for the 8,903 computed contaminants. Mark each miscibility result below the melting point as an upper bound, or correct it with the ideal-solubility equation. The correction needs the enthalpy of fusion, which PubChem rarely has.
 - Owner decision pending between the two.
 
 ### Promote the 39-solvent extension (ext39)
@@ -58,23 +59,21 @@ real solid dissolves less. The log P values are not affected, because partitioni
 - Promote `promotion-ext39-v1` when the lane delivers it, with `promote_opencosmo_release(base, extensions=[ext39])`.
 - The served concentration basis needs a vetted liquid density for each new solvent. Until then those values stay empty rather than guessed.
 - Rebuild the families file after any re-promotion.
-- This adds mixed xylenes, p-xylene and 37 more solvents. Today "xylene" falls back to o-xylene, the only xylene in the 32-solvent panel.
+- This adds mixed xylenes, p-xylene and 37 more solvents. Today the tools refuse "xylene" and name o-xylene, the only xylene in the 32-solvent panel, as the closest.
 
-### Heavier and non-CHNO contaminants (updated 2026-10-07)
+### Contaminants still to compute (updated 2026-12-25)
 
-- **Done in promotion-v2 (branch `contaminant-always-on`):** the 500–700 g/mol CHNO tier and the halogen tier
-  (F, Cl, Br, I up to 700 g/mol), 7,160 computed in all.
-- **Left from that release:**
-  - 117 structures whose surfaces converged after the freeze and wait for thermodynamics;
-  - 9 still in ORCA at the freeze;
-  - 58 failed, among them 3 with no ETKDG geometry and 10 azo pigments rejected by the identity check.
-- **Still outside the campaign:**
-  - structures with S, P, Si or B;
-  - anything above 700 g/mol;
-  - ions and salts.
-  For the paper's publication sets, amendment A-12 computed the PFAS acids the release lacks (the sulfonic acids
-  among them), DECA and TBBPA-dbP, with partition and miscibility rows, outside the release
-  (`campaigns/plastchem-hpc/publication-sets/`). PFAS questions still go to the workbook screen.
+promotion-v14 serves 9,464 of the 9,627 PlastChem entries that can be simulated (98.3%), now also with S, P and Si and
+above 700 g/mol. The counts are in `campaigns/plastchem-hpc/reports/plastchem-coverage-2026-10-24-v14/`.
+
+- **Left:** 163 entries, 160 structures.
+  - 112 structures failed in preparation, in ORCA or in the identity check.
+  - 48 are not in the release, 46 of them above 700 g/mol. They need about 337 CPU-hours in ORCA.
+- **Outside by rule, 951 entries:** metals 667, permanent ions 117, large and flexible molecules (above 700 g/mol with
+  more than 20 rotatable bonds) 87, elements without openCOSMO-RS parameters (B, As, Sb, Ge and Te) 52,
+  radicals 18, isotope-labelled 10. Inorganic entries (991) are not counted here.
+- **PFAS are not a family.** Many are computed, but "PFAS" finds nothing in the PlastChem lookup, and such questions go
+  to the curated workbook's 26 PFAS. Owner decision: add a PFAS family or keep the workbook.
 
 ### Charge state: strong acids, zwitterions and strong bases are modelled neutral (added 2026-10-07)
 
@@ -91,6 +90,11 @@ write-up) flags 420 of the 7,160 computed compounds:
 - 4 diacids with a low first pKa (oxalic, maleic and others).
 - 3 polynitrophenols.
 - 351 ordinary carboxylic acids.
+
+The release has grown since. The same screen on today's 8,903 computed compounds flags 574: 50 fluorinated carboxylic
+acids, 24 amino acids, 22 strong bases, 4 diacids, 6 polynitrophenols and 468 other carboxylic acids. It has no class
+for sulfonic and phosphorus acids: 440 computed compounds have an S(=O)(=O)OH or P(=O)OH group, and 378 of them are
+not flagged.
 
 DISSOLVE's data are organic solvent–polymer partitioning, where neutral is a defensible default, and the
 fluorinated acids are the clearest exception: strong acids that are anions in water and in protic solvents.
@@ -221,14 +225,13 @@ The two methods rank solvents alike but disagree on the level, and almost always
 
 ### Polyolefin–glycol values in the COSMO-RS grid (added 2026-09-24)
 
-**Problem.** The grid says HDPE and LDPE dissolve at 100 wt% in propylene glycol at 160 °C, and LDPE at about
-7 wt% in diethylene glycol. These values are not flagged as capped.
+**Problem.** The grid says HDPE and LDPE dissolve at 100 wt% in propylene glycol at 160 °C, up from 30 wt% at 155 °C,
+and at 92 to 100 wt% in diethylene and triethylene glycol from 140 °C up. These values are not flagged as capped.
 - The separation planner leads two served examples with "dissolve the polyolefin in propylene glycol at 160 °C" (HDPE/PP/PS and PE/PS/PET).
 - The Hansen check strongly disagrees: a distance ratio (RED) of 11.7 for HDPE in propylene glycol, where below 1 means likely to dissolve. Practical experience agrees with Hansen.
 - The answers state the disagreement, but still lead with the route.
 
 - The validation on 2026-09-25 found the same pattern more broadly.
-  - HDPE in diethylene, triethylene and propylene glycol comes out near 100 wt% at 140–160 °C.
   - The polypropylene (130 °C) and LDPE (110 °C) solvent lists include ketones and alcohols, although only non-polar solvents dissolve polyolefins in practice.
   - Two answers led with the propylene glycol route.
 
@@ -251,7 +254,7 @@ The two methods rank solvents alike but disagree on the level, and almost always
 
 ### Cut the per-query token use
 
-- The Muse window was raised to 256k (`session._FAMILY_WINDOWS`) as a stopgap, with the owner's note: "once agent is finalized we'll want to clear this up". The OpenRouter Gemini default has the same 256k window.
+- The Muse window was raised to 256k (`session._FAMILY_WINDOWS`) as a stopgap, with the owner's note: "once agent is finalized we'll want to clear this up". The OpenRouter Gemini, GPT-6 Luna and Claude Haiku 5.5 families have the same 256k window; the default model, DeepSeek V4.1 Flash, has the 128k fallback.
 - The agent still sometimes reads more result pages than it needs. One CLI example made 3 tool calls where 1 would do.
 
 ## Web app and hosting
