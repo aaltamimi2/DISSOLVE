@@ -1,7 +1,9 @@
 """optimize_waste_pathway tool and its data layer. The thermodynamic screen and the process simulation are stubbed."""
 from __future__ import annotations
 
+import copy
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -653,9 +655,8 @@ def test_a_stream_that_two_orders_of_washes_reach_is_screened_and_simulated_once
 
 
 def test_the_agent_is_told_never_to_invent_a_feed():
-    from dissolve import agent as agent_module
-    assert "Never invent or assume a feed" in agent_module.SYSTEM_PROMPT
-    schema = next(s for s in agent_module.tool_schemas({}) if s["name"] == "optimize_waste_pathway")
+    assert "Never invent or assume a feed" in agent.SYSTEM_PROMPT
+    schema = next(s for s in agent.tool_schemas({}) if s["name"] == "optimize_waste_pathway")
     assert "Never assume or invent a feed" in schema["description"] and "ask" in schema["description"]
 
 
@@ -680,8 +681,7 @@ def test_the_melting_point_table_comes_from_pubchem_and_holds_the_known_solids()
     assert table[ident("resorcinol")] == pytest.approx(110.0, abs=2)
     assert table[ident("naphthalene")] > 75 and table[ident("camphene")] > 40
     assert table[ident("toluene")] < -90 and table[ident("ethanol")] < -100
-    import json as _json
-    meta = _json.loads(dl._MELTING_POINTS_FILE.read_text())
+    meta = json.loads(dl._MELTING_POINTS_FILE.read_text())
     assert "PubChem" in meta["source"] and meta["retrieved"]
 
 
@@ -780,9 +780,8 @@ def test_avoid_danger_solvents_is_passed_to_the_stage_builder(monkeypatch):
 
 
 def test_the_agent_is_told_not_to_cite_tea_records_for_a_downstream_only_answer():
-    prompt = agent.SYSTEM_PROMPT if hasattr(agent, "SYSTEM_PROMPT") else ""
-    assert "never say incineration earns nothing" in prompt and "resale_dependence" in prompt
-    assert "not cite stored TEA/LCA records" in prompt
+    assert "never say incineration earns nothing" in agent.SYSTEM_PROMPT and "resale_dependence" in agent.SYSTEM_PROMPT
+    assert "not cite stored TEA/LCA records" in agent.SYSTEM_PROMPT
 
 
 def _indicators(solvent, **row):
@@ -928,7 +927,6 @@ def test_no_plot_or_summary_is_drawn_unless_asked(monkeypatch):
 
 def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(monkeypatch, figure_python):
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
-    from pathlib import Path
     figure = Path(data["figure_file"])
     assert figure.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and figure.stat().st_size > 10_000
     assert Path(data["figure_table_file"]).read_text().startswith("# Pareto fronts:")
@@ -950,7 +948,6 @@ def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_figure(monke
 
 
 def test_a_drawing_failure_never_fails_the_optimization(monkeypatch):
-    import sys
     patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: sys.executable)
     monkeypatch.setattr(tool.plotting, "write", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
@@ -1036,7 +1033,6 @@ def test_a_reused_wash_is_counted_as_reused_not_as_simulated(monkeypatch):
 
 
 def test_draw_summary_writes_only_the_figure_that_was_asked_for(monkeypatch, figure_python):
-    from pathlib import Path
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_summary=True)["data"]
     figure = Path(data["summary_figure_file"])
     assert figure.name.endswith("_work.png") and figure.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and data["summary_figure_opened"] is False
@@ -1071,7 +1067,6 @@ def test_the_result_says_which_downstream_technologies_have_a_recorded_capital_c
 
 
 def test_scenario_artifact_paths_are_immutable(monkeypatch, tmp_path):
-    from pathlib import Path
     first = _call(monkeypatch, _stub_table(), objective="max_profit")["data"]
     saved = Path(first["figure_data_file"])
     before = saved.read_bytes()
@@ -1090,12 +1085,11 @@ def test_scenario_artifact_paths_are_immutable(monkeypatch, tmp_path):
 
 
 def test_wash_qualifications_survive_table_and_outputs(monkeypatch):
-    from copy import deepcopy
     q = {"lca_coverage": {"metric_coverage_status": {"gwp_kg_co2e_per_kg": "partial"},
          "uncharacterized_active_contributors": [{"name": "activated_carbon", "missing_metrics": ["gwp_kg_co2e_per_kg"]}]},
          "can_cite_as_validated_process": False, "process_parameter_status": {"gwp": "provisional"},
          "process_parameter_status_definitions": {"provisional": "test"}, "live_parameter_standing": {"committed_pair": None}}
-    original = deepcopy(q)
+    original = copy.deepcopy(q)
     monkeypatch.setattr(dl, "stage_options", lambda feed, removed, polymer, *a, **k:
                         dl._Options([_spec()]) if not removed and polymer == "LDPE" else dl._Options())
     monkeypatch.setattr(dl, "run_stage", lambda *a, **k: {**ROW, **q})

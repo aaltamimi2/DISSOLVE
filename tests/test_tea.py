@@ -68,7 +68,7 @@ _HELD = {"held_process_basis": held_of(stored_plant())}
 _PRICE_SWEEP = {"parameter": "solvent_price"}
 
 
-# --- from test_evaluate_process.py: evaluate_process lookup, evaluate, sensitivity, and route.
+# --- evaluate_process lookup, evaluate, sensitivity, and route.
 _LEGAL_MODES = ("lookup", "evaluate", "sensitivity", "route")
 
 
@@ -545,8 +545,7 @@ def test_handoff_from_screen_is_not_overwritten_by_default():
 
 
 def test_confirmation_abort_shape_has_no_msp(tmp_path, monkeypatch):
-    """B09-R3: this asserted on a dict built in the test. It now aborts the real CLI sheet: nothing runs and the
-    refusal carries no price."""
+    """Aborting the CLI's sheet runs nothing, and the refusal carries no price."""
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     app = CliApp(session_id="abort-check", store_root=tmp_path, persist=False, require_key=False)
     monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: None)
@@ -779,7 +778,7 @@ def test_route_mode_stage_identity_mismatch(monkeypatch):
     assert payload["tool_name"] == "evaluate_process"
 
 
-# --- from test_tea_design_point.py: Fast D-8 regression coverage; the external gate remains the admission bar.
+# --- Fast D-8 regression coverage; the external gate remains the admission bar.
 
 
 def test_d8_planner_route_exact_design_point_still_costs():
@@ -819,7 +818,7 @@ def test_d8_no_pair_route_keeps_generic_process_basis_refusal(tea_engine):
                 "available_reference_design_points", "basis_differences"} & set(result)
 
 
-# --- from test_tea_exposed_coefficients.py: Unreached @parameter baselines join the serve key once they are public.
+# --- Unreached @parameter baselines join the serve key once they are public.
 # Every coefficient of a plant: its default, other values it takes (the ends of its range among them), values it refuses.
 _COEFFICIENTS = {
     "irr": (0.10, [0.15], [10]),
@@ -1087,7 +1086,7 @@ def test_worker_defaults_are_the_ones_the_serve_key_assumes(monkeypatch):
     assert {name: ran[name] for name in assumed} == assumed
 
 
-# --- from test_tea_flowsheet_switches.py: Flowsheet switches belong in the serve key. The twelve-only cache is a trap.
+# --- Flowsheet switches belong in the serve key. The twelve-only cache is a trap.
 def test_cache_index_stays_unique_after_switch_projection():
     records = tea._records()
     index = tea._cache_index()
@@ -1152,7 +1151,7 @@ def test_worker_scenario_reads_switches_from_config(monkeypatch):
         _worker_plant(monkeypatch, precipitation_temperature_format="drop")
 
 
-# --- from test_tea_polymer_parameters.py: Live TEA admission, parameter surface, and standing — no BioSTEAM.
+# --- Live TEA admission, parameter surface, and standing — no BioSTEAM.
 _FIXTURE_OUTLINE = '''
 STRAP_chemicals_outline = bst.ChemicalsOutline([
     "Toluene",
@@ -1702,7 +1701,6 @@ def test_cited_package_hashes_seal_the_files_the_table_cites(tmp_path):
 def test_runpy_child_returns_named_json_for_refused_target(tea_engine):
     """Production child handshake: exact runpy argv, cheap refused target.
 
-    On sealed 5c0f4be this child wrote no JSON (invalid_worker_output).
     The producer is the documented worker, not an expected-value fixture.
     When the isolated 3.12 interpreter and unpublished package are on
     this machine, use them — that is the path that was dead.
@@ -1972,7 +1970,7 @@ def test_loaded_worker_source_read_failure_is_named(monkeypatch):
     assert "Traceback" not in (error or "")
 
 
-# --- from test_stage1_tea.py: Stage-1 TEA: shortlist of m first-step items, quote, then economics rank.
+# --- Stage-1 TEA: shortlist of m first-step items, quote, then economics rank.
 _SECONDS = 15.132821729521634
 
 
@@ -2065,7 +2063,7 @@ def test_live_runs_are_quoted_and_start_only_when_confirmed(tea_engine):
 def test_confirm_live_tea_false_on_empty_scenarios_is_not_inapplicable():
     payload = data_of(tea.evaluate_tea_lca_scenarios([], confirm_live_tea=False))
     assert payload.get("success") is False
-    assert payload.get("error_code") == "missing_scenarios"  # B09-R4: the code, not only "not X"
+    assert payload.get("error_code") == "missing_scenarios"
     assert payload.get("inapplicable_fields") != ["confirm_live_tea"]
 
 
@@ -2259,7 +2257,7 @@ def test_later_stage_identity_at_feed_basis_refuses(session):
     assert "comparison_rows" not in payload
 
 
-# --- from test_lca_cf_gap.py: C-1: describe the two CF gaps; do not admit rows or move the C1/C2/C3 refuse.
+# --- C-1: describe the two CF gaps; do not admit rows or move the C1/C2/C3 refuse.
 _LCA_FACTORS_SHA256 = (
     "825e9e02a9366250ef0357407cc26bea1ef4ee04aa12720c3892e9eb44d8a083"
 )
@@ -2430,7 +2428,7 @@ def test_a4_cf_solvent_key_set_is_identity_unchanged():
     }
 
 
-# --- from test_nonfinite_served_tea.py: Refuse a non-finite served TEA metric instead of success-with-null.
+# --- Refuse a non-finite served TEA metric instead of success-with-null.
 _CASHFLOW = "RuntimeError: nan encountered in cashflow array"
 
 
@@ -2599,7 +2597,7 @@ def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(monkeypatch
     assert payload["error_code"] == "route_stage_failed"
 
 
-# --- from test_economics_handle_inherit.py: Fill omitted process fields from an economics handle, not a screen or pair.
+# --- Fill omitted process fields from an economics handle, not a screen or pair.
 def _evaluated(session, *records) -> tuple[str, dict]:
     """The handle and the answer of an evaluation of these stored plants."""
     first = data_of(tea.evaluate_tea_lca_scenarios([plant_of(record) for record in records]))
@@ -2754,7 +2752,7 @@ def test_lookup_row_is_an_economics_inherit_source(session):
         assert row["field_origin"][name] == "inherited"
 
 
-# --- from test_incomplete_process_config.py: Headless evaluate refuses an incomplete twelve instead of filling it.
+# --- Headless evaluate refuses an incomplete twelve instead of filling it.
 def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill():
     record = stored_plant()
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
@@ -2786,7 +2784,7 @@ def test_d8_overlay_scenario_config_names_the_remainder(monkeypatch):
     assert (config["dissolution_capacity"], config["labor_cost"]) == (3.0, 120_000.0)
 
 
-# --- from test_sensitivity_capacity_labor.py: Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.
+# --- Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.
 @pytest.mark.parametrize("parameter", ["recovery", "energy_case"])
 def test_unknown_parameter_lists_capacity_and_labour(parameter):
     payload = ask("sensitivity", process_config=_STORED_PLANT, parameter=parameter)
@@ -2814,7 +2812,7 @@ def test_a_field_with_one_stored_value_is_swept_by_the_values_given(tea_engine, 
     assert {field: stored[field] for field in _STORED_PLANT} == _STORED_PLANT
 
 
-# --- from test_sensitivity_handle_inherit.py: Sensitivity inherits its baseline from an economics handle, not a screen.
+# --- Sensitivity inherits its baseline from an economics handle, not a screen.
 def test_sensitivity_rows_carry_the_executed_twelve():
     payload = ask("sensitivity", process_config=_STORED_PLANT, **_PRICE_SWEEP)
     assert (payload["success"], payload["parameter"]) == (True, "solvent_price")
@@ -2856,7 +2854,7 @@ def test_evaluate_can_inherit_from_a_sensitivity_row(session):
     assert row["field_origin"]["solvent_price_usd_per_kg"] == "inherited"
 
 
-# --- from test_sheet_standing_preview.py: Sheet standing preview must pass the resolved plastics root.
+# --- Sheet standing preview must pass the resolved plastics root.
 def _pe_toluene_sheet(**overrides):
     committed = params.COMMITTED_PAIR_STEPS[("PE", "toluene")]
     buffer = {
@@ -3007,7 +3005,7 @@ def test_rank_landscape_does_not_advertise_epsilon():
     assert "epsilon" not in str(annotation)
 
 
-# --- from test_rank_evaluate_handle.py: rank_landscape ranks a tool-1 handle. Not a fingerprint and not a live child.
+# --- rank_landscape ranks a tool-1 handle. Not a fingerprint and not a live child.
 def test_evaluate_batch_handle_ranks_without_fingerprint(session):
     c1 = stored_plant()
     c2 = stored_plant("ldpe-route-c2")
@@ -3265,7 +3263,7 @@ def test_objective_on_process_rows_is_not_applicable():
     assert payload.get("source") == "process_rows"
 
 
-# --- from test_contaminant_leftovers_cl4.py: CL-4: a wash is visible to TEA and is not silently free.
+# --- CL-4: a wash is visible to TEA and is not silently free.
 _DEHP = "di-(2-ethylhexyl) phthalate (DEHP)"
 
 
@@ -3331,7 +3329,7 @@ def _strap_applied(monkeypatch, composition: dict, route: dict) -> dict:
     return {**copy.deepcopy(route), "steps": steps}
 
 
-# --- from test_contaminant_tea_counterfactual.py: CL-5: the STRAP stamp is inert to costing. Test-only if MSPs already match.
+# --- CL-5: the STRAP stamp is inert to costing. Test-only if MSPs already match.
 def _dissolutions(route: dict) -> list[tuple[str, str, float | None]]:
     out = []
     for item in route.get("steps") or []:

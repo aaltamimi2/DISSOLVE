@@ -90,7 +90,7 @@ def test_it_refuses_input_it_cannot_run(toy):
              ({"parameters": ["feedstock_distance_km"], "relative_range": 0.2}, "range_required"),
              ({"parameters": ["irr"], "relative_range": 1.5}, "invalid_input"), ({"target_mass_percent": 150}, "invalid_input"),
              ({"processing_capacity_mt_per_yr": 0}, "invalid_input"),
-             ({"parameters": [f"maintenance"] * 2}, "invalid_input"),
+             ({"parameters": ["maintenance"] * 2}, "invalid_input"),
              ({"parameters": list(tt.PARAMETERS)[:13]}, "too_many_parameters")]
     for kwargs, code in cases:
         out = _call(**kwargs)
