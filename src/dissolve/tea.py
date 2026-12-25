@@ -36,7 +36,7 @@ from .tea_lookup import (
 )
 from .tea_plan_ranking import _rank_planner_routes
 from .tea_process_config import (
-    _batch_field_origin, _evaluate_basis, _evaluate_energy_case, first_run_sheet_defaults,
+    _batch_field_origin, _evaluate_basis, _evaluate_energy_case, first_run_sheet_defaults, _refuse_out_of_range,
     _refuse_process_config_ingest, _refuse_process_config_items, _scenario_config,
 )
 from .tea_records import (
@@ -1130,9 +1130,11 @@ def analyze_tea_sensitivity(
         {**baseline, field: value} for value in requested_values
     ]
     try:
+        for config in sweep_configs:
+            _refuse_out_of_range(config)
         _refuse_unconfirmed_live_tea(sweep_configs, engine_mode, confirm_live_tea)
-    except _ScenarioInputError as error:
-        return _refusal(tool, error)
+    except ValueError as error:
+        return _refusal(tool, error, "invalid_sensitivity_basis")
     timeout = max(1, min(int(timeout_seconds), 600))
     results = [_run(config, engine_mode, timeout) for config in sweep_configs]
     rows = [

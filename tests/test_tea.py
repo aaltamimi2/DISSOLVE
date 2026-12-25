@@ -8309,6 +8309,29 @@ def test_a_question_that_cannot_be_answered_says_why(tea_engine, code, mode, arg
     assert tea_engine.sent == []
 
 
+@pytest.mark.parametrize("confirmed", [None, True])
+@pytest.mark.parametrize("parameter, value", [
+    ("target_mass_percent", 0.0),
+    ("target_mass_percent", 100.0),
+    ("target_mass_percent", 150.0),
+    ("processing_capacity_mt_per_yr", 0.0),
+    ("processing_capacity_mt_per_yr", -5.0),
+    ("dissolution_capacity", 0.0),
+    ("solvent_price_usd_per_kg", -1.0),
+    ("solvent_loss_pct", -0.01),
+])
+def test_a_swept_value_that_evaluate_refuses_is_refused_before_any_run(tea_engine, parameter, value, confirmed):
+    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
+    evaluated = _data(tea.evaluate_process(mode="evaluate", process_config={**plant, parameter: value}))
+    swept = _data(tea.evaluate_process(
+        mode="sensitivity", process_config=plant, parameter=parameter,
+        values=[plant[parameter] * 1.01, value], confirm_live_tea=confirmed,
+    ))
+    assert (evaluated["error_code"], swept["error_code"]) == ("invalid_scenario", "invalid_sensitivity_basis")
+    assert swept["error"] == evaluated["error"]
+    assert tea_engine.sent == []
+
+
 def test_of_several_bad_numbers_the_first_in_field_order_is_named():
     """Whatever the hash seed of the process and the order the caller sent them in."""
     plant = _public_from_record(_record_by_label("ldpe-route-c1"))
