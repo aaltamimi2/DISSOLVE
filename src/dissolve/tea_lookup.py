@@ -27,7 +27,7 @@ from .tea_schema import (
     _RECORD_FORM_BY_SPELLING, _REQUESTED_METRIC_ALIASES, _SENSITIVITY_AXIS_ALIASES, _ScenarioInputError,
     _canonical_name, _finite, _key, normalize_tea_vocabulary, _not_applicable_in_source, _plant_columns, _refusal,
 )
-from .thermodynamics import _InputError
+from .tool_inputs import _InputError
 
 
 # The word in a stored record's label that says which axis the record varies, and the levels a selector asks for.

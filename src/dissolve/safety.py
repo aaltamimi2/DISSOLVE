@@ -25,16 +25,12 @@ from .polymer_screens import _DirectionGrid, _rank_screen_candidates
 from .pubchem_readers import _HEADINGS, _key, _number, _pubchem
 from .session import candidate_evidence, current_tool_session, resolve_candidate_argument
 from .thermodynamics import (
-    _answers_refusals,
     _atmospheric_exclusion_counts,
     _excluded_at_every_temperature,
-    _grid_polymers,
-    _InputError,
     _lowest_qualifying,
-    _require_point_polymer,
-    _retained_limit,
     _temperature_grid,
 )
+from .tool_inputs import _answers_refusals, _grid_polymers, _InputError, _require_point_polymer, _retained_limit
 
 _ASSET = Path(str(files("dissolve").joinpath("data/safety.duckdb")))
 _ASSET_SHA256 = "88ce0d09ac28de17045702a8a283de6610b5fe1ab33aa5f90bf6e98edfd75a74"

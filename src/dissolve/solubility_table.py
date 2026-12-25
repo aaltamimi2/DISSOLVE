@@ -14,15 +14,8 @@ import duckdb
 from .contracts import tool_error, tool_success
 from .thermodynamics import (
     _available_solvents,
-    _finite_optional,
     _grid_nodes,
-    _InputError,
     _nearest_nodes,
-    _page_integer,
-    _require_solvents_in_scope,
-    _solvent_resolution_detail,
-    _table,
-    _with_solvent_scope,
     canonical_solvent_name,
     expand_polymer_identity,
     get_available_polymers,
@@ -33,6 +26,15 @@ from .thermodynamics import (
     resolve_polymer,
     resolve_solvent,
     solvent_scope_stamp,
+)
+from .tool_inputs import (
+    _finite_optional,
+    _InputError,
+    _page_integer,
+    _require_solvents_in_scope,
+    _solvent_resolution_detail,
+    _table,
+    _with_solvent_scope,
 )
 
 _TOOL = "solubility_query"

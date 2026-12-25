@@ -16,7 +16,7 @@ from .tea_schema import (
     _scenario_value_present, _sheet_values_match, _validated_coefficients, _validated_flowsheet_switches,
     _validated_lca_cfs,
 )
-from .thermodynamics import _InputError, _polymer_ambiguity_detail
+from .tool_inputs import _InputError, _polymer_ambiguity_detail
 
 
 _STORED_ROUTE_PRODUCTION_REMAINDER = {

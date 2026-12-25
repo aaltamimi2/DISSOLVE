@@ -13,28 +13,23 @@ from .contracts import tool_error, tool_success
 from .polymer_screens import ScreenRequest, TargetScreen, _screen_catalog_provenance, read_screen_request, screen_target
 from .session import current_tool_session
 from .thermodynamics import (
-    _answers_refusals,
     _atmospheric_exclusion_counts,
     _excluded_at_every_temperature,
-    _grid_polymers,
+    _lowest_qualifying,
+    _temperature_grid,
+)
+from .tool_inputs import (
+    _answers_refusals,
+    _feed_names,
     _grid_solvents,
     _InputError,
-    _lowest_qualifying,
     _require_point_polymer,
     _require_solvents_in_scope,
-    _temperature_grid,
     _temperature_scope,
     _unknown_solvents,
     _with_solvent_scope,
     normalize_feed_composition,
 )
-
-
-def _feed_names(values: object) -> tuple[list[str], list[str]]:
-    if not isinstance(values, (list, tuple)):
-        return [], ["feed_polymers must be a list"]
-    names, unsupported = _grid_polymers([str(value).strip() for value in values])
-    return names, list(dict.fromkeys(unsupported))
 
 
 def resolve_polymer_data_scope(

@@ -14,7 +14,7 @@ from typing import Any, Callable, Literal, Optional
 
 from . import thermodynamics as thermo
 from .contracts import tool_error, tool_success
-from .thermodynamics import _polymer_ambiguity_error
+from .tool_inputs import _polymer_ambiguity_error
 
 _ASSET = Path(__file__).with_name("data") / "analysis.json.gz"
 _ASSET_SHA256 = "048c25f98d477354b14aed52744c8424d207f714a2eb17f28a044f6408e737eb"

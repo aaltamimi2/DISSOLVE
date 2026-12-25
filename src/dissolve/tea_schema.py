@@ -8,7 +8,7 @@ from typing import Any, Collection, Literal, Mapping, Sequence
 
 from . import tea_worker
 from .contracts import tool_error
-from .thermodynamics import _InputError
+from .tool_inputs import _InputError
 
 
 # The names the stored-record lookup and the energy case go by, each with the other spellings it is recognised by.

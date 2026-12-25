@@ -24,7 +24,7 @@ from .tea_schema import (
     _DESIGN_POINT_PUBLIC_FIELDS, _ENERGY_CASES, _REQUESTED_METRIC_ALIASES, _MissingScenarioBasis, _ScenarioInputError,
     _energy_case_token, _finite, _key,
 )
-from .thermodynamics import _InputError
+from .tool_inputs import _InputError
 
 
 def route_evidence_signature(route: Any) -> str | None:

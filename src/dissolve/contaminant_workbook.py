@@ -21,7 +21,7 @@ from .contaminants import (
 )
 from .contracts import parse_tool_result, tool_error, tool_success
 from .plastchem_store import _in_plastchem, _key
-from .thermodynamics import _polymer_ambiguity_error
+from .tool_inputs import _polymer_ambiguity_error
 
 _LOCAL = threading.local()
 _FAMILY_ALIASES = {

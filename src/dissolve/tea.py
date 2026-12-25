@@ -57,7 +57,7 @@ from .tea_schema import (
     _ENERGY_CASES, _NUMERIC_FIELDS, _SCENARIO_ALIASES, _ScenarioInputError, TeaRecordForm, TeaSensitivityAxis,
     TeaSensitivityLevelSelector, _energy_case_token, _finite, _key, _refusal,
 )
-from .thermodynamics import _InputError
+from .tool_inputs import _InputError
 
 # Other modules and the tests read these from here.
 from . import tea_polymer_parameters, tea_worker  # noqa: F401
