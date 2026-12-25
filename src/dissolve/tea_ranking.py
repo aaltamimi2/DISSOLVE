@@ -10,7 +10,7 @@ import re
 from collections import Counter
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import tea
 from . import thermodynamics as thermo
@@ -720,10 +720,14 @@ def _solvent_identities(name: str) -> set[str]:
     return {item for item in (canonical, supplied) if item}
 
 
-def _solvents_match(requested: str, public_identity: str) -> bool:
-    return bool(
-        _solvent_identities(requested) & _solvent_identities(public_identity)
-    )
+def _solvent_matcher(requested: str | None) -> Callable[[str], bool] | None:
+    """A test for the requested solvent under any registered name, or None when no solvent was asked for. A campaign
+    repeats each solvent on many rows, so every name is looked up once."""
+    supplied = str(requested or "").strip()
+    if not supplied:
+        return None
+    wanted = _solvent_identities(supplied)
+    return functools.cache(lambda public_identity: bool(wanted & _solvent_identities(public_identity)))
 
 
 def _row_without_engine_envelope(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -740,8 +744,8 @@ def consume_process_rows(
     solvent: str | None = None,
 ) -> tuple[int, int | None, list[dict[str, Any]]]:
     wanted_polymers = {_key(item) for item in (polymers or []) if item}
-    wanted_solvent = str(solvent or "").strip() or None
-    filter_active = bool(wanted_polymers or wanted_solvent)
+    same_solvent = _solvent_matcher(solvent)
+    filter_active = bool(wanted_polymers or same_solvent)
     n_rows = 0
     matched = 0
     dumped: list[dict[str, Any]] = []
@@ -765,9 +769,7 @@ def consume_process_rows(
             if wanted_polymers and _key(polymer) not in wanted_polymers:
                 continue
             public_solvent = str(row.get("solvent_public_identity") or "")
-            if wanted_solvent is not None and not _solvents_match(
-                wanted_solvent, public_solvent,
-            ):
+            if same_solvent and not same_solvent(public_solvent):
                 continue
             dumped.append(_row_without_engine_envelope(row))
             if filter_active:
@@ -1246,7 +1248,7 @@ def load_filtered_rows(
     wanted_polymers = {
         _key(item) for item in (polymers or []) if item
     }
-    wanted_solvent = str(solvent or "").strip() or None
+    same_solvent = _solvent_matcher(solvent)
     rows: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
@@ -1267,9 +1269,7 @@ def load_filtered_rows(
             if wanted_polymers and _key(polymer) not in wanted_polymers:
                 continue
             public_solvent = str(row.get("solvent_public_identity") or "")
-            if wanted_solvent is not None and not _solvents_match(
-                wanted_solvent, public_solvent,
-            ):
+            if same_solvent and not same_solvent(public_solvent):
                 continue
             rows.append(row)
     return rows
@@ -1284,7 +1284,7 @@ def _filter_process_rows(
     wanted_polymers = {
         _key(item) for item in (polymers or []) if item
     }
-    wanted_solvent = str(solvent or "").strip() or None
+    same_solvent = _solvent_matcher(solvent)
     filtered: list[Mapping[str, Any]] = []
     for row in rows:
         polymer = str(
@@ -1295,9 +1295,7 @@ def _filter_process_rows(
         public_solvent = str(
             row.get("solvent_public_identity") or row.get("solvent") or "",
         )
-        if wanted_solvent is not None and not _solvents_match(
-            wanted_solvent, public_solvent,
-        ):
+        if same_solvent and not same_solvent(public_solvent):
             continue
         filtered.append(row)
     return filtered
