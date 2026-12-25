@@ -18,6 +18,7 @@ except ImportError:
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
@@ -333,7 +334,7 @@ class CliApp:
         elif command == "/harness":
             self.console.print("flat loop, no specialists")
         else:
-            self.console.print(f"[yellow]Unknown command:[/] {command}")
+            self.console.print(f"[yellow]Unknown command:[/] {escape(command)}")
         return False
 
     def _handle_safety_command(self, tokens: Sequence[str]) -> None:
@@ -357,7 +358,7 @@ class CliApp:
         try:
             chosen = parse(tokens)
         except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
+            self.console.print(f"[red]{escape(str(error))}[/]")
             return
         if chosen is None:
             current = self.session.get(key)
@@ -403,14 +404,14 @@ class CliApp:
         try:
             return parse(typed)
         except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
+            self.console.print(f"[red]{escape(str(error))}[/]")
             return None
 
     def _handle_contaminant_command(self, tokens: Sequence[str]) -> None:
         try:
             asked = _parse_contaminant_slash(tokens)
         except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
+            self.console.print(f"[red]{escape(str(error))}[/]")
             return
         if asked is None:
             self.console.print(_CONTAMINANT_NOTE)  # nothing is stored: there is no setting to change
@@ -454,7 +455,7 @@ class CliApp:
         stopped = result.status in {"provider_error", "compaction_error"} or (
             result.status == "round_cap" and not result.answer.startswith("_Tool limit reached"))
         if stopped:  # an answer written at the tool-round limit reads as an answer, its first line saying so
-            self.console.print(Panel(result.answer, title="Session budget stopped", style="yellow"))
+            self.console.print(Panel(escape(result.answer), title="Session budget stopped", style="yellow"))
         else:
             self.console.print(Markdown(result.answer))
         self.console.print(
@@ -479,7 +480,7 @@ class CliApp:
                 self.console.print("\n[dim]Session closed.[/]")
                 break
             except (RuntimeError, ValueError) as error:
-                self.console.print(f"[red]Error:[/] {error}")
+                self.console.print(f"[red]Error:[/] {escape(str(error))}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -504,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 alias = (payload or {}).get("metadata", {}).get("model")
             report = doctor_report(args.home, model_alias=alias)
         except ValueError as error:
-            console.print(f"[red]DISSOLVE doctor could not resolve the model:[/] {error}")
+            console.print(f"[red]DISSOLVE doctor could not resolve the model:[/] {escape(str(error))}")
             return 2
         print_doctor(report, console)
         return 0 if report["ready"] else 1
@@ -527,7 +528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.stream_json:
             print(json.dumps({"event": "startup.failed", "error": str(error)}, separators=(",", ":")))
         else:
-            console.print(f"[red]DISSOLVE could not start:[/] {error}")
+            console.print(f"[red]DISSOLVE could not start:[/] {escape(str(error))}")
         return 2
     if args.once:
         if not args.stream_json:

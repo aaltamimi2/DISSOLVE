@@ -8,6 +8,7 @@ import math
 from typing import Any, Callable, Mapping
 
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Prompt
 
 from dissolve import tea
@@ -399,7 +400,7 @@ class ProcessSheet:
         try:
             plant[field] = _coerce_process_sheet_value(field, raw)
         except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
+            self.console.print(f"[red]{escape(str(error))}[/]")
             return
         if field == "energy_case":
             _fit_fields_to_energy_case(plant)
@@ -451,6 +452,6 @@ class ProcessSheet:
             field, _, raw = line.partition("=")
             field = field.strip()
             if field not in _fields_of(plant):
-                self.console.print(f"[yellow]unknown_process_field:[/] {field}")
+                self.console.print(f"[yellow]unknown_process_field:[/] {escape(field)}")
                 continue
             self._set_field(plant, field, raw)

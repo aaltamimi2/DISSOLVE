@@ -2906,6 +2906,28 @@ def test_interactive_path_draws_banner_models_and_prompt(tmp_path, monkeypatch):
     assert prompts == ["\n[bold cyan]>[/]", "\n[bold cyan]>[/]"]
 
 
+def test_text_in_square_brackets_is_shown_as_typed(tmp_path, monkeypatch):
+    """Rich reads [word] as a style and [/word] as its end: the options in a usage line vanished, and an unmatched end
+    raised in the middle of the session."""
+    typed = iter(["/solvents foo", "/literature foo", "/model [/x]", "/[/y]", "Which one?", "quit"])
+    monkeypatch.setattr(cli.Prompt, "ask", lambda *args, **kwargs: next(typed))
+
+    def failing(*args, **kwargs):
+        raise ValueError("bad input [type=enum] [/z]")
+
+    monkeypatch.setattr(agent, "complete", failing)
+    app, buf = _app(tmp_path, monkeypatch, persist=False)
+    app.run()
+    shown = " ".join(buf.getvalue().split())
+    for line in ("usage: /solvents [common | all]", "usage: /literature [off | corpus | strict | scholarly]",
+                 "Error: Unknown model alias: [/x]", "Unknown command: /[/y]", "bad input [type=enum] [/z]"):
+        assert line in shown
+    last = iter(["[/a]=1", "irr=[/b]", "abort"])
+    app.process.edit(tea.seed_public_process_config(), prompt_fn=lambda message, default="": (
+        next(last) if message.startswith("edit") else default))
+    assert "unknown_process_field: [/a]" in buf.getvalue() and "to float: '[/b]'" in buf.getvalue()
+
+
 def _interactive_plant_question(tmp_path, monkeypatch, at_the_sheet, **asked):
     """An interactive session in which the model asks for a TEA of LDPE in dodecane at 140 °C (or for ``asked``) and
     then answers. ``at_the_sheet`` maps a prompt of the confirmation sheet to what the person types; every other prompt
