@@ -132,24 +132,34 @@ def _round_sig(value: Any, significant: int = 5) -> Optional[float]:
     return round(number, places)
 
 
+def _fold(label: Any) -> str:
+    """Lower-case a label for a table lookup, with "İ" as a plain "i"."""
+    return str(label).replace("İ", "i").lower()
+
+
+@lru_cache(maxsize=1)
+def _property_rows() -> dict[str, tuple[Any, ...]]:
+    """The solvent_data rows by name, COSMObase name and CAS number; the first row in source order keeps a label."""
+    index: dict[str, tuple[Any, ...]] = {}
+    for row in thermo.get_connection().execute(
+        "SELECT solvent_name, cosmobase_name, cas_number, cid, boiling_point_c, "
+        "hazard_temperature_c, logp, heat_capacity_j_g_k, energy_j_g "
+        "FROM solvent_data ORDER BY source_row"
+    ).fetchall():
+        for label in row[:3]:
+            if label is not None:
+                index.setdefault(_fold(label), row)
+    return index
+
+
 @lru_cache(maxsize=1_024)
 def _local_properties(query: str) -> dict[str, Any]:
-    connection = thermo.get_connection()
     candidates = [query]
-    alias = connection.execute(
-        "SELECT property_name, interp_key, bp_db_key, cas_number FROM solvent_aliases "
-        "WHERE lower(alias)=lower(?) LIMIT 1", [query],
-    ).fetchone()
+    alias = thermo._aliases().get(_fold(query))
     if alias:
-        candidates.extend(value for value in alias if value)
+        candidates.extend(alias[key] for key in ("property_name", "interp_key", "bp_db_key", "cas_number"))
     for candidate in dict.fromkeys(str(value).strip() for value in candidates if value):
-        row = connection.execute(
-            "SELECT solvent_name, cosmobase_name, cas_number, cid, boiling_point_c, "
-            "hazard_temperature_c, logp, heat_capacity_j_g_k, energy_j_g "
-            "FROM solvent_data WHERE lower(solvent_name)=lower(?) "
-            "OR lower(cosmobase_name)=lower(?) OR lower(cas_number)=lower(?) LIMIT 1",
-            [candidate, candidate, candidate],
-        ).fetchone()
+        row = _property_rows().get(_fold(candidate))
         if row:
             result = dict(zip((
                 "name", "cosmobase_name", "cas_number", "cid", "boiling_point_c",
@@ -178,39 +188,47 @@ def _local_properties(query: str) -> dict[str, Any]:
     return {"name": query}
 
 
+@lru_cache(maxsize=1)
+def _gscore_rows() -> tuple[dict[tuple[str, str], tuple[Any, ...]], ...]:
+    """The GSK and GreenSolventDB rows by ("name", lowered name) and by ("cas", CAS number); the first row in source
+    order keeps a label. A row starts with its source_row, name and CAS number."""
+    tables = []
+    for query in (
+        "SELECT source_row, common_name, cas_number, classification, g_score, smiles "
+        "FROM gsk_safety ORDER BY source_row",
+        "SELECT source_row, name, cas_number, g_score, uncertainty, data_quality, smiles "
+        "FROM green_solvent ORDER BY source_row",
+    ):
+        index: dict[tuple[str, str], tuple[Any, ...]] = {}
+        for row in _connection().execute(query).fetchall():
+            index.setdefault(("name", _fold(row[1])), row)
+            index.setdefault(("cas", row[2]), row)
+        tables.append(index)
+    return tuple(tables)
+
+
+def _first_gscore_row(
+    index: Mapping[tuple[str, str], tuple[Any, ...]], name: str, cas_number: str,
+) -> Optional[tuple[Any, ...]]:
+    """The first row in source order that has this name or, when one is given, this CAS number."""
+    found = [index.get(("name", _fold(name))), index.get(("cas", cas_number)) if cas_number else None]
+    return min((row for row in found if row), key=lambda row: row[0], default=None)
+
+
 @lru_cache(maxsize=1_024)
 def _gscore(name: str, cas_number: str = "") -> dict[str, Any]:
-    gsk_query = (
-        "SELECT common_name, classification, cas_number, g_score, smiles "
-        "FROM gsk_safety WHERE lower(common_name)=lower(?)"
-    )
-    gsk_parameters: list[str] = [name]
-    if cas_number:
-        gsk_query += " OR cas_number=?"
-        gsk_parameters.append(cas_number)
-    row = _connection().execute(
-        gsk_query + " LIMIT 1", gsk_parameters,
-    ).fetchone()
+    gsk, green = _gscore_rows()
+    row = _first_gscore_row(gsk, name, cas_number)
     if row:
         return {
-            "name": row[0], "classification": row[1], "cas_number": row[2],
-            "g_score": row[3], "smiles": row[4], "ml_predicted": False,
+            "name": row[1], "classification": row[3], "cas_number": row[2],
+            "g_score": row[4], "smiles": row[5], "ml_predicted": False,
             "source": "GSK_dataset.csv",
         }
-    green_query = (
-        "SELECT name, cas_number, g_score, uncertainty, data_quality, smiles "
-        "FROM green_solvent WHERE lower(name)=lower(?)"
-    )
-    green_parameters: list[str] = [name]
-    if cas_number:
-        green_query += " OR cas_number=?"
-        green_parameters.append(cas_number)
-    row = _connection().execute(
-        green_query + " LIMIT 1", green_parameters,
-    ).fetchone()
+    row = _first_gscore_row(green, name, cas_number)
     return ({
-        "name": row[0], "cas_number": row[1], "g_score": row[2],
-        "uncertainty": row[3], "data_quality": row[4], "smiles": row[5],
+        "name": row[1], "cas_number": row[2], "g_score": row[3],
+        "uncertainty": row[4], "data_quality": row[5], "smiles": row[6],
         "ml_predicted": True, "source": "GreenSolventDB_10k.csv",
     } if row else {})
 
@@ -936,20 +954,23 @@ def _snapshot_chem21(cid: Optional[int]) -> Optional[dict[str, Any]]:
     return json.loads(row[0]) if row else None
 
 
+@lru_cache(maxsize=1)
+def _peroxide_records(digest: str) -> tuple[tuple[frozenset[int], str, dict[str, Any]], ...]:
+    """(PubChem CIDs, CAS number, row) for every peroxide former of the snapshot with this digest."""
+    cursor = _load_snapshot()["connection"].execute("SELECT * FROM peroxide_formers")
+    columns = [item[0] for item in cursor.description]
+    records = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    return tuple(
+        (frozenset(_json_field(record["pubchem_cids"]) or []), str(record["cas"] or "").strip(), record)
+        for record in records
+    )
+
+
 def _snapshot_peroxide(cid: Optional[int], cas_number: Optional[str]) -> dict[str, Any]:
     """The peroxide-former row for this compound (by CID, else CAS), or {} when no list names it."""
-    connection = _load_snapshot()["connection"]
-    try:
-        columns = [item[0] for item in connection.execute("DESCRIBE peroxide_formers").fetchall()]
-    except duckdb.CatalogException:  # a snapshot built before the peroxide table
-        return {}
-    for row in connection.execute("SELECT * FROM peroxide_formers").fetchall():
-        record = dict(zip(columns, row))
-        cids = _json_field(record.get("pubchem_cids")) or []
-        if (cid is not None and int(cid) in cids) or (
-            cas_number and str(record.get("cas") or "").strip() == str(cas_number).strip()
-        ):
-            return record
+    for cids, cas, record in _peroxide_records(_load_snapshot()["digest"]):
+        if (cid is not None and int(cid) in cids) or (cas_number and cas == str(cas_number).strip()):
+            return dict(record)
     return {}
 
 
