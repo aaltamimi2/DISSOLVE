@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import research
+from .document_parse import _sha256_file
 
 PAPERS_FILE = research._PAPERS_FILE
 SCHEMA = research._PAPERS_SCHEMA
@@ -275,7 +276,7 @@ def build_papers(directory: Path, *, hints: Sequence[Path] = (), mailto: str | N
     _openalex(store, works, {sha: candidates[sha] for sha in unresolved}, polite, openalex_key)
     second, unresolved = _confirm({sha: candidates[sha] for sha in unresolved}, works, fronts, hint)
     papers.update(second)
-    payload = {"schema": SCHEMA, "built_at": _now(), "release_gzip_sha256": research._sha256_file(directory / "index.json.gz"),
+    payload = {"schema": SCHEMA, "built_at": _now(), "release_gzip_sha256": _sha256_file(directory / "index.json.gz"),
                "support_min": SUPPORT_MIN,
                "sources": ["crossref query.bibliographic and query.title", "openalex works by DOI"],
                "papers": dict(sorted(papers.items())), "unresolved": dict(sorted(unresolved.items()))}

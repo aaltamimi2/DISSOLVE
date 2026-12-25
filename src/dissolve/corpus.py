@@ -37,7 +37,10 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import research
-from .research import _local_acquisition
+from .document_parse import (
+    _CANONICAL_DOCUMENT_SCHEMA, LiteratureContractError, _chunk_header, _local_acquisition, _sha256_file, _span,
+    build_canonical_document, parse_experiment_document, rebound_text,
+)
 
 T5_TARGET = 1_400
 BGE_ID = research._BGE_MODEL_ID
@@ -58,11 +61,11 @@ _METADATA_KEYS = ("title", "source", "url", "doi", "year")
 def canonical_from_file(path: Path) -> dict[str, Any]:
     """Parse one document with Docling into the canonical document the chunker reads."""
     path = Path(path)
-    sha = research._sha256_file(path)
+    sha = _sha256_file(path)
     started = time.perf_counter()
-    parsed = research.parse_experiment_document(_local_acquisition(path, f"corpus-{sha[:12]}"), backend="docling")
+    parsed = parse_experiment_document(_local_acquisition(path, f"corpus-{sha[:12]}"), backend="docling")
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
-    return research.build_canonical_document(
+    return build_canonical_document(
         parsed, parse_metrics={"wall_s": time.perf_counter() - started, "peak_rss_bytes": peak},
     )
 
@@ -74,7 +77,7 @@ def t5_spans(canonical: Mapping[str, Any], target: int = T5_TARGET) -> list[tupl
     """
     spans: list[tuple[int, int]] = []
     start = end = None
-    blocks = [span for span in map(research._span, canonical.get("blocks") or []) if span and span[0] < span[1]]
+    blocks = [span for span in map(_span, canonical.get("blocks") or []) if span and span[0] < span[1]]
     for block_start, block_end in sorted(blocks):
         if start is not None and block_end - start > target:
             spans.append((start, end))
@@ -90,7 +93,7 @@ def t5_spans(canonical: Mapping[str, Any], target: int = T5_TARGET) -> list[tupl
 def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[str, Any]]:
     """Index records for one paper: T5 spans stamped with page, section, kind and table rebound."""
     text = str(canonical.get("canonical_text") or "")
-    blocks = [block for block in canonical.get("blocks") or [] if research._span(block)]
+    blocks = [block for block in canonical.get("blocks") or [] if _span(block)]
     tables = {
         (int(table["char_start"]), int(table["char_end"])): table for table in canonical.get("tables") or []
         if table.get("char_start") is not None and table.get("char_end") is not None
@@ -99,8 +102,8 @@ def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[
     for ordinal, (start, end) in enumerate(t5_spans(canonical), start=1):
         body = text[start:end]
         overlapping = sorted(
-            (block for block in blocks if research._span(block)[0] < end and start < research._span(block)[1]),
-            key=research._span,
+            (block for block in blocks if _span(block)[0] < end and start < _span(block)[1]),
+            key=_span,
         )
         first = overlapping[0] if overlapping else {}
         origin = first.get("nearest_preceding_heading_origin") if first else None
@@ -115,7 +118,7 @@ def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[
             "title": "",
             "source": "",
             "page": None if not pages else pages[0] if pages[0] == pages[-1] else f"{pages[0]}-{pages[-1]}",
-            "section": research._chunk_header(heading) if origin == "parser_supplied" else "",
+            "section": _chunk_header(heading) if origin == "parser_supplied" else "",
             "section_origin": origin,
             "kind": None if not kinds else kinds.pop() if len(kinds) == 1 else "pack",
             "char_start": start,
@@ -125,7 +128,7 @@ def chunk_records(canonical: Mapping[str, Any], paper_sha256: str) -> list[dict[
             "token_estimate": max(1, math.ceil(len(body) / 4)),
         }
         table = tables.get((start, end))
-        rebound = "" if table is None else research.rebound_text(body, canonical, table)
+        rebound = "" if table is None else rebound_text(body, canonical, table)
         if rebound and rebound != body:
             row["body_plus_rebound"] = rebound
         rows.append(row)
@@ -165,9 +168,9 @@ def build_index(
     if new:
         returned, fresh = research._dense_vectors([research.chunk_sparse_corpus(row) for row in new], BGE_ID)
         if returned != BGE_ID:
-            raise research.LiteratureContractError("dense_model", "The embedder returned a different model.")
+            raise LiteratureContractError("dense_model", "The embedder returned a different model.")
         if research._unit_vectors(fresh, len(new)) is None:
-            raise research.LiteratureContractError("dense_vectors_invalid", "Generated dense vectors are invalid.")
+            raise LiteratureContractError("dense_vectors_invalid", "Generated dense vectors are invalid.")
         vectors += fresh
     earlier = {doc["sha256"]: doc for doc in old["documents"]}
     documents = []
@@ -287,10 +290,10 @@ def _papers(sources: Iterable[Path], present: set[str]) -> Iterable[tuple[str, d
         if source.suffix.casefold() == ".json":
             canonical = json.loads(source.read_text(encoding="utf-8"))
             sha = str(canonical.get("source_pdf_sha256") or "")
-            if canonical.get("schema") != research._CANONICAL_DOCUMENT_SCHEMA or not sha:
+            if canonical.get("schema") != _CANONICAL_DOCUMENT_SCHEMA or not sha:
                 raise ValueError(f"{source.name}: a JSON source must be a canonical document")
         else:
-            sha = research._sha256_file(source)
+            sha = _sha256_file(source)
             if sha in present:
                 continue
             canonical = canonical_from_file(source)

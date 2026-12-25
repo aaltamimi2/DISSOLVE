@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import numpy
 import pytest
 
-from dissolve import corpus, research
+from dissolve import corpus, document_parse, research
 from dissolve.contracts import parse_tool_result
 
 # --- from test_literature.py: Literature tests.
@@ -340,7 +340,7 @@ def test_a2a4_payload_echoes_index_floor_on_every_result(monkeypatch, tmp_path):
 
 
 # --- from test_canonical_document.py: C2: one-paper canonical document. Tiny fixtures. Not the probe PDF.
-_HEADING_FILL = research._HEADING_FILL_KEY
+_HEADING_FILL = document_parse._HEADING_FILL_KEY
 
 
 _TEMP_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°\s*C")
@@ -428,7 +428,7 @@ def test_1a_consistency_slice_equals_block_text():
         _block(block_id="B1", kind="paragraph", text="alpha"),
         _block(block_id="B2", kind="paragraph", text="beta"),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     _assert_1a(doc)
     assert doc["canonical_text"] == "alpha\n\nbeta"
     assert doc["blocks"][0]["char_start"] == 0
@@ -458,7 +458,7 @@ def test_1b_offsets_are_set_on_the_repaired_text():
              "is_header": False, "text": "40 \u25e6 C", "block_refs": []},
         ],
     }])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     _assert_1a(doc)
     assert [block["text"] for block in doc["blocks"][:2]] == ["100 °C", "Sánchez"]
     assert "| exact | 40 °C |" in doc["blocks"][2]["text"]
@@ -469,15 +469,15 @@ def test_1c_identity_patch_turns_c25_red(monkeypatch):
         _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C then 80 \u25e6 C."),
         _block(block_id="B2", kind="paragraph", text="re\u00adcycle"),
     ])
-    honest = research.build_canonical_document(copy.deepcopy(parsed))
+    honest = document_parse.build_canonical_document(copy.deepcopy(parsed))
     honest_counts = _glyph_counts(honest["canonical_text"])
     assert honest_counts["degree"] > 0
     assert honest_counts["white_bullet"] == 0
     assert honest_counts["soft_hyphen"] == 0
     assert honest_counts["temperatures"] >= 2
 
-    monkeypatch.setattr(research, "_repair_text", lambda text: str(text))
-    broken = research.build_canonical_document(copy.deepcopy(parsed))
+    monkeypatch.setattr(document_parse, "_repair_text", lambda text: str(text))
+    broken = document_parse.build_canonical_document(copy.deepcopy(parsed))
     broken_counts = _glyph_counts(broken["canonical_text"])
     _assert_1a(broken)
     assert broken_counts["white_bullet"] > 0 or broken_counts["soft_hyphen"] > 0
@@ -505,7 +505,7 @@ def test_c22_table_span_is_the_table_block_not_the_whole_document():
              "is_header": False, "text": "99.01", "block_refs": []},
         ],
     }])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     table_blocks = [b for b in doc["blocks"] if b["kind"] == "table"]
     assert len(table_blocks) == 1
     table = doc["tables"][0]
@@ -531,7 +531,7 @@ def test_c23_bbox_confidence_footnote_refs_copied_without_allowlist():
             extra={"parser_extra": "keep-me"},
         ),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     block = doc["blocks"][0]
     assert block["bbox"] == {
         "x0": 1.0, "y0": 2.0, "x1": 3.0, "y1": 4.0, "coordinate_space": "page_points",
@@ -559,7 +559,7 @@ def test_c24_heading_origin_stamped_section_path_not_outward():
             caption_ref="#/pictures/0",
         ),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     heading, body, caption = doc["blocks"]
     assert heading["nearest_preceding_heading"] == ["Methods"]
     assert heading["nearest_preceding_heading_origin"] == "parser_supplied"
@@ -584,7 +584,7 @@ def test_c25_glyphs_and_elsevier_acute_on_fixture():
         _block(block_id="B2", kind="paragraph", text="S \u00b4 anchez"),
         _block(block_id="B3", kind="paragraph", text="re\u00adprecipitation"),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     text = doc["canonical_text"]
     counts = _glyph_counts(text)
     assert counts["degree"] > 0
@@ -602,7 +602,7 @@ def test_c26_a_figure_without_its_picture_is_not_flagged():
         _block(block_id="P1", kind="figure", text="a picture"),
         _block(block_id="C1", kind="caption", text="Fig. 1", caption_ref="#/pictures/0"),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     assert doc["quality_flags"] == []
     assert "figure_artifacts_missing" not in json.dumps(doc)
 
@@ -623,7 +623,7 @@ def test_canonical_writer_keeps_every_key_the_parser_gives():
     unknown = {"parser_extra": "keep-me", "nested": {"rows": [1, 2.5, None]}, "flag": False}
     given = _block(block_id="B1", kind="paragraph", text="plain", section_path=["Methods"], confidence=0.25,
                    footnote_refs=["F1"], caption_ref="#/pictures/0", page=7, extra=unknown)
-    [block] = research.build_canonical_document(_parsed([given]))["blocks"]
+    [block] = document_parse.build_canonical_document(_parsed([given]))["blocks"]
     replaced = {"section_path": "nearest_preceding_heading", _HEADING_FILL: "nearest_preceding_heading_origin"}
     assert {key: block[replaced.get(key, key)] for key in given} == given
     assert set(block) == set(given) - set(replaced) | set(replaced.values()) | {
@@ -635,7 +635,7 @@ def test_picture_and_claim_store_as_other_not_figure():
         _block(block_id="P1", kind="figure", text="a picture caption-like"),
         _block(block_id="C1", kind="claim", text="a claim"),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     kinds = [b["kind"] for b in doc["blocks"]]
     assert kinds == ["other", "other"]
     assert "figure" not in kinds
@@ -644,8 +644,8 @@ def test_picture_and_claim_store_as_other_not_figure():
 def test_canonical_build_refuses_a_block_without_its_heading_stamp():
     block = _block(block_id="B1", kind="paragraph", text="plain")
     del block[_HEADING_FILL]
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.build_canonical_document(_parsed([block]))
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse.build_canonical_document(_parsed([block]))
     assert caught.value.code == "missing_heading_fill_stamp"
 
 
@@ -654,7 +654,7 @@ def test_envelope_schema_and_separators_unowned():
         _block(block_id="B1", kind="paragraph", text="one"),
         _block(block_id="B2", kind="paragraph", text="two"),
     ])
-    doc = research.build_canonical_document(parsed)
+    doc = document_parse.build_canonical_document(parsed)
     assert doc["schema"] == "dissolve.canonical-document.v1"
     assert doc["source_pdf_sha256"] == "ab" * 32
     assert doc["attachments"] == []
@@ -877,18 +877,18 @@ def test_section_comes_from_a_parser_supplied_heading():
     doc = _canonical(SHA_A, [("body text", {"nearest_preceding_heading": ["Results"],
                                              "nearest_preceding_heading_origin": "parser_supplied"})])
     (row,) = corpus.chunk_records(doc, SHA_A)
-    assert row["section"] == research._chunk_header(["Results"]) and row["section_origin"] == "parser_supplied"
+    assert row["section"] == document_parse._chunk_header(["Results"]) and row["section_origin"] == "parser_supplied"
 
 
 def test_build_index_refuses_a_substituted_model(monkeypatch):
     monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: ("other/model", [[1.0] * 384 for _ in texts]))
-    with pytest.raises(research.LiteratureContractError):
+    with pytest.raises(document_parse.LiteratureContractError):
         corpus.build_index([(SHA_A, _paper(SHA_A, "alphaword"))], corpus.BASE_KB)
 
 
 def test_build_index_refuses_misshapen_vectors(monkeypatch):
     monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: (model_name, [[1.0] * 3 for _ in texts]))
-    with pytest.raises(research.LiteratureContractError):
+    with pytest.raises(document_parse.LiteratureContractError):
         corpus.build_index([(SHA_A, _paper(SHA_A, "alphaword"))], corpus.BASE_KB)
 
 
@@ -912,7 +912,7 @@ def _release_shas(release: Path) -> set[str]:
 
 def _canonical_source(tmp_path: Path, sha: str, token: str) -> Path:
     path = tmp_path / f"{token}.v1.json"
-    path.write_text(json.dumps({**_paper(sha, token), "schema": research._CANONICAL_DOCUMENT_SCHEMA}), encoding="utf-8")
+    path.write_text(json.dumps({**_paper(sha, token), "schema": document_parse._CANONICAL_DOCUMENT_SCHEMA}), encoding="utf-8")
     return path
 
 
@@ -979,7 +979,7 @@ def test_ingest_into_the_product_grows_the_working_release(tmp_path, monkeypatch
 
 def test_ingest_refuses_a_pinned_release_and_an_older_recipe(tmp_path, monkeypatch, embeds):
     monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(tmp_path / "pinned" / "manifest.json"))
-    with pytest.raises(research.LiteratureContractError) as pinned:
+    with pytest.raises(document_parse.LiteratureContractError) as pinned:
         research._ingest_inputs([], [], corpus.BASE_KB, 5)
     assert pinned.value.code == "protected_serving_index"
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path / "home"))
@@ -987,7 +987,7 @@ def test_ingest_refuses_a_pinned_release_and_an_older_recipe(tmp_path, monkeypat
         "schema": research._INDEX_SCHEMA, "knowledgebase": "old-lib", "documents": [{"sha256": SHA_C}],
         "chunks": [{"chunk_id": "K1", "sha256": "0" * 64, "text": "legacy"}], "dense": None,
     })
-    with pytest.raises(research.LiteratureContractError) as older:
+    with pytest.raises(document_parse.LiteratureContractError) as older:
         research._ingest_inputs([], [], "old-lib", 5)
     assert older.value.code == "ingest_recipe_mismatch"
 
@@ -1128,7 +1128,7 @@ def test_1b_rebuild_from_saved_parsed_on_all_21():
             "wall_s": row["wall_s"],
             "peak_rss_bytes": row["peak_rss_bytes"],
         }
-        doc = research.build_canonical_document(parsed, parse_metrics=metrics)
+        doc = document_parse.build_canonical_document(parsed, parse_metrics=metrics)
         _assert_1a(doc)
 
 
@@ -1396,7 +1396,7 @@ class _Document:
 
 
 def _bridge(items: list) -> dict:
-    return research._docling_bridge(_Document(items), version="2.121.0")
+    return document_parse._docling_bridge(_Document(items), version="2.121.0")
 
 
 def _acquire(sha: str = "ab" * 32) -> dict:
@@ -1496,7 +1496,7 @@ def test_picture_item_with_text_is_other_not_paragraph():
         orig="solubility curve",
         data=None,
     )
-    parsed = research._normalize_parser_bridge(
+    parsed = document_parse._normalize_parser_bridge(
         _acquire(), _bridge([picture]), parsed_at="2026-08-20T00:00:00+00:00",
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
@@ -1512,7 +1512,7 @@ def test_normalize_keeps_table_kind_not_other():
         page=3,
         cells=[_cell(0, 0, "col"), _cell(1, 0, "42")],
     )
-    parsed = research._normalize_parser_bridge(
+    parsed = document_parse._normalize_parser_bridge(
         _acquire(), _bridge([table]), parsed_at="2026-08-20T00:00:00+00:00",
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
@@ -1564,7 +1564,7 @@ def test_docling_failure_raises_instead_of_returning_pypdf(monkeypatch, tmp_path
     calls = {"pypdf": 0}
 
     def boom(path):
-        raise research.LiteratureContractError(
+        raise document_parse.LiteratureContractError(
             "parser_backend_failed", "forced Docling failure", backend="docling",
         )
 
@@ -1572,11 +1572,11 @@ def test_docling_failure_raises_instead_of_returning_pypdf(monkeypatch, tmp_path
         calls["pypdf"] += 1
         raise AssertionError("pypdf must not run on a Docling experiment parse")
 
-    monkeypatch.setattr(research, "_run_docling", boom)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
+    monkeypatch.setattr(document_parse, "_run_docling", boom)
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
 
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code == "parser_backend_failed"
     assert caught.value.details.get("backend") == "docling"
     assert calls == {"pypdf": 0}
@@ -1589,10 +1589,10 @@ def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path
     def boom(path):
         raise AssertionError("Docling must not run on the named pypdf control arm")
 
-    monkeypatch.setattr(research, "_run_docling", boom)
-    monkeypatch.setattr(research, "_pypdf_bridge", _pypdf_bridge_stub)
+    monkeypatch.setattr(document_parse, "_run_docling", boom)
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", _pypdf_bridge_stub)
 
-    parsed = research.parse_experiment_document(
+    parsed = document_parse.parse_experiment_document(
         _acquire_experiment_parse(pdf), backend="pypdf", parsed_at="2026-08-20T00:00:00+00:00",
     )
     assert parsed["parser_backend"] == "pypdf"
@@ -1604,8 +1604,8 @@ def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path
 def test_unknown_experiment_backend_raises(tmp_path):
     pdf = tmp_path / "probe.pdf"
     pdf.write_bytes(b"%PDF-1.4")
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="deepdoc")
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="deepdoc")
     assert caught.value.code == "unknown_experiment_backend"
 
 
@@ -1637,8 +1637,8 @@ def test_docling_payload_with_fallback_reason_is_a_lie():
             "packed_path": "/tmp/bridge-probe.pdf",
         }],
     }
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research._normalize_parser_bridge(acquisition, payload, parsed_at="2026-08-20T00:00:00+00:00")
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse._normalize_parser_bridge(acquisition, payload, parsed_at="2026-08-20T00:00:00+00:00")
     assert caught.value.code == "parser_identity_lie"
 
 
@@ -1681,10 +1681,10 @@ def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, tmp_path):
 
 
     monkeypatch.setattr(research.importlib, "import_module", fake_import)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
 
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code == "parser_backend_failed"
     assert caught.value.details.get("backend") == "docling"
     assert calls == {"pypdf": 0}
@@ -1713,11 +1713,11 @@ def test_docling_parse_refuses_a_non_docling_bridge(monkeypatch, tmp_path):
         raise AssertionError("pypdf bridge must not be the Docling fallback")
 
 
-    monkeypatch.setattr(research, "_run_docling", lie)
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
+    monkeypatch.setattr(document_parse, "_run_docling", lie)
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
 
-    with pytest.raises(research.LiteratureContractError) as caught:
-        research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert caught.value.code in {"parser_identity_lie", "undisclosed_parser_fallback"}
     assert calls["pypdf"] == 0
 
@@ -1732,10 +1732,10 @@ def test_docling_parse_keeps_a_named_docling_success(monkeypatch, tmp_path):
         raise AssertionError("pypdf must not run on a Docling success")
 
 
-    monkeypatch.setattr(research, "_run_docling", lambda _path: _docling_bridge())
-    monkeypatch.setattr(research, "_pypdf_bridge", count_pypdf)
+    monkeypatch.setattr(document_parse, "_run_docling", lambda _path: _docling_bridge())
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
 
-    parsed = research.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+    parsed = document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
     assert parsed["parser_backend"] == "docling"
     assert parsed["fallback_reason"] is None
     assert parsed["blocks"][0]["text"] == "docling prose"
@@ -3322,7 +3322,7 @@ def _two_chunk_canonical() -> dict:
     """Two blocks that T5 cannot pack into one chunk."""
     text = PASSAGE_A + "\n\n" + PASSAGE_B
     return {
-        "schema": research._CANONICAL_DOCUMENT_SCHEMA,
+        "schema": document_parse._CANONICAL_DOCUMENT_SCHEMA,
         "source_pdf_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "canonical_text": text,
         "blocks": [
@@ -3632,7 +3632,7 @@ def _assert_public_failure(parsed: dict, query: str, paths: list[Path]) -> None:
 
 
 def _assert_helper_refusal(knowledgebase: str, query: str, paths: list[Path]) -> None:
-    with pytest.raises(research.LiteratureContractError) as caught:
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
         research._load_index(knowledgebase)
     message = str(caught.value)
     _assert_no_leak(message, query, paths)
@@ -3785,7 +3785,7 @@ def _chunk_ids_profile_routing(index: dict) -> list[str]:
 
 
 def _assert_helper_refusal_profile_routing(knowledgebase: str, query: str, paths: list[Path]) -> None:
-    with pytest.raises(research.LiteratureContractError) as caught:
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
         research._load_index(knowledgebase)
     _assert_no_leak(str(caught.value), query, paths)
 
@@ -3793,7 +3793,7 @@ def _assert_helper_refusal_profile_routing(knowledgebase: str, query: str, paths
 def _assert_union_refusal(left: dict, right: dict) -> None:
     original_left = json.dumps(left, sort_keys=True)
     original_right = json.dumps(right, sort_keys=True)
-    with pytest.raises(research.LiteratureContractError) as caught:
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
         research._union_product_and_sidecar(left, right)
     assert caught.value.code == "dense_union_incompatible"
     assert json.dumps(left, sort_keys=True) == original_left
@@ -4092,7 +4092,7 @@ class TestProfileRouting:
         tracked = [bge["index_path"], selected_alias]
         before = _snapshot(tracked)
         monkeypatch.setattr(research, "_index_path", lambda knowledgebase: selected_alias)
-        with pytest.raises(research.LiteratureContractError) as selected:
+        with pytest.raises(document_parse.LiteratureContractError) as selected:
             research._save_index(payload)
         assert selected.value.code == "protected_serving_index"
         assert _snapshot(tracked) == before
@@ -4161,7 +4161,7 @@ class TestProfileRouting:
         monkeypatch.setattr(Path, "read_bytes", fake_read)
         try:
             loaded = research._load_index(PRODUCT_KB)
-        except research.LiteratureContractError:
+        except document_parse.LiteratureContractError:
             return
         assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert INDEPENDENT_CHUNK not in _chunk_ids_profile_routing(loaded)
