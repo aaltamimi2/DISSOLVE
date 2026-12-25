@@ -13,7 +13,7 @@ import textwrap
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -7436,3 +7436,24 @@ def test_optional_arguments_admit_null_and_null_means_not_given():
     assert objective["enum"][-1] is None
     sent_null = dispatch("calculate", operation="difference", a=[189.0], b=[25.0], a_from=None, labels=None)
     assert sent_null["available"] and sent_null["data"]["result"] == 164.0
+
+
+def test_tool_answers_are_written_as_the_json_library_writes_them():
+    """indented_json returns the text of json.dumps with an indent of 2, after the same normalization."""
+    import enum
+
+    import numpy
+
+    from dissolve.contracts import indented_json, normalize_json
+
+    kind = enum.IntEnum("Kind", ["ONE"])
+    odd = [
+        None, True, 0, 10**30, -0.0, 1e16, 5e-324, 0.1 + 0.2, math.nan, -math.inf, "", 'é"\\\n\x00\x7f\u2028', kind.ONE,
+        numpy.float64(1.5), numpy.float64("nan"), numpy.int64(7), [], {}, (), set(), {3}, (1, [2.5, {}]), [[[]]],
+        {"a": {"b": [1, {"c": math.nan}]}, "é": ()}, {1: "a", "1": "b", None: 1, True: [2]}, MappingProxyType({"x": {2: 3}}),
+    ]
+    for value in [*odd, odd, {"rows": [{"value": item} for item in odd]}]:
+        assert indented_json(value) == json.dumps(normalize_json(value), ensure_ascii=False, indent=2)
+    for value in (object(), [b"x"], {"a": 1j}):
+        with pytest.raises(TypeError, match="Unsupported tool-result value"):
+            indented_json({"kept": 1, "bad": value})
