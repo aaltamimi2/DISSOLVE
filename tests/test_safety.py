@@ -22,7 +22,7 @@ from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
-from dissolve import agent, chem21, pubchem_readers, safety, separation, tea
+from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -335,10 +335,10 @@ def test_planner_chem21_direction_must_fire():
 
 
 def test_green_screen_g_score_default_and_explicit_are_ident():
-    omitted = parse_tool_result(safety.screen_green_solvent_candidates(
+    omitted = parse_tool_result(green_screens.screen_green_solvent_candidates(
         **_GREEN_IDENT_QUERY,
     ))
-    explicit = parse_tool_result(safety.screen_green_solvent_candidates(
+    explicit = parse_tool_result(green_screens.screen_green_solvent_candidates(
         **_GREEN_IDENT_QUERY, metric="g_score",
     ))
     omitted_blob = json.dumps(omitted, sort_keys=True, default=str).encode()
@@ -350,7 +350,7 @@ def test_green_screen_g_score_default_and_explicit_are_ident():
 
 
 def test_green_screen_chem21_metric_stamps_eligible_set():
-    payload = parse_tool_result(safety.screen_green_solvent_candidates(
+    payload = parse_tool_result(green_screens.screen_green_solvent_candidates(
         feed_polymers=["LDPE", "PP"], target_polymer="LDPE", limit=3,
         metric="chem21_safety",
     ))["data"]
@@ -455,10 +455,10 @@ def test_table6_disagrees_with_max_on_127_of_1000():
 
 
 def test_substitution_default_and_g_score_are_ident():
-    omitted = parse_tool_result(safety.screen_route_solvent_substitutions(
+    omitted = parse_tool_result(green_screens.screen_route_solvent_substitutions(
         **_SUBSTITUTION_IDENT_QUERY,
     ))
-    explicit = parse_tool_result(safety.screen_route_solvent_substitutions(
+    explicit = parse_tool_result(green_screens.screen_route_solvent_substitutions(
         **_SUBSTITUTION_IDENT_QUERY, metric="g_score",
     ))
     omitted_blob = json.dumps(omitted, sort_keys=True, default=str).encode()
@@ -626,16 +626,16 @@ def _sha(payload) -> str:
 
 def test_chem21_alias_is_worst_of_three_on_both_screens():
     q = dict(feed_polymers=["LDPE", "PP"], target_polymer="LDPE", limit=3)
-    alias = parse_tool_result(safety.screen_green_solvent_candidates(**q, metric="chem21"))["data"]
-    worst = parse_tool_result(safety.screen_green_solvent_candidates(**q, metric="chem21_worst"))["data"]
+    alias = parse_tool_result(green_screens.screen_green_solvent_candidates(**q, metric="chem21"))["data"]
+    worst = parse_tool_result(green_screens.screen_green_solvent_candidates(**q, metric="chem21_worst"))["data"]
     assert alias["success"] is True and alias["metric"] == "chem21_worst"
     assert _sha(alias) == _sha(worst)
-    saf = parse_tool_result(safety.screen_green_solvent_candidates(**q, metric="chem21_safety"))["data"]
+    saf = parse_tool_result(green_screens.screen_green_solvent_candidates(**q, metric="chem21_safety"))["data"]
     assert _sha(alias) != _sha(saf)          # counter-case: the alias is NOT the Safety sub-score
 
 
 def test_chem21_alias_does_not_touch_the_g_score_default():
-    omitted = parse_tool_result(safety.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))
+    omitted = parse_tool_result(green_screens.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))
     blob = json.dumps(omitted, sort_keys=True, default=str).encode()
     assert hashlib.sha256(blob).hexdigest() == _GREEN_IDENT_SHA256
 
@@ -664,7 +664,7 @@ def test_agent_surface_names_worst_of_three_as_the_default_chem21_metric():
 
 
 def test_unknown_metric_still_refuses():
-    out = parse_tool_result(safety.screen_green_solvent_candidates(
+    out = parse_tool_result(green_screens.screen_green_solvent_candidates(
         feed_polymers=["LDPE", "PP"], target_polymer="LDPE", limit=3, metric="chem21_mean"))["data"]
     assert out["success"] is False and out["error_code"] == "invalid_metric"
 
@@ -1706,21 +1706,21 @@ def test_the_green_screen_serves_one_polymer():
     """"Suggest greener substitutes for DMF when dissolving EVOH" is a one-polymer question. The green screen refused
     it (it needed two feed polymers), and the agent rebuilt the answer from 13 other calls (2026-09-24). One polymer
     now ranks the greener solvents that dissolve it; there is nothing to keep undissolved, so no selectivity."""
-    one = json.loads(safety.screen_green_solvent_candidates(feed_polymers=["EVOH"], target_polymer="EVOH", limit=5))["data"]
+    one = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH"], target_polymer="EVOH", limit=5))["data"]
     assert one["success"] is True and one["other_polymers"] == []
     rows = one.get("candidates") or one.get("ranked_candidates") or one.get("rows")
     assert rows and all(row["selectivity_pct"] is None and row["target_solubility_pct"] >= 5.0 for row in rows)
     assert [row["g_score"] for row in rows] == sorted((row["g_score"] for row in rows), reverse=True)
     assert "higher solubility of the polymer" in one["ranking_basis"]
     assert not any("selectivity references" in warning for warning in one["warnings"])
-    two = json.loads(safety.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"], target_polymer="EVOH", limit=3))["data"]
+    two = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"], target_polymer="EVOH", limit=3))["data"]
     rows = two.get("candidates") or two.get("ranked_candidates") or two.get("rows")
     assert rows and all(row["selectivity_pct"] >= 5.0 for row in rows)
-    empty = json.loads(safety.screen_green_solvent_candidates(feed_polymers=[], target_polymer="EVOH"))["data"]
+    empty = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=[], target_polymer="EVOH"))["data"]
     assert empty["error_code"] == "invalid_feed"
-    implied = json.loads(safety.screen_green_solvent_candidates(feed_polymers=["EVOH"], limit=5))["data"]
+    implied = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH"], limit=5))["data"]
     assert implied["success"] is True and implied["target_polymer"] == "EVOH"  # one polymer is its own target
-    several = json.loads(safety.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"]))["data"]
+    several = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"]))["data"]
     assert several["error_code"] == "invalid_input" and "target_polymer" in several["error"]
 
 
@@ -1767,7 +1767,7 @@ def test_the_screen_and_the_card_score_the_same_grid_solvents():
     assert counts["screen"] == counts["card"] == expected
     h2s = safety.build_safety_profile("H2S", include_pubchem=False)["gscore"]
     assert h2s["name"] == "Hydrogen Sulfide" and h2s["g_score"] == pytest.approx(5.045, abs=5e-4)
-    screen = json.loads(safety.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))["data"]
+    screen = json.loads(green_screens.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))["data"]
     assert screen["excluded_missing_g_score_count"] == 14
 
 
@@ -2024,12 +2024,12 @@ def test_a_route_ranking_s_steps_can_be_passed_to_the_substitution_screen_unchan
     steps = separation.route_step_summary(route)["route_steps"]
     assert steps[0]["dissolves"] == "PS" and "dissolved_polymer" not in steps[0]
     query = dict(feed_polymers=["PS", "HDPE", "PET"], temperature_max_c=120, metric="chem21", include_pubchem=False)
-    passed_on = parse_tool_result(safety.screen_route_solvent_substitutions(route_steps=steps, **query))
-    named = parse_tool_result(safety.screen_route_solvent_substitutions(route_steps=route["steps"], **query))
+    passed_on = parse_tool_result(green_screens.screen_route_solvent_substitutions(route_steps=steps, **query))
+    named = parse_tool_result(green_screens.screen_route_solvent_substitutions(route_steps=route["steps"], **query))
     assert passed_on["data"]["success"] is True
     assert passed_on["data"]["recommended_route"] == named["data"]["recommended_route"]
 
-    bad = parse_tool_result(safety.screen_route_solvent_substitutions(
+    bad = parse_tool_result(green_screens.screen_route_solvent_substitutions(
         route_steps=[{"stage": "PS", "solvent": "2,3-Dihydropyran", "temperature_c": 85.0}], **query))
     assert bad["data"]["error_code"] == "invalid_route_step"
     assert "dissolved_polymer" in bad["data"]["error"] and "missing" in bad["data"]["error"]
@@ -2043,11 +2043,11 @@ def test_a_substitution_keeps_the_planner_s_retained_polymer_limit():
              {"dissolved_polymer": "HDPE", "solvent": "Octane", "temperature_c": 120.0}]
     query = dict(feed_polymers=["PS", "HDPE", "PET"], route_steps=steps, temperature_max_c=120, include_pubchem=False)
     for metric in ("chem21", "g_score"):
-        data = parse_tool_result(safety.screen_route_solvent_substitutions(metric=metric, **query))["data"]
+        data = parse_tool_result(green_screens.screen_route_solvent_substitutions(metric=metric, **query))["data"]
         assert data["max_retained_pct"] == 3.0
         assert data["candidate_substitutions"]
         assert all(c["max_off_target_solubility_pct"] <= 3.0 for c in data["candidate_substitutions"])
-        loose = parse_tool_result(safety.screen_route_solvent_substitutions(metric=metric, max_retained_pct=None, **query))["data"]
+        loose = parse_tool_result(green_screens.screen_route_solvent_substitutions(metric=metric, max_retained_pct=None, **query))["data"]
         assert any(c["max_off_target_solubility_pct"] > 3.0 for c in loose["candidate_substitutions"])
-    bad = parse_tool_result(safety.screen_route_solvent_substitutions(max_retained_pct=-1, **query))["data"]
+    bad = parse_tool_result(green_screens.screen_route_solvent_substitutions(max_retained_pct=-1, **query))["data"]
     assert bad["error_code"] == "invalid_max_retained_pct"
