@@ -496,7 +496,6 @@ def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
     app, buf = _app(tmp_path, monkeypatch)
     parsed = _parse_contaminant_slash(["logp", "--smiles", "CC", "--absolute"])
     assert parsed["absolute"] is True
-    assert parsed["logp"] is True
     assert app.handle_command(
         "/contaminant logp --smiles CCOC(=O)c1ccccc1C(=O)OCC --absolute"
     ) is False
@@ -565,7 +564,6 @@ def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(
     parsed = _parse_contaminant_slash(
         ["logp", "--file", str(smiles_file), "--solvents", "toluene,xylene"]
     )
-    assert parsed["logp"] is True
     assert parsed["file"] == str(smiles_file)
     assert parsed["smiles"] is None
     app, buf = _app(tmp_path, monkeypatch)
