@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, wraps
 from importlib.resources import files
+from itertools import repeat
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, NamedTuple, Optional, Sequence
 
@@ -2105,66 +2106,68 @@ class _DirectionGrid:
         # A solvent's best temperature is one that meets the screen's rule if any does: under a retained limit
         # the widest gap can be at a temperature where a retained polymer dissolves past it.
         self.best_column = _first_best_column(allowed, meets_limits, self.scores, target_values).tolist()
-        self.best = {
-            index: self.row(index, self.best_column[index]) for index in np.flatnonzero(allowed.any(axis=1)).tolist()
-        }
+        solvents_left = np.flatnonzero(allowed.any(axis=1)).tolist()
+        self.best = dict(zip(solvents_left, self.rows(solvents_left, [self.best_column[i] for i in solvents_left])))
 
-    def row(self, index: int, column: int) -> dict[str, Any]:
-        """The published row of one solvent at one temperature."""
-        solvent, temperature = self.solvents[index], self.temperatures[column]
-        target_value, score = float(self.target_values[index, column]), float(self.scores[index, column])
-        off_targets = {
-            polymer: float(values[index, column]) for polymer, values in zip(self.others, self.off_target_values)
-        }
-        absolute, max_retained_pct = self.absolute, self.max_retained_pct
-        by_gap = self.ranking_mode == "separation_gap"
-        boiling_point = get_boiling_point(solvent)
-        highest = max(off_targets.values(), default=0.0)
-        if by_gap:
-            limiting = min(off_targets, key=lambda polymer: (abs(target_value - off_targets[polymer]), polymer))
-        else:
-            limiting = max(off_targets, key=off_targets.get) if off_targets else None
-        candidate = {
-            "solvent": canonical_solvent_name(solvent),
-            "temperature_c": temperature,
-            "ranking_score": score,
-            "selectivity_pct": None if absolute else score,
-            "target_solubility_pct": target_value,
-            "max_off_target_solubility_pct": None if absolute else highest,
-            "limiting_off_target_polymer": limiting,
-            "off_target_solubilities_pct": off_targets,
-            "boiling_point_c": boiling_point,
-            "boiling_point_margin_c": None if boiling_point is None else boiling_point - temperature,
-            "atmospheric_feasible": None if boiling_point is None else temperature < boiling_point,
-            "meets_selectivity_threshold": None if absolute else score >= 5.0,
-            "meets_solubility_threshold": target_value >= self.solubility_threshold_pct,
-            "is_clipped": target_value >= 100.0,
-            "clip_limit_wt_percent": 100.0,
-            # Whether every retained polymer stays at or below the intact limit (the requested one, else the
-            # engine's 1 wt%); with max_retained_pct it is the qualifying test together with the target level.
-            "retained_intact": (
-                None if not off_targets
-                else highest <= (_INTACT_LIMIT_PCT if max_retained_pct is None else max_retained_pct)
-            ),
-            **get_solvent_hazard_framing(solvent),
-        }
-        if max_retained_pct is not None and self.ranking_mode == "target_dissolution" and off_targets:
-            candidate["meets_intact_limits"] = candidate["meets_solubility_threshold"] and candidate["retained_intact"]
-        if by_gap:
-            deltas = [target_value - value for value in off_targets.values()]
-            candidate.update({
-                "minimum_target_off_target_gap_pct": score,
-                "signed_target_minus_limiting_off_target_pct": target_value - off_targets[limiting],
-                "closest_off_target_solubility_pct": off_targets[limiting],
-                "target_solubility_direction": (
-                    "target_lower_than_all_off_targets" if all(delta < 0 for delta in deltas)
-                    else "target_higher_than_all_off_targets" if all(delta > 0 for delta in deltas)
-                    else "mixed"
-                ),
-            })
-        if not absolute and solvent.casefold() != candidate["solvent"].casefold():
-            candidate["source_solvent"] = solvent
-        return candidate
+    def rows(self, indices: list[int], columns: list[int]) -> list[dict[str, Any]]:
+        """The published rows of these solvents, each at the temperature in its own column."""
+        others, absolute, by_gap = self.others, self.absolute, self.ranking_mode == "separation_gap"
+        # With max_retained_pct, whether the retained polymers stay intact is part of the qualifying test.
+        limited = self.max_retained_pct is not None and self.ranking_mode == "target_dissolution" and others
+        intact_limit = _INTACT_LIMIT_PCT if self.max_retained_pct is None else self.max_retained_pct
+        off_target_rows = (
+            zip(*(values[indices, columns].tolist() for values in self.off_target_values)) if others else repeat(())
+        )
+        rows = []
+        for index, column, target_value, score, off_target_row in zip(
+            indices, columns, self.target_values[indices, columns].tolist(), self.scores[indices, columns].tolist(),
+            off_target_rows,
+        ):
+            solvent, temperature = self.solvents[index], self.temperatures[column]
+            name, boiling_point = canonical_solvent_name(solvent), get_boiling_point(solvent)
+            off_targets = dict(zip(others, off_target_row))
+            highest = max(off_target_row, default=0.0)
+            if by_gap:
+                limiting = min(others, key=lambda polymer: (abs(target_value - off_targets[polymer]), polymer))
+            else:
+                limiting = max(others, key=off_targets.get) if others else None
+            row = {
+                "solvent": name,
+                "temperature_c": temperature,
+                "ranking_score": score,
+                "selectivity_pct": None if absolute else score,
+                "target_solubility_pct": target_value,
+                "max_off_target_solubility_pct": None if absolute else highest,
+                "limiting_off_target_polymer": limiting,
+                "off_target_solubilities_pct": off_targets,
+                "boiling_point_c": boiling_point,
+                "boiling_point_margin_c": None if boiling_point is None else boiling_point - temperature,
+                "atmospheric_feasible": None if boiling_point is None else temperature < boiling_point,
+                "meets_selectivity_threshold": None if absolute else score >= 5.0,
+                "meets_solubility_threshold": target_value >= self.solubility_threshold_pct,
+                "is_clipped": target_value >= 100.0,
+                "clip_limit_wt_percent": 100.0,
+                "retained_intact": highest <= intact_limit if others else None,
+                **get_solvent_hazard_framing(solvent),
+            }
+            if limited:
+                row["meets_intact_limits"] = row["meets_solubility_threshold"] and row["retained_intact"]
+            if by_gap:
+                deltas = [target_value - value for value in off_target_row]
+                row.update({
+                    "minimum_target_off_target_gap_pct": score,
+                    "signed_target_minus_limiting_off_target_pct": target_value - off_targets[limiting],
+                    "closest_off_target_solubility_pct": off_targets[limiting],
+                    "target_solubility_direction": (
+                        "target_lower_than_all_off_targets" if all(delta < 0 for delta in deltas)
+                        else "target_higher_than_all_off_targets" if all(delta > 0 for delta in deltas)
+                        else "mixed"
+                    ),
+                })
+            if not absolute and solvent.casefold() != name.casefold():
+                row["source_solvent"] = solvent
+            rows.append(row)
+        return rows
 
     def best_rows(self) -> list[dict[str, Any]]:
         """Each allowed solvent at its best temperature."""
@@ -2172,10 +2175,10 @@ class _DirectionGrid:
 
     def rows_at(self, column: int) -> list[dict[str, Any]]:
         """Every allowed solvent's row at one temperature; a solvent whose best temperature it is keeps its best row."""
-        return [
-            self.best[index] if self.best_column[index] == column else self.row(index, column)
-            for index in self.allowed[:, column].nonzero()[0].tolist()
-        ]
+        indices = self.allowed[:, column].nonzero()[0].tolist()
+        elsewhere = [index for index in indices if self.best_column[index] != column]
+        rows = self.best | dict(zip(elsewhere, self.rows(elsewhere, [column] * len(elsewhere))))
+        return [rows[index] for index in indices]
 
     def counts_by_temperature(self) -> tuple[list[int], list[int]]:
         """How many allowed solvents reach the threshold at each temperature, and how many the 100 wt% ceiling."""
