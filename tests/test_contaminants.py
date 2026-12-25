@@ -2977,6 +2977,23 @@ def test_p4c_identity_changed_refuses_delta(tmp_path, obabel):
             assert row.get("delta_logd") is None
 
 
+@pytest.mark.parametrize("kind", ["solute", "solvent"])
+@pytest.mark.parametrize("error, error_code", [
+    (cl.CosmoIdentityError("another molecule"), "identity_changed"),
+    (cl.CosmoDependencyError("no ORCA"), "orca_unavailable"),
+    (RuntimeError("ORCA stopped"), "{}_dft_failed"),
+])
+def test_a_failed_job_never_reads_as_successful(tmp_path, kind, error, error_code):
+    pytest.importorskip("rdkit")
+    options = dict(jobs_dir=tmp_path / "jobs", artifacts_dir=tmp_path / "orca", background=False,
+                   runner=lambda ctx: (_ for _ in ()).throw(error))
+    record = cl.submit_solute_dft_job("CCO", **options) if kind == "solute" else cl.submit_solvent_dft_job(
+        "1-octanol", **options)
+    for seen in (record, cl.solute_dft_job_status(record["handle"], jobs_dir=tmp_path / "jobs")):
+        assert (seen["status"], seen["success"]) == ("failed", False)
+        assert seen["error_code"] == error_code.format(kind)
+
+
 def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path, monkeypatch):
     slots = tmp_path / "slots"
     waiting = threading.Event()

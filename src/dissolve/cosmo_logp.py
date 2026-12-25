@@ -1533,9 +1533,7 @@ def _run_dft_worker(
     produced: dict[str, Any] | None = None
 
     def failed(error_code: str, error: str) -> None:
-        record.update(status="failed", error_code=error_code, error=error, result=None)
-        if species == "solvent":  # a failed solute job still reads success: true
-            record["success"] = False
+        record.update(status="failed", success=False, error_code=error_code, error=error, result=None)
 
     try:
         with acquire_dft_slot(jobs_dir=jobs_dir):
