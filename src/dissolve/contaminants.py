@@ -367,18 +367,8 @@ def _expand(
 
 
 def _solvent_names(contaminants: Sequence[str]) -> list[str]:
-    keys = [_key(item) for item in contaminants]
-    if not keys:
-        return []
-    placeholders = ",".join("?" for _ in keys)
-    rows = _connection().execute(
-        f"""SELECT DISTINCT solvent_key FROM (
-            SELECT solvent_key FROM miscibility WHERE contaminant_key IN ({placeholders})
-            UNION SELECT solvent_key FROM logd WHERE contaminant_key IN ({placeholders})
-        ) ORDER BY solvent_key""",
-        [*keys, *keys],
-    ).fetchall()
-    return [str(row[0]) for row in rows]
+    by_contaminant = _workbook().solvent_keys
+    return sorted(set().union(*(by_contaminant.get(_key(item), ()) for item in contaminants)))
 
 
 @lru_cache(maxsize=1)
@@ -404,6 +394,7 @@ class _Workbook:
     logd: dict[str, dict[str, tuple[int, Optional[float]]]]
     miscibility: dict[str, dict[str, list[tuple[int, tuple]]]]
     t_higher_c: dict[str, float]
+    solvent_keys: dict[str, set[str]]  # by contaminant
     solvent_labels: frozenset[str]
 
 
@@ -412,10 +403,12 @@ def _load_workbook(connection: duckdb.DuckDBPyConnection) -> _Workbook:
     logd: dict[str, dict[str, tuple[int, Optional[float]]]] = {}
     miscibility: dict[str, dict[str, list[tuple[int, tuple]]]] = {}
     t_higher_c: dict[str, float] = {}
+    solvent_keys: dict[str, set[str]] = {}
     solvents: set[str] = set()
     for position, (contaminant, *names, value) in enumerate(connection.execute(
         f"SELECT contaminant_key, {labels}, logd FROM logd ORDER BY rowid"
     ).fetchall()):
+        solvent_keys.setdefault(contaminant, set()).add(names[0])
         for label in set(names):
             solvents.add(label)
             logd.setdefault(contaminant, {}).setdefault(label, (position, value))
@@ -423,13 +416,14 @@ def _load_workbook(connection: duckdb.DuckDBPyConnection) -> _Workbook:
         f"""SELECT contaminant_key, {labels}, temperature_regime, temperature_c, boiling_point_c, t_higher_c, miscible
             FROM miscibility ORDER BY rowid"""
     ).fetchall()):
+        solvent_keys.setdefault(contaminant, set()).add(names[0])
         for label in set(names):
             solvents.add(label)
             miscibility.setdefault(contaminant, {}).setdefault(label, []).append(
                 (position, (regime, temperature, boiling, higher, miscible)))
             if higher is not None:
                 t_higher_c[label] = max(higher, t_higher_c.get(label, higher))
-    return _Workbook(logd, miscibility, t_higher_c, frozenset(solvents - {None}))
+    return _Workbook(logd, miscibility, t_higher_c, solvent_keys, frozenset(solvents - {None}))
 
 
 def _workbook() -> _Workbook:

@@ -253,7 +253,7 @@ def _reviewed_gscore(solvent_key: str) -> dict[str, Any]:
     source_row, basis = reviewed
     row = _connection().execute(
         "SELECT name, cas_number, g_score, uncertainty, data_quality, smiles "
-        "FROM green_solvent WHERE source_row=?", [source_row],
+        f"FROM green_solvent WHERE source_row={source_row:d}"  # not a bound value: see _snapshot_pubchem
     ).fetchone()
     return ({
         "name": row[0], "cas_number": row[1], "g_score": row[2],
@@ -866,9 +866,8 @@ def _load_snapshot() -> dict[str, Any]:
 def _snapshot_pubchem(cid: int) -> dict[str, Any]:
     loaded = _load_snapshot()
     connection = loaded["connection"]
-    row = connection.execute(
-        "SELECT * FROM pubchem_safety WHERE cid = ?", [cid]
-    ).fetchone()
+    # The first query with a bound value makes DuckDB import pandas (0.2 s), so the number is written into the query.
+    row = connection.execute(f"SELECT * FROM pubchem_safety WHERE cid = {cid:d}").fetchone()
     if row is None:
         raise SafetySnapshotRefuse(
             "safety_snapshot_miss",
@@ -877,8 +876,7 @@ def _snapshot_pubchem(cid: int) -> dict[str, Any]:
         )
     record = dict(zip(loaded["columns"], row))
     heading_rows = connection.execute(
-        "SELECT heading, ok, failure_class FROM pubchem_heading_raw WHERE cid = ?",
-        [cid],
+        f"SELECT heading, ok, failure_class FROM pubchem_heading_raw WHERE cid = {cid:d}"
     ).fetchall()
     by_heading = {str(name): (bool(ok), failure) for name, ok, failure in heading_rows}
     failed = [
