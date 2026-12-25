@@ -1101,27 +1101,6 @@ def _tied_lowest(ordered: Sequence[dict[str, Any]], field: str) -> list[str] | N
     return tied if len(tied) > 1 else None
 
 
-def _strip_served_msp(data: dict[str, Any]) -> None:
-    """A thin basis must not leave the building with an MSP."""
-    data.pop("lowest_msp_scenario", None)
-    data.pop("lowest_gwp_scenario", None)
-    data.pop("lowest_msp_tied_scenarios", None)
-    data.pop("lowest_gwp_tied_scenarios", None)
-    rows = data.get("comparison_rows")
-    if isinstance(rows, list):
-        for row in rows:
-            if isinstance(row, dict):
-                row.pop("msp_usd_per_kg", None)
-                row.pop("gwp_kg_co2e_per_kg", None)
-    if data.get("success") is True:
-        data["success"] = False
-        data["error_code"] = "incomplete_process_basis"
-        data["error"] = (
-            "MSP was not served; the payload did not name every field "
-            "on the evaluate basis."
-        )
-
-
 _STANDING_PREVIEW_SETPOINTS = (
     "dissolution_temperature_c",
     "precipitation_temperature_c",
@@ -6307,7 +6286,7 @@ def _stamp_evaluate_silent_defaults(
     energy_case: str = "C1",
     field_origin_by_scenario: Optional[Mapping[str, list[str]]] = None,
 ) -> str:
-    """T2 defaults plus T3 basis quote. A thin origin cannot keep an MSP."""
+    """Name the plant fields an answer rests on, where each value came from, and which were silently defaulted."""
     envelope = json.loads(raw)
     data = envelope.get("data")
     if not isinstance(data, dict):
@@ -6316,23 +6295,14 @@ def _stamp_evaluate_silent_defaults(
         data["field_origin_by_scenario"] = {
             name: list(tokens) for name, tokens in field_origin_by_scenario.items()
         }
-    basis = list(evaluate_process_basis_names(energy_case=energy_case))
-    origin = _complete_evaluate_basis_origin(
+    if silently_defaulted:
+        data["silently_defaulted"] = dict(silently_defaulted)
+    data["field_origin"] = _complete_evaluate_basis_origin(
         field_origin,
         energy_case=energy_case,
         inherited=_first_row_field_origin(data),
     )
-    if silently_defaulted and "silently_defaulted" not in data:
-        data["silently_defaulted"] = copy.deepcopy(dict(silently_defaulted))
-    if "field_origin" in data and isinstance(data["field_origin"], dict):
-        for name, token in origin.items():
-            data["field_origin"].setdefault(name, token)
-        origin = dict(data["field_origin"])
-    else:
-        data["field_origin"] = dict(origin)
-    data["process_basis"] = basis
-    if not all(name in origin for name in basis):
-        _strip_served_msp(data)
+    data["process_basis"] = list(evaluate_process_basis_names(energy_case=energy_case))
     return json.dumps(
         envelope, ensure_ascii=False, indent=2, allow_nan=False,
     )

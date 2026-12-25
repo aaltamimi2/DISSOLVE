@@ -8244,6 +8244,28 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
     assert stamped["field_origin_by_scenario"]["solvent_loss_pct"] == ["default", "supplied"]
 
 
+@pytest.mark.parametrize("energy_case", ["C1", "C2"])
+def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(monkeypatch, energy_case):
+    record = _record_with_energy(energy_case)
+    _forbid_live(monkeypatch)
+    session = new_session()
+    with bind_tool_session(session):
+        sent = _data(tea.evaluate_process(mode="evaluate", process_config=_public_from_record(record)))
+        handle = store_handle(session, tool="evaluate_process", source_basis="tea_cache_exact", data=sent)
+        shortlist = _shortlist(_item_from_record(record))
+        answers = [
+            sent,
+            _data(tea.evaluate_process(mode="evaluate", handle=handle)),
+            _data(tea.evaluate_process(mode="evaluate", handle=handle, screening_shortlist=shortlist)),
+            _data(tea.evaluate_process(
+                mode="evaluate", screening_shortlist=shortlist, held_process_basis=_held_from_record(record),
+            )),
+        ]
+    for payload in answers:
+        assert payload["success"] is True and payload["lowest_msp_scenario"]
+        assert set(payload["process_basis"]) <= set(payload["field_origin"])
+
+
 def test_a_stage_with_part_of_its_chem21_scores_is_looked_up():
     """B03-R7: a stage carrying only a safety score was left unresolved and ranked last."""
     looked_up = tea._stage_chem21_worst({"solvent": "toluene"})
