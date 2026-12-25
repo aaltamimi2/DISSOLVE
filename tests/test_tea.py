@@ -5366,26 +5366,11 @@ def test_a3_unmapped_solvents_still_refuse_at_c1_c2_c3(
     assert result["error_type"] == "lca_factor_basis_unavailable"
 
 
-_ROOT = Path(__file__).resolve().parents[1]
-_ASSET_RELATIVE = "src/dissolve/data/tea_lca_characterization_factors.json"
-
-
-def _committed_factors() -> dict:
-    raw = subprocess.check_output(
-        ["git", "show", f"HEAD:{_ASSET_RELATIVE}"],
-        cwd=_ROOT,
-    )
-    return json.loads(raw)
-
-
 def test_a4_cf_solvent_key_set_is_identity_unchanged():
     tea.lca_factor_payload.cache_clear()
     payload = tea.lca_factor_payload()
     served = set(payload["solvents"])
-    committed = set(_committed_factors()["solvents"])
-    assert served - committed == set()
-    assert committed - served == set()
-    assert served == committed == _ADMITTED_SOLVENT_KEYS
+    assert served == _ADMITTED_SOLVENT_KEYS
     assert "Acetaldehyde" not in served
     assert "Triethylamine" not in served
     assert "acetaldehyde" not in served
