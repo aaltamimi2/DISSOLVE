@@ -387,11 +387,9 @@ def hsp_family_for_polymer_query(name: str) -> Optional[str]:
     return str(family) if family else None
 
 
-def expand_polymer_identity(
-    name: str, known: Optional[set[str]] = None,
-) -> tuple[str, ...]:
+def expand_polymer_identity(name: str) -> tuple[str, ...]:
     """Return every stored-grid identity represented by a feed label."""
-    candidates = known or _available_polymers()
+    candidates = _available_polymers()
     identity = resolve_polymer_identity(name)
     if identity is None:
         return ()
@@ -400,12 +398,12 @@ def expand_polymer_identity(
     return tuple(item for item in members if item in candidates)
 
 
-def resolve_polymer(name: str, known: Optional[set[str]] = None) -> Optional[str]:
-    candidates = known or _available_polymers()
+def resolve_polymer(name: str) -> Optional[str]:
+    candidates = _available_polymers()
     identity = resolve_polymer_identity(name)
     if identity in candidates:
         return identity
-    expanded = expand_polymer_identity(name, candidates)
+    expanded = expand_polymer_identity(name)
     if len(expanded) == 1:
         return expanded[0]
     default = POLYMER_IDENTITIES.get(identity or "", {}).get("point_default")
@@ -439,8 +437,9 @@ def _property_name_labels() -> dict[str, str]:
     return {label: key for label, key in found.items() if key}
 
 
-def _resolve_solvent_atom(name: str, candidates: set[str]) -> Optional[str]:
+def _resolve_solvent_atom(name: str) -> Optional[str]:
     """Resolve one exact solvent identity or registered alias without guessing."""
+    candidates = _available_solvents()
     normalized = str(name).strip().lower()
     if normalized in _ambiguous_property_identity_labels():
         return None
@@ -475,20 +474,28 @@ def _resolve_solvent_atom(name: str, candidates: set[str]) -> Optional[str]:
     return resolved
 
 
-def resolve_solvent(name: str, known: Optional[set[str]] = None) -> Optional[str]:
-    candidates = known or _available_solvents()
-    direct = _resolve_solvent_atom(name, candidates)
+# The cached solvent lookups depend on the name alone, never on the session or its solvent scope. The catalog's own
+# keys and labels fit several times over; other names push the oldest entries out.
+_SOLVENT_NAME_CACHE = 16_384
+
+
+@lru_cache(maxsize=_SOLVENT_NAME_CACHE)
+def _resolve_solvent_label(label: str) -> Optional[str]:
+    direct = _resolve_solvent_atom(label)
     if direct is not None:
         return direct
-    return _resolve_registered_composite_identity(
-        name, lambda label: _resolve_solvent_atom(label, candidates),
-    )
+    return _resolve_registered_composite_identity(label, _resolve_solvent_atom)
+
+
+def resolve_solvent(name: str) -> Optional[str]:
+    return _resolve_solvent_label(str(name))
 
 
 def resolve_names(polymer: str, solvent: str) -> tuple[Optional[str], Optional[str]]:
     return resolve_polymer(polymer), resolve_solvent(solvent)
 
 
+@lru_cache(maxsize=_SOLVENT_NAME_CACHE)
 def canonical_solvent_name(name: str) -> str:
     """Return the user-facing property-database name for a grid solvent."""
     resolved = resolve_solvent(name) or name.strip().lower()
@@ -894,6 +901,13 @@ def get_solvent_admission_record(solvent: str) -> dict[str, object]:
     return dict(_solvent_admission_rows().get(resolved, {}))
 
 
+@lru_cache(maxsize=_SOLVENT_NAME_CACHE)
+def _ghs_signal_word(solvent: str) -> str:
+    resolved = resolve_solvent(solvent) or solvent.strip().lower()
+    row = _solvent_admission_rows().get(resolved, {})
+    return str(row.get("ghs_signal_word") or "").strip() or "unknown"
+
+
 def get_solvent_hazard_framing(solvent: str) -> dict[str, object]:
     """Return a total GHS decision for a thermodynamic candidate.
 
@@ -901,11 +915,7 @@ def get_solvent_hazard_framing(solvent: str) -> dict[str, object]:
     absent or implicitly safe value.  Danger and unknown both carry an
     explicit framing requirement for downstream prose.
     """
-    resolved = resolve_solvent(solvent) or str(solvent).strip().lower()
-    row = _solvent_admission_rows().get(resolved, {})
-    reported = str(row.get("ghs_signal_word") or "").strip()
-    signal = reported if reported else "unknown"
-    return {"ghs_signal_word": signal}
+    return {"ghs_signal_word": _ghs_signal_word(str(solvent))}
 
 
 @lru_cache(maxsize=1)
@@ -962,6 +972,7 @@ def _property(solvent: str, field: str) -> Optional[float]:
     return None
 
 
+@lru_cache(maxsize=_SOLVENT_NAME_CACHE)
 def get_boiling_point(solvent: str) -> Optional[float]:
     return _property(solvent, "boiling_point_c")
 
