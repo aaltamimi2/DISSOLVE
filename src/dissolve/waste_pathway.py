@@ -9,6 +9,7 @@ of them. See waste_pathway_milp.py for the formulation and waste_pathway_data.py
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
@@ -19,11 +20,9 @@ from .contracts import tool_error, tool_success
 from .figure_support import _open_file, draw_saved, save_snapshot
 
 _SECONDS_PER_LIVE_STAGE = 15  # measured: a full 8,000 t/yr STRAP simulation takes 13 to 25 s
-_PARETO_PAIRS = {
-    "emissions_vs_profit": ("profit", "emissions"),  # (primary, bounded): maximize profit under an emissions limit
-    "circularity_vs_profit": ("profit", "circularity"),
-    "emissions_vs_circularity": ("circularity", "emissions"),
-}
+_FRONT_PAIRS = {name: (x, y) for name, x, y in plotting.PAIRS}  # the two metrics of each front, as its panel shows them
+Fronts = dict[str, list[milp.Candidate]]  # each front's pathways, in the order of its first metric
+Optima = dict[str, dict[str, Any]]  # what milp.optimize says for each objective
 _ASSUMPTIONS = {
     "annualized_capital": "wash total capital investment x capital recovery factor at the plant's own finance rate and term",
     "recovered_mass": "the process model's own recovered share of the target polymer (97% when a result lacks it); "
@@ -119,12 +118,8 @@ def _candidate_row(cand: milp.Candidate) -> dict[str, Any]:
     }
 
 
-_FRONT_PAIRS = {"emissions_vs_profit": ("emissions", "profit"), "circularity_vs_profit": ("circularity", "profit"),
-                "emissions_vs_circularity": ("emissions", "circularity")}
-
-
-def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], selected: milp.Candidate | None,
-                      selected_for: str) -> str | None:
+def _save_figure_data(problem: milp.PathwayProblem, fronts: Fronts, optima: Optima, common: dict[str, Any],
+                      selected: milp.Candidate | None, selected_for: str) -> str | None:
     """Write every candidate pathway and the three exact fronts of this request, for scripts/plot_pareto.py.
 
     The file is the plain result of the request being answered (all candidates, not just the top few), so a user or the
@@ -137,8 +132,6 @@ def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], sele
                 "downstream": c.technology.label, "downstream_key": c.technology.key,
                 "profit_usd_per_yr": c.profit_usd, "emissions_t_co2e_per_yr": c.emissions_t, "circularity_index": c.circularity}
 
-    candidates = problem.candidates
-    optima = {name: milp.optimize(problem, name)["candidate"] for name in milp.OBJECTIVES}
     return save_snapshot("pathways", "latest.json", {
         "schema": "dissolve.waste-pathway-figure-data.v1",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -146,9 +139,9 @@ def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], sele
         "feed": common["feed"], "plant": common["wash_plant"], "basis": common["basis"],
         "downstream_sites": common["downstream_sites_in_words"], "energy_case": common["energy_case"],
         "circularity_upper_bounds": common["circularity_upper_bounds"],
-        "candidates": [point(c) for c in candidates],
-        "fronts": {name: [c.label for c in milp.pareto_front(candidates, *pair)] for name, pair in _FRONT_PAIRS.items()},
-        "optima": {name: (c.label if c else None) for name, c in optima.items()},
+        "candidates": [point(c) for c in problem.candidates],
+        "fronts": {name: [c.label for c in front] for name, front in fronts.items()},
+        "optima": {name: optimum["candidate"].label for name, optimum in optima.items()},
         "selected": selected.label if selected else None,
         "work_summary": common.get("work_summary"),
         "wash_comparison": common.get("wash_comparison"),
@@ -156,20 +149,16 @@ def _save_figure_data(problem: milp.PathwayProblem, common: dict[str, Any], sele
     })
 
 
-def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, pool: list[str], started: float) -> dict[str, Any]:
+def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, fronts: Fronts, pool: list[str],
+                  started: float) -> dict[str, Any]:
     """What the request cost in work, stage by stage: the solvent pool, what each screen let through, the simulations run or
     reused, the routes and candidates built, and the sizes of the three fronts. Counts only; nothing here is a result."""
     washes = table.washes.values()
     live = [wash for wash in washes if wash.engine_mode == "live"]
     shredder = table.shredder or {}
-    routes = {p.pathway.label for p in problem.candidates}
-    by_washes: dict[int, int] = {}
-    for label in routes:
-        count = 0 if label == "no wash" else label.count(" > ") + 1
-        by_washes[count] = by_washes.get(count, 0) + 1
-    by_destination: dict[str, int] = {}
-    for cand in problem.candidates:
-        by_destination[cand.technology.key] = by_destination.get(cand.technology.key, 0) + 1
+    routes = {cand.pathway.label: len(cand.pathway.stages) for cand in problem.candidates}
+    by_washes = Counter(routes.values())
+    by_destination = Counter(cand.technology.key for cand in problem.candidates)
     outside = data_layer.solvents_outside_scope()
     return {
         "solvent_pool": {"scope": thermodynamics.resolve_solvent_scope()[0], "costable_in_scope": len(pool),
@@ -190,7 +179,7 @@ def _work_summary(table: data_layer.StageTable, problem: milp.PathwayProblem, po
                                                     + float(shredder.get("wall_seconds") or 0.0), 1)},
         "routes": {"total": len(routes), "by_number_of_washes": {str(k): v for k, v in sorted(by_washes.items())}},
         "candidates": {"total": len(problem.candidates), "by_destination": dict(sorted(by_destination.items()))},
-        "fronts": {name: len(milp.pareto_front(problem.candidates, *pair)) for name, pair in _FRONT_PAIRS.items()},
+        "fronts": {name: len(front) for name, front in fronts.items()},
         "seconds": round(time.monotonic() - started, 1),
     }
 
@@ -419,6 +408,8 @@ def optimize_waste_pathway(
 
     paths = data_layer.pathways_from_table(table, feed, int(max_washes))
     problem = milp.PathwayProblem.build(paths, technologies, feed, economics, bounds=bounds)
+    fronts = {name: milp.pareto_front(problem.candidates, *pair) for name, pair in _FRONT_PAIRS.items()}
+    optima = {name: milp.optimize(problem, name) for name in milp.OBJECTIVES}
 
     modes = sorted({wash.engine_mode for wash in table.washes.values()})
     basis = _basis(table)
@@ -470,7 +461,7 @@ def optimize_waste_pathway(
                                         if float(later_wash_labor_fraction) == 1.0 and float(later_wash_shared_capital_fraction) == 0.0
                                         else "assumed: a later wash shares part of the first wash's site (set by the caller)")},
         "wash_comparison": _wash_comparison(table),
-        "work_summary": _work_summary(table, problem, pool, started),
+        "work_summary": _work_summary(table, problem, fronts, pool, started),
         "candidates_considered": len(problem.candidates),
         "circularity_upper_bounds": {"energy_mj": problem.bounds.energy_mj, "ghg_t_co2e": problem.bounds.ghg_t,
                                      "water_m3": problem.bounds.water_m3, "waste_kg": problem.bounds.waste_kg,
@@ -488,12 +479,10 @@ def optimize_waste_pathway(
         "seconds": round(time.monotonic() - started, 1),
     }
     if pareto:
-        primary, bounded = _PARETO_PAIRS[pareto]
-        exact = milp.pareto_front(problem.candidates, *{"emissions_vs_profit": ("emissions", "profit"),
-                                  "circularity_vs_profit": ("circularity", "profit"),
-                                  "emissions_vs_circularity": ("emissions", "circularity")}[pareto])
+        bounded, primary = _FRONT_PAIRS[pareto]  # the sweep holds the first metric to a limit and optimizes the second
+        exact = fronts[pareto]
         sweep = milp.epsilon_front(problem, primary=primary, bounded=bounded, steps=30)
-        common["figure_data_file"] = _save_figure_data(problem, common, None, f"pareto={pareto}")
+        common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, None, f"pareto={pareto}")
         if draw_plot:
             common.update(_render_figure(common["figure_data_file"]))
         if draw_summary:
@@ -506,19 +495,17 @@ def optimize_waste_pathway(
             epsilon_sweep_agrees_with_enumeration=all(p["agrees_with_enumeration"] for p in sweep),
             epsilon_sweep_distinct_points=len(sweep), **common,
         )
-    answer = milp.optimize(problem, objective)
+    answer = optima[objective]
     best = answer["candidate"]
     if best is None:
         return tool_error(tool, "no feasible pathway", error_code="no_feasible_pathway", **common)
-    common["figure_data_file"] = _save_figure_data(problem, common, best, f"objective={objective}")
+    common["figure_data_file"] = _save_figure_data(problem, fronts, optima, common, best, f"objective={objective}")
     if draw_plot:
         common.update(_render_figure(common["figure_data_file"]))
     if draw_summary:
         common.update(_render_figure(common["figure_data_file"], summary=True))
     ranked = sorted(problem.candidates, key=lambda c: c.metric(milp.OBJECTIVES[objective][0]),
                     reverse=milp.OBJECTIVES[objective][1])[:5]
-    # The other objectives cost nothing once the washes are costed, so every answer carries all three optima.
-    others = {name: milp.optimize(problem, name) for name in milp.OBJECTIVES if name != objective}
     left = milp.residual_polymers(best.pathway, feed)
     if len(left) == 1 and best.technology.key != "resale":
         only = next(iter(left))
@@ -555,11 +542,11 @@ def optimize_waste_pathway(
              if (w.get("safety") or {}).get("heating_risk") in ("high", "critical")]
     if risky:
         warnings.append("heating risk is high or critical at the operating temperature for " + "; ".join(risky))
-    unchecked = sorted({w["solvent"] for w in _wash_screen(best, table) if w.get("solvent_melting_point_c") is None})
+    unchecked = sorted({w["solvent"] for w in screen if w.get("solvent_melting_point_c") is None})
     if unchecked:
         warnings.append(f"no melting point is on file for {', '.join(unchecked)}, so it was not checked that the solvent stays liquid when "
                         "the process cools")
-    if any((w.get("retained_pickup_upper_bound_pct_of_product") or 0.0) > 10.0 for w in _wash_screen(best, table)):
+    if any((w.get("retained_pickup_upper_bound_pct_of_product") or 0.0) > 10.0 for w in screen):
         warnings.append("at the process model's solvent-to-polymer ratio a wash could take up a sizable share of the retained "
                         "polymers (retained_pickup_upper_bound_pct_of_product): the screen does not establish purity")
     downstream_technologies = [
@@ -570,8 +557,9 @@ def optimize_waste_pathway(
     unwashed = sorted((c for c in problem.candidates if not c.pathway.stages), key=lambda c: -c.profit_usd)
     unwashed_options = [{"destination": c.technology.label, "key": c.technology.key, "profit_usd_per_yr": c.profit_usd,
                          "emissions_t_co2e_per_yr": c.emissions_t, "circularity_index": c.circularity} for c in unwashed]
-    optima = {objective: _candidate_row(best)}
-    optima.update({name: _candidate_row(o["candidate"]) for name, o in others.items() if o["candidate"] is not None})
+    # The other objectives cost nothing once the washes are costed, so every answer carries all three optima, its own first.
+    by_objective = {name: _candidate_row(optima[name]["candidate"])
+                    for name in sorted(milp.OBJECTIVES, key=lambda name: name != objective)}
     return tool_success(
         tool,
         display=f"{objective}: {best.label} (profit ${best.profit_usd:,.0f}/yr, {best.emissions_t:,.1f} t CO2e/yr, "
@@ -580,6 +568,6 @@ def optimize_waste_pathway(
         selected_wash_screen=screen, resale_dependence=resale_dependence,
         downstream_technologies=downstream_technologies, unwashed_feed_options=unwashed_options,
         ranked_candidates=[_ranked_row(i, c) for i, c in enumerate(ranked, 1)],
-        optima_by_objective=optima, solver=answer["solver"],
+        optima_by_objective=by_objective, solver=answer["solver"],
         milp_agrees_with_enumeration=answer["agrees_with_enumeration"], **common,
     )
