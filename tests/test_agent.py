@@ -2666,7 +2666,7 @@ def test_usage_is_display_only_except_the_cost_line(tmp_path, monkeypatch):
             "turn_records": json.dumps(app.session.get("turn_records"), sort_keys=True),
             "archive": json.dumps(state, sort_keys=True),
             "transcript": app.store.transcript_path.read_text(encoding="utf-8"),
-            "ask": ask_out,
+            "ask": ask_out.rpartition("\x1b[2K")[2],  # below the spinner, whose frames depend on the time taken
         })
     assert snapshots[1] == snapshots[0]
     assert snapshots[2] == snapshots[0]
