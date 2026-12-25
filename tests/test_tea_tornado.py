@@ -178,6 +178,20 @@ def test_the_base_and_what_was_assumed_are_reported(toy):
     assert set(default["base"]["assumed_by_default"]) == {"target_mass_percent", "processing_capacity_mt_per_yr", "dissolution_temperature_c"}
 
 
+def test_a_base_value_set_in_process_overrides_was_not_assumed(toy):
+    out = _call(parameters=["irr"], process_overrides={"processing_capacity_mt_per_yr": 5000, "irr": 0.12})
+    assert out["base"]["processing_capacity_mt_per_yr"] == 5000.0
+    assert out["base"]["assumed_by_default"] == ["target_mass_percent", "dissolution_temperature_c"]
+
+
+def test_a_range_for_a_parameter_that_is_not_varied_is_refused(toy):
+    for asked in ({"parameters": ["irr"]}, {}):
+        out = _call(**asked, ranges={"contingency": [0.05, 0.2], "irr": [0.08, 0.12], "maintenance": None})
+        assert out["error_code"] == "invalid_input" and "['contingency']" in out["error"] and "add them to parameters" in out["error"]
+    assert not toy
+    assert _call(parameters=["irr"], ranges={"irr": [0.08, 0.12], "maintenance": None})["success"] is True
+
+
 def test_default_ranges_are_stated_and_user_ranges_are_not_called_defaults(toy):
     out = _call(parameters=["irr", "dissolution_capacity"], ranges={"irr": [0.08, 0.12]})
     text = " ".join(out["warnings"])

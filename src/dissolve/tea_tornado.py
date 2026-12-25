@@ -321,6 +321,9 @@ def tea_tornado(
         numeric = _numeric_public_defaults(energy_case)
         names = _parameter_names(parameters, numeric)
         given = ranges or {}
+        unused = [name for name, value in given.items() if value is not None and name not in names]
+        if unused:
+            raise data_layer.Refusal(f"ranges are given for {unused}, but only {names} are varied: add them to parameters")
         plan = [_move(name, base.get(name, numeric.get(name)), given.get(name), relative_range) for name in names]
         # every distinct simulation: the base plant and each parameter moved to its low and high value
         wanted = [base] + [move.config(base, value) for move in plan for value in (move.low, move.high)]
@@ -353,7 +356,8 @@ def tea_tornado(
         "dissolution_temperature_c": base["dissolution_temperature_c"], "solvent_price_usd_per_kg": base["solvent_price_usd_per_kg"],
         "assumed_by_default": [n for n, value in (("target_mass_percent", target_mass_percent),
                                                   ("processing_capacity_mt_per_yr", processing_capacity_mt_per_yr),
-                                                  ("dissolution_temperature_c", dissolution_temperature_c)) if value is None],
+                                                  ("dissolution_temperature_c", dissolution_temperature_c))
+                               if value is None and n not in (process_overrides or {})],
         "metrics": base_values, **run_qualifications["base"],
     }
     metric_labels = [{"metric": m, "label": METRICS[m][0], "unit": METRICS[m][1]} for m in chosen_metrics]
