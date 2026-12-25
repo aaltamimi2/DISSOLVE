@@ -5375,6 +5375,156 @@ def _load_stored_route_from_handle(
     )
 
 
+def _refuse_unknown_arguments(mode: str, kwargs: Mapping[str, Any]) -> None:
+    allowed = _EVALUATE_PROCESS_MODE_SCALARS | (_ROUTE_MODE_FORWARD if mode == "route" else frozenset())
+    extra = sorted(str(name) for name in kwargs if name not in allowed)
+    lookup_only = [name for name in _INAPPLICABLE_ON_EVALUATE if name in extra]
+    if lookup_only:  # every mode takes the sensitivity arguments this far
+        raise _ScenarioInputError(
+            "These arguments are not applicable in this mode.",
+            error_code="not_applicable_in_mode",
+            inapplicable_fields=lookup_only,
+            applicable_mode_by_field={name: "lookup" for name in lookup_only},
+            **({"mode": mode} if mode in _EVALUATE_PROCESS_MODES else {}),
+            applicable_mode="lookup",
+        )
+    if extra:
+        raise _ScenarioInputError("unknown extra argument", error_code="unknown_process_field", extra_keys=extra)
+
+
+def _check_evaluate_process_mode(mode: str, order: str) -> None:
+    if not mode:
+        raise _ScenarioInputError(
+            "mode is required: lookup, evaluate, sensitivity, or route.",
+            error_code="missing_mode",
+            legal_modes=list(_EVALUATE_PROCESS_MODES),
+            screen_to_economics_order=order,
+        )
+    if mode not in _EVALUATE_PROCESS_MODES:
+        raise _ScenarioInputError(
+            "mode must be lookup, evaluate, sensitivity, or route.",
+            error_code="invalid_admitted_record_query",
+            mode=mode,
+            legal_modes=list(_EVALUATE_PROCESS_MODES),
+            screen_to_economics_order=order,
+        )
+    if mode == "lookup" and stored_results_off():
+        raise _ScenarioInputError(
+            "Stored TEA results are off on this deployment: every TEA number comes from a live run. Evaluate "
+            "the plant (mode evaluate, with confirm_live_tea) instead of looking up stored records.",
+            error_code="stored_results_off",
+            screen_to_economics_order=order,
+        )
+
+
+def _refuse_inapplicable(
+    mode: str, fields: Sequence[str], message: str, *, applicable_mode: Optional[str] = None,
+) -> None:
+    """Refuse the arguments this mode does not read; does nothing when there are none."""
+    if fields:
+        raise _ScenarioInputError(
+            message,
+            error_code="not_applicable_in_mode",
+            mode=mode,
+            inapplicable_fields=list(fields),
+            **({"applicable_mode": applicable_mode} if applicable_mode else {}),
+        )
+
+
+def _refuse_objects_of_other_modes(mode: str, lookup_filter: Any, supplied: Mapping[str, Any]) -> None:
+    _refuse_inapplicable(
+        mode, ["lookup_filter"] if lookup_filter is not None else [],
+        "lookup_filter is not applicable in this mode.", applicable_mode="lookup",
+    )
+    if mode == "evaluate":
+        return
+    _refuse_inapplicable(
+        mode, ["process_configs"] if "process_configs" in supplied else [],
+        "process_configs is not applicable in this mode.", applicable_mode="evaluate",
+    )
+    _refuse_inapplicable(
+        mode, [name for name in ("screening_shortlist", "held_process_basis") if name in supplied],
+        "These arguments are not applicable in this mode.", applicable_mode="evaluate",
+    )
+    if mode == "route":
+        _refuse_inapplicable(
+            mode, ["process_config"] if "process_config" in supplied else [],
+            "process_config is not applicable in this mode.", applicable_mode="evaluate",
+        )
+
+
+def _invalid_request_object(field: str, message: str) -> _ScenarioInputError:
+    return _ScenarioInputError(message, error_code="invalid_admitted_record_query", field=field)
+
+
+def _lookup_request(lookup_filter: Any, supplied: Mapping[str, Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    message = "These arguments are not applicable in lookup mode."
+    _refuse_inapplicable("lookup", list(supplied), message, applicable_mode="evaluate")
+    _refuse_inapplicable("lookup", sorted(kwargs), message)
+    if lookup_filter is None:
+        return {}
+    if not isinstance(lookup_filter, dict):
+        raise _invalid_request_object("lookup_filter", "lookup_filter must be an object.")
+    extra = sorted(name for name in lookup_filter if name not in _LOOKUP_FILTER_FIELDS)
+    if extra:
+        allowed = sorted(_LOOKUP_FILTER_FIELDS)
+        raise _ScenarioInputError(
+            "unknown lookup_filter field: " + ", ".join(extra)
+            + ". lookup_filter accepts: " + ", ".join(allowed)
+            + " (a polymer is target_polymer; a sweep is sensitivity_axes, such as [\"solvent_price\"]).",
+            error_code="unknown_process_field",
+            extra_keys=extra,
+            allowed_keys=allowed,
+        )
+    return dict(lookup_filter)
+
+
+def _evaluate_request(supplied: dict[str, Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    _refuse_inapplicable(
+        "evaluate", sorted(name for name in kwargs if name not in _EVALUATE_MODE_FORWARD),
+        "These arguments are not applicable in evaluate mode.",
+    )
+    one, several = supplied.pop("process_config", None), supplied.pop("process_configs", None)
+    if one is not None and not isinstance(one, dict):
+        raise _invalid_request_object("process_config", "process_config must be an object.")
+    if several is not None and not isinstance(several, list):
+        raise _invalid_request_object("process_configs", "process_configs must be a list.")
+    if one is not None:
+        _refuse_process_config_ingest(one)
+    if several is not None:
+        _refuse_process_config_items(several)
+    if one is not None and several is not None:
+        raise _ScenarioInputError(
+            "Send process_config (one plant) or process_configs (several), not both: with both, the single "
+            "plant would also run as part of the list.",
+            error_code="conflicting_process_config_arguments",
+        )
+    return {"scenarios": [one] if one is not None else several, **supplied, **kwargs}
+
+
+def _sensitivity_request(supplied: dict[str, Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    request = {**supplied, **kwargs}
+    if "process_config" in request:
+        plant = request.pop("process_config")
+        if not isinstance(plant, dict):
+            raise _invalid_request_object("process_config", "process_config must be an object.")
+        _refuse_process_config_ingest(plant)
+        request["scenario"] = plant
+    return request
+
+
+def _route_request(supplied: dict[str, Any], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    _refuse_inapplicable(
+        "route", sorted(name for name in kwargs if name not in _ROUTE_MODE_FORWARD),
+        "These arguments are not applicable in route mode.",
+    )
+    request = {**supplied, **kwargs}
+    route, exact = _load_stored_route_from_handle(request.pop("handle", None), request.pop("row_id", None))
+    if "feed_mass_fractions" not in request and isinstance(exact.get("feed_mass_fractions"), dict):
+        request["feed_mass_fractions"] = dict(exact["feed_mass_fractions"])
+    return {**request, "route": route}
+
+
 @_requires_live_tea
 def evaluate_process(
     mode: Optional[str] = None,
@@ -5412,297 +5562,55 @@ def evaluate_process(
     on lookup_filter. Optimization is not a mode. Not a ranking.
     """
     tool = "evaluate_process"
-    # parameter and values are in the schema because the model never sent them otherwise (four live sensitivity
-    # questions on 2026-09-26 put the swept field inside process_config); every mode still reads them from kwargs,
-    # so a mode other than sensitivity refuses them as before.
+    # parameter and values are in the schema because the model otherwise puts the swept field inside process_config;
+    # every mode still reads them from kwargs, so a mode other than sensitivity refuses them.
     for name, value in (("parameter", parameter), ("values", values)):
         if value is not None:
             kwargs[name] = value
-    token = str(mode or "").strip().casefold()
-    allowed_scalars = _EVALUATE_PROCESS_MODE_SCALARS
-    if token == "route":
-        allowed_scalars = allowed_scalars | _ROUTE_MODE_FORWARD
-    extra = sorted(
-        str(name) for name in kwargs
-        if name not in allowed_scalars
-    )
-    inapplicable = [
-        name for name in _INAPPLICABLE_ON_EVALUATE if name in extra
-    ]
-    leftover = [
-        name for name in extra if name not in _INAPPLICABLE_ON_EVALUATE
-    ]
-    if inapplicable:  # lookup selectors: every mode takes the sensitivity arguments this far
-        return tool_error(
-            tool,
-            "These arguments are not applicable in this mode.",
-            error_code="not_applicable_in_mode",
-            inapplicable_fields=inapplicable,
-            applicable_mode_by_field={name: "lookup" for name in inapplicable},
-            **({"mode": token} if token in _EVALUATE_PROCESS_MODES else {}),
-            applicable_mode="lookup",
-        )
-    if leftover:
-        return tool_error(
-            tool,
-            "unknown extra argument",
-            error_code="unknown_process_field",
-            extra_keys=leftover,
-        )
-    try:
-        order = _screen_to_economics_order_token(screen_to_economics_order)
-    except _ScenarioInputError as error:
-        return _refusal(tool, error)
-    if not token:
-        return tool_error(
-            tool,
-            "mode is required: lookup, evaluate, sensitivity, or route.",
-            error_code="missing_mode",
-            legal_modes=list(_EVALUATE_PROCESS_MODES),
-            screen_to_economics_order=order,
-        )
-    if token not in _EVALUATE_PROCESS_MODES:
-        return tool_error(
-            tool,
-            "mode must be lookup, evaluate, sensitivity, or route.",
-            error_code="invalid_admitted_record_query",
-            mode=token,
-            legal_modes=list(_EVALUATE_PROCESS_MODES),
-            screen_to_economics_order=order,
-        )
-    if token == "lookup":
-        if stored_results_off():
-            return tool_error(
-                tool,
-                "Stored TEA results are off on this deployment: every TEA number comes from a live run. Evaluate "
-                "the plant (mode evaluate, with confirm_live_tea) instead of looking up stored records.",
-                error_code="stored_results_off",
-                screen_to_economics_order=order,
-            )
-        inapplicable_objects = [
-            name for name, value in (
-                ("process_config", process_config),
-                ("process_configs", process_configs),
-                ("screening_shortlist", screening_shortlist),
-                ("held_process_basis", held_process_basis),
-                ("confirm_live_tea", confirm_live_tea),
-            )
-            if value is not None
-        ]
-        if inapplicable_objects:
-            return tool_error(
-                tool,
-                "These arguments are not applicable in lookup mode.",
-                error_code="not_applicable_in_mode",
-                mode="lookup",
-                inapplicable_fields=inapplicable_objects,
-                applicable_mode="evaluate",
-            )
-        inapplicable = sorted(str(name) for name in kwargs)
-        if inapplicable:
-            return tool_error(
-                tool,
-                "These arguments are not applicable in lookup mode.",
-                error_code="not_applicable_in_mode",
-                mode="lookup",
-                inapplicable_fields=inapplicable,
-            )
-        if lookup_filter is None:
-            supplied: dict[str, Any] = {}
-        elif not isinstance(lookup_filter, dict):
-            return tool_error(
-                tool,
-                "lookup_filter must be an object.",
-                error_code="invalid_admitted_record_query",
-                field="lookup_filter",
-            )
-        else:
-            extra = sorted(
-                name for name in lookup_filter if name not in _LOOKUP_FILTER_FIELDS
-            )
-            if extra:
-                allowed = sorted(_LOOKUP_FILTER_FIELDS)
-                return tool_error(
-                    tool,
-                    "unknown lookup_filter field: " + ", ".join(extra)
-                    + ". lookup_filter accepts: " + ", ".join(allowed)
-                    + " (a polymer is target_polymer; a sweep is sensitivity_axes, such as [\"solvent_price\"]).",
-                    error_code="unknown_process_field",
-                    extra_keys=extra,
-                    allowed_keys=allowed,
-                )
-            supplied = dict(lookup_filter)
-        return _evaluate_process_envelope(
-            lookup_admitted_process_records(**supplied),
-            screen_to_economics_order=order,
-        )
-    if lookup_filter is not None:
-        return tool_error(
-            tool,
-            "lookup_filter is not applicable in this mode.",
-            error_code="not_applicable_in_mode",
-            mode=token,
-            inapplicable_fields=["lookup_filter"],
-            applicable_mode="lookup",
-        )
-    if token != "evaluate" and process_configs is not None:
-        return tool_error(
-            tool,
-            "process_configs is not applicable in this mode.",
-            error_code="not_applicable_in_mode",
-            mode=token,
-            inapplicable_fields=["process_configs"],
-            applicable_mode="evaluate",
-        )
-    if token != "evaluate":
-        inapplicable_handoff = [
-            name for name, value in (
-                ("screening_shortlist", screening_shortlist),
-                ("held_process_basis", held_process_basis),
-            )
-            if value is not None
-        ]
-        if inapplicable_handoff:
-            return tool_error(
-                tool,
-                "These arguments are not applicable in this mode.",
-                error_code="not_applicable_in_mode",
-                mode=token,
-                inapplicable_fields=inapplicable_handoff,
-                applicable_mode="evaluate",
-            )
-    if token == "evaluate":
-        inapplicable = sorted(
-            str(name) for name in kwargs if name not in _EVALUATE_MODE_FORWARD
-        )
-        if inapplicable:
-            return tool_error(
-                tool,
-                "These arguments are not applicable in evaluate mode.",
-                error_code="not_applicable_in_mode",
-                mode="evaluate",
-                inapplicable_fields=inapplicable,
-            )
-        if process_config is not None and not isinstance(process_config, dict):
-            return tool_error(
-                tool,
-                "process_config must be an object.",
-                error_code="invalid_admitted_record_query",
-                field="process_config",
-            )
-        if process_configs is not None and not isinstance(process_configs, list):
-            return tool_error(
-                tool,
-                "process_configs must be a list.",
-                error_code="invalid_admitted_record_query",
-                field="process_configs",
-            )
-        try:
-            if process_config is not None:
-                _refuse_process_config_ingest(process_config)
-            if process_configs is not None:
-                _refuse_process_config_items(process_configs)
-        except _ScenarioInputError as error:
-            return _refusal(tool, error)
-        if process_config is not None and process_configs is not None:
-            return tool_error(
-                tool,
-                "Send process_config (one plant) or process_configs (several), not both: with both, the single "
-                "plant would also run as part of the list.",
-                error_code="conflicting_process_config_arguments",
-            )
-        scenarios = [process_config] if process_config is not None else process_configs
-        forwarded = {
-            name: kwargs[name]
-            for name in _EVALUATE_MODE_FORWARD
-            if name in kwargs
-        }
-        if screening_shortlist is not None:
-            forwarded["screening_shortlist"] = screening_shortlist
-        if held_process_basis is not None:
-            forwarded["held_process_basis"] = held_process_basis
-        if confirm_live_tea is not None:
-            forwarded["confirm_live_tea"] = confirm_live_tea
-        callers = [item for item in scenarios or [] if isinstance(item, dict)]
-        silent, origin, by_scenario = _batch_field_origin(callers)
-        energy = _evaluate_energy_case(*callers[:1], held_process_basis)
-        return _evaluate_process_envelope(
-            evaluate_tea_lca_scenarios(scenarios, **forwarded),
-            screen_to_economics_order=order,
-            plant_run=True,
-            basis={
-                "field_origin": origin,
-                "silently_defaulted": silent,
-                "energy_case": energy,
-                "field_origin_by_scenario": by_scenario,
-            },
-        )
-    if token == "sensitivity":
-        if process_config is not None and not isinstance(process_config, dict):
-            return tool_error(
-                tool,
-                "process_config must be an object.",
-                error_code="invalid_admitted_record_query",
-                field="process_config",
-            )
-        if process_config is not None:
-            try:
-                _refuse_process_config_ingest(process_config)
-            except _ScenarioInputError as error:
-                return _refusal(tool, error)
-        forwarded = dict(kwargs)
-        if process_config is not None:
-            forwarded["scenario"] = process_config
-        if confirm_live_tea is not None:
-            forwarded["confirm_live_tea"] = confirm_live_tea
-        return _evaluate_process_envelope(
-            analyze_tea_sensitivity(**forwarded),
-            screen_to_economics_order=order, plant_run=True,
-        )
-    if process_config is not None:
-        return tool_error(
-            tool,
-            "process_config is not applicable in this mode.",
-            error_code="not_applicable_in_mode",
-            mode=token,
-            inapplicable_fields=["process_config"],
-            applicable_mode="evaluate",
-        )
-    inapplicable = sorted(
-        str(name) for name in kwargs if name not in _ROUTE_MODE_FORWARD
-    )
-    if inapplicable:
-        return tool_error(
-            tool,
-            "These arguments are not applicable in route mode.",
-            error_code="not_applicable_in_mode",
-            mode="route",
-            inapplicable_fields=inapplicable,
-        )
-    forwarded = {
-        name: kwargs[name]
-        for name in _ROUTE_MODE_FORWARD
-        if name in kwargs and name not in {"handle", "row_id"}
+    objects = {
+        "process_config": process_config,
+        "process_configs": process_configs,
+        "screening_shortlist": screening_shortlist,
+        "held_process_basis": held_process_basis,
+        "confirm_live_tea": confirm_live_tea,
     }
-    if confirm_live_tea is not None:
-        forwarded["confirm_live_tea"] = confirm_live_tea
+    supplied = {name: value for name, value in objects.items() if value is not None}
+    token = str(mode or "").strip().casefold()
     try:
-        route, exact = _load_stored_route_from_handle(
-            kwargs.get("handle"), kwargs.get("row_id"),
-        )
+        _refuse_unknown_arguments(token, kwargs)
+        order = _screen_to_economics_order_token(screen_to_economics_order)
+        _check_evaluate_process_mode(token, order)
+        if token == "lookup":
+            request = _lookup_request(lookup_filter, supplied, kwargs)
+        else:
+            _refuse_objects_of_other_modes(token, lookup_filter, supplied)
+            request = {
+                "evaluate": _evaluate_request, "sensitivity": _sensitivity_request, "route": _route_request,
+            }[token](supplied, kwargs)
     except _ScenarioInputError as error:
         return _refusal(tool, error)
-    if (
-        "feed_mass_fractions" not in forwarded
-        and isinstance(exact.get("feed_mass_fractions"), dict)
-    ):
-        forwarded["feed_mass_fractions"] = dict(exact["feed_mass_fractions"])
-    override = _STORED_ROUTE_OVERRIDE.set(route)
-    try:
-        raw = evaluate_stored_route_tea_lca(**forwarded)
-    finally:
-        _STORED_ROUTE_OVERRIDE.reset(override)
-    return _evaluate_process_envelope(raw, screen_to_economics_order=order, plant_run=True)
+    if token == "lookup":
+        return _evaluate_process_envelope(lookup_admitted_process_records(**request), screen_to_economics_order=order)
+    basis = None
+    if token == "evaluate":
+        callers = [item for item in request["scenarios"] or [] if isinstance(item, dict)]
+        silent, origin, by_scenario = _batch_field_origin(callers)
+        basis = {
+            "field_origin": origin,
+            "silently_defaulted": silent,
+            "energy_case": _evaluate_energy_case(*callers[:1], held_process_basis),
+            "field_origin_by_scenario": by_scenario,
+        }
+        raw = evaluate_tea_lca_scenarios(**request)
+    elif token == "sensitivity":
+        raw = analyze_tea_sensitivity(**request)
+    else:
+        route = _STORED_ROUTE_OVERRIDE.set(request.pop("route"))
+        try:
+            raw = evaluate_stored_route_tea_lca(**request)
+        finally:
+            _STORED_ROUTE_OVERRIDE.reset(route)
+    return _evaluate_process_envelope(raw, screen_to_economics_order=order, plant_run=True, basis=basis)
 
 
 def _load_process_rows_handle(
