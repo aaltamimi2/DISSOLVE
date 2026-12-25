@@ -798,7 +798,7 @@ def screen_route_solvent_substitutions(
         worst_stage_basis=rule.worst_stage_basis,
         candidate_substitutions=substitutions,
         recommended_substitution=recommended,
-        no_higher_g_score_comparable_substitution=recommended is None,
+        no_higher_g_score_comparable_substitution=not any(row["higher_g_score"] for row in substitutions),
         recommended_route=updated_route,
         route_update_status=("model_screened_substitution" if updated_route else "unchanged"),
         comparison_rows=[worst["safety"]] + ([recommended["safety"]] if recommended else []),

@@ -2159,3 +2159,17 @@ def test_a_comparison_and_a_route_substitution_order_the_heating_risks_alike():
     assert data["highest_heating_risk_solvents"] == ["Fumaronitrile"]
     low, incomplete = data["comparison_rows"]
     assert green_screens._safety_priority(incomplete) > green_screens._safety_priority(low)
+
+
+@pytest.mark.parametrize("scope, solvent, recommended, no_higher", [
+    ("all", "toluene", "Undecane", True),    # a lower CHEM21 score, and a lower G-score than toluene
+    ("common", "p-xylene", None, False),     # no lower CHEM21 score, but di-isobutyl ketone has a higher G-score
+])
+def test_a_chem21_substitution_says_whether_a_higher_g_score_exists(scope, solvent, recommended, no_higher):
+    with thermo.bind_query_solvent_scope(scope):
+        data = parse_tool_result(green_screens.screen_route_solvent_substitutions(
+            feed_polymers=["LDPE", "EVOH"], metric="chem21", include_pubchem=False,
+            route_steps=[{"dissolved_polymer": "LDPE", "solvent": solvent, "temperature_c": 110}]))["data"]
+    assert (data["recommended_substitution"] or {}).get("solvent") == recommended
+    assert data["no_higher_g_score_comparable_substitution"] is no_higher
+    assert any((row["g_score_change"] or 0) > 0 for row in data["candidate_substitutions"]) is not no_higher
