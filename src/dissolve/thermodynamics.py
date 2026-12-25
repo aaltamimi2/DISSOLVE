@@ -207,37 +207,33 @@ def get_connection() -> duckdb.DuckDBPyConnection:
 @lru_cache(maxsize=1)
 def _grid_pairs() -> dict[tuple[str, str], dict]:
     """Load the unified source grid, retaining filtered-point dispositions."""
-    cursor = get_connection().execute(
-        "SELECT polymer, solvent, temperature_c, solubility_pct, is_valid, "
-        "invalid_reason, source_table FROM solubility_grid "
+    connection = get_connection()
+
+    def pair(polymer: str, solvent: str) -> tuple[str, str]:
+        return polymer.strip().upper(), solvent.strip().lower()
+
+    # All points in one list, pair after pair, cut up below: fetching the labels with every point takes far longer.
+    points = connection.execute(
+        "SELECT temperature_c::DOUBLE, solubility_pct FROM solubility_grid WHERE is_valid "
         "ORDER BY polymer, solvent, temperature_c"
-    )
+    ).fetchall()
     lookup: dict[tuple[str, str], dict] = {}
-    for (
-        polymer, solvent, temperature_c, solubility_pct, is_valid,
-        invalid_reason, source_table,
-    ) in cursor.fetchall():
-        pair = (str(polymer).strip().upper(), str(solvent).strip().lower())
-        record = lookup.setdefault(pair, {
-            "point_count": 0,
-            "valid_points": [],
+    start = 0
+    for polymer, solvent, valid_count, source_tables in connection.execute(
+        "SELECT polymer, solvent, count(*) FILTER (is_valid), list(DISTINCT source_table) FROM solubility_grid "
+        "GROUP BY polymer, solvent ORDER BY polymer, solvent"
+    ).fetchall():
+        lookup[pair(polymer, solvent)] = {
+            "valid_points": tuple(points[start:start + valid_count]),
             "filtered_reasons": {},
-            "source_tables": set(),
-        })
-        record["point_count"] += 1
-        record["source_tables"].add(str(source_table))
-        if is_valid:
-            record["valid_points"].append((
-                float(temperature_c), float(solubility_pct),
-            ))
-        else:
-            reason = str(invalid_reason or "invalid")
-            record["filtered_reasons"][reason] = (
-                int(record["filtered_reasons"].get(reason, 0)) + 1
-            )
-    for record in lookup.values():
-        record["valid_points"] = tuple(sorted(record["valid_points"]))
-        record["source_tables"] = tuple(sorted(record["source_tables"]))
+            "source_tables": tuple(sorted(source_tables)),
+        }
+        start += valid_count
+    for polymer, solvent, reason, count in connection.execute(
+        "SELECT polymer, solvent, coalesce(invalid_reason, 'invalid') AS reason, count(*) FROM solubility_grid "
+        "WHERE NOT is_valid GROUP BY polymer, solvent, reason ORDER BY polymer, solvent, min(temperature_c)"
+    ).fetchall():
+        lookup[pair(polymer, solvent)]["filtered_reasons"][reason] = count
     return lookup
 
 
