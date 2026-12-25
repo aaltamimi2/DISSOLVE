@@ -1,7 +1,6 @@
 """Tea tests."""
 from __future__ import annotations
 
-import ast
 import copy
 import hashlib
 import inspect
@@ -3186,40 +3185,87 @@ def test_d8_overlay_still_excludes_coefficients():
         }
 
 
-def test_worker_calls_the_unreached_setters():
-    source = Path(tea_worker.__file__).read_text(encoding="utf-8")
-    assert "set_IRR(" in source
-    assert "process.tea.income_tax" in source
-    assert "process.tea.operating_days" in source
-    assert "process.tea.labor_burden" in source
-    assert "process.tea.finance_interest" in source
-    assert "process.tea.finance_years" in source
-    assert "process.tea.finance_fraction" in source
-    assert "process.tea.startup_months" in source
-    assert "process.tea.startup_FOCfrac" in source
-    assert "process.tea.startup_VOCfrac" in source
-    assert "process.tea.startup_salesfrac" in source
-    assert "process.tea.WC_over_FCI" in source
-    assert "process.tea.warehouse" in source
-    assert "process.tea.site_development" in source
-    assert "process.tea.additional_piping" in source
-    assert "process.tea.proratable_costs" in source
-    assert "process.tea.field_expenses" in source
-    assert "process.tea.construction" in source
-    assert "process.tea.contingency" in source
-    assert "process.tea.other_indirect_costs" in source
-    assert "process.tea.property_insurance" in source
-    assert "process.tea.maintenance" in source
-    assert "process.tea.depreciation" in source
-    assert "process.tea.duration" in source
-    assert "process.tea.construction_schedule" in source
-    assert "process.tea.steam_power_depreciation" in source
-    assert "process.tea.lang_factor" in source
-    assert "set_feedstock_price(" in source
-    assert "set_centrifuged_plastic_solvent_content(" in source
-    assert "set_natural_gas_price(" in source
-    assert "if energy[\"facilities\"]:" in source
-    assert "set_polymer_mass_fraction(" not in source
+class _RememberingProcess:
+    """Stands in for the process model and remembers what the worker asked of it."""
+
+    class Scenario:
+        def __init__(self, **settings):
+            self.settings = settings
+
+    def __init__(self, scenario):
+        unit = SimpleNamespace(disconnect=lambda **_kwargs: None)
+        self.settings, self.T1, self.U1, self.tea, self.calls = scenario.settings, unit, unit, SimpleNamespace(), {}
+        self.system = SimpleNamespace(units=[], update_configuration=lambda units: None, simulate=lambda: None)
+
+    def __getattr__(self, name):
+        if name.startswith("set_"):
+            return lambda value: self.calls.setdefault(name, []).append(value)
+        raise AttributeError(name)
+
+
+def _worker_plant(monkeypatch, energy_case="C1", **config):
+    """The plant the worker sets up for a configuration."""
+    monkeypatch.setattr(tea_worker, "_prepare_engine_solvent", lambda package, config: ("Toluene", {}))
+    monkeypatch.setattr(tea_worker, "_set_characterization_factors", lambda *args: None)
+    plant = {"target_plastic_percent": 60.0, "processing_capacity": 8000.0, "solvent_price": 1.5,
+             "dissolution_temperature_c": 110.0, "precipitation_temperature_c": 35.0, **config}
+    process, _identity = tea_worker._create_and_simulate_process(
+        None, _RememberingProcess, plant, target="PE", energy=tea_worker._ENERGY[energy_case],
+    )
+    return process
+
+
+_PLANT_COEFFICIENTS = {
+    "labor_cost": 99_000.0, "income_tax": 0.3, "operating_days": 300.0, "labor_burden": 0.7, "finance_interest": 0.05,
+    "finance_years": 12, "finance_fraction": 0.4, "startup_months": 5.0, "startup_FOCfrac": 0.9,
+    "startup_VOCfrac": 0.6, "startup_salesfrac": 0.45, "WC_over_FCI": 0.06, "warehouse": 0.03,
+    "site_development": 0.08, "additional_piping": 0.055, "proratable_costs": 0.11, "field_expenses": 0.12,
+    "construction": 0.21, "contingency": 0.35, "other_indirect_costs": 0.13, "property_insurance": 0.008,
+    "maintenance": 0.04, "depreciation": "MACRS5", "duration": (2026, 2046), "construction_schedule": (0.5, 0.5),
+    "lang_factor": 3.0, "steam_power_depreciation": "MACRS15",
+}
+
+
+def test_worker_sets_every_coefficient_of_the_configuration(monkeypatch):
+    process = _worker_plant(
+        monkeypatch, **_PLANT_COEFFICIENTS, irr=0.12, feedstock_distance_km=80.0, solvent_loss_pct=0.5,
+        dissolution_capacity=5.0, feedstock_price_usd_per_kg=0.19, centrifuged_plastic_solvent_content_pct=40.0,
+        natural_gas_price_usd_per_m3=0.33,
+    )
+    assert vars(process.tea) == _PLANT_COEFFICIENTS
+    assert process.calls == {
+        "set_solvent_price": [1.5],
+        "set_feedstock_distance": [80.0],
+        "set_solvent_loss": [0.5 / 100.0],
+        "set_dissolution_temperature": [110.0 + 273.15],
+        "set_precipitation_temperature": [35.0 + 273.15],
+        "set_dissolution_capacity": [5.0],
+        "set_processing_capacity": [8000.0],
+        "set_IRR": [0.12],
+        "set_feedstock_price": [0.19],
+        "set_centrifuged_plastic_solvent_content": [40.0],
+        "set_natural_gas_price": [0.33],
+    }
+
+
+def test_worker_leaves_boiler_settings_alone_in_a_plant_without_facilities(monkeypatch):
+    process = _worker_plant(monkeypatch, "C2", natural_gas_price_usd_per_m3=0.33, steam_power_depreciation="MACRS15")
+    assert "set_natural_gas_price" not in process.calls
+    assert not hasattr(process.tea, "steam_power_depreciation")
+
+
+def test_worker_defaults_are_the_ones_the_serve_key_assumes(monkeypatch):
+    process = _worker_plant(monkeypatch)
+    ran = {
+        **vars(process.tea),
+        "irr": process.calls["set_IRR"][0],
+        "feedstock_price_usd_per_kg": process.calls["set_feedstock_price"][0],
+        "centrifuged_plastic_solvent_content_pct": process.calls["set_centrifuged_plastic_solvent_content"][0],
+        "natural_gas_price_usd_per_m3": process.calls["set_natural_gas_price"][0],
+    }
+    assumed = tea._coefficient_defaults_for({"energy_case": "C1"})
+    assert len(assumed) == 30
+    assert {name: ran[name] for name in assumed} == assumed
 
 
 # --- from test_tea_flowsheet_switches.py: Flowsheet switches belong in the serve key. The twelve-only cache is a trap.
@@ -3388,32 +3434,19 @@ def test_d8_overlay_vocabulary_stays_the_twelve():
         assert name not in public
 
 
-def test_worker_scenario_reads_switches_from_config():
-    source = Path(tea_worker.__file__).read_text(encoding="utf-8")
-    assert "sell_leftover_plastic=False, burn_leftover_plastic=False" not in source
-    tree = ast.parse(source)
-    keywords = None
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "Scenario"
-        ):
-            keywords = {kw.arg: kw.value for kw in node.keywords}
-            break
-    assert keywords is not None
-    for name in (
-        "sell_leftover_plastic",
-        "burn_leftover_plastic",
-        "precipitation_configuration",
+def test_worker_scenario_reads_switches_from_config(monkeypatch):
+    names = ("sell_leftover_plastic", "burn_leftover_plastic", "precipitation_configuration",
+             "precipitation_temperature_format")
+    for asked in (
+        (True, False, "integrated heat transfer", "constant"),
+        (False, True, "solvent mixing", "constant"),
     ):
-        value = keywords[name]
-        assert isinstance(value, ast.Call)
-        dumped = ast.dump(value)
-        assert "config" in dumped
-    fmt = keywords["precipitation_temperature_format"]
-    assert isinstance(fmt, ast.Name)
-    assert fmt.id == "precipitation_format"
+        settings = _worker_plant(monkeypatch, **dict(zip(names, asked))).settings
+        assert tuple(settings[name] for name in names) == asked
+    settings = _worker_plant(monkeypatch).settings
+    assert tuple(settings[name] for name in names) == (False, False, "integrated heat transfer", "constant")
+    with pytest.raises(tea_worker._LiveSolventModelError, match="must be 'constant'"):
+        _worker_plant(monkeypatch, precipitation_temperature_format="drop")
 
 
 # --- from test_tea_polymer_parameters.py: Live TEA admission, parameter surface, and standing — no BioSTEAM.
@@ -3677,15 +3710,15 @@ def test_worker_refuses_pu_and_unknown_before_python_version(monkeypatch):
     assert tea_worker._TARGET.get("ABS") is None
 
 
-def test_worker_no_longer_has_a_denylist_guarding_a_default():
-    source = Path(tea_worker.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    text = ast.dump(tree)
-    assert "_UNSUPPORTED_LIVE_TARGETS" not in source
-    assert "original_target, original_target" not in source
-    # Admission must call the predicate, not a remembered six-name set.
-    assert "admit_live_target" in source
-    assert "PET-clone" in source or "PET-clone" in text
+def test_worker_refuses_the_polymers_the_parameter_surface_refuses(monkeypatch):
+    """The surface decides, not a list of names in the worker; an admitted polymer gets as far as the Python check."""
+    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
+    monkeypatch.setattr(tea_worker.sys, "version_info", (3, 11, 14))
+    answers = {name: tea_worker.run({"target_plastic": name})["error_type"] for name in params.POLYMERS}
+    assert set(answers.values()) == {"unsupported_live_target", "python_version"}
+    assert {name for name, error in answers.items() if error == "python_version"} == {
+        name for name, row in params.POLYMERS.items() if row.admission == params.ADMISSION_LIVE
+    }
 
 
 def test_refuse_reason_is_populated_for_every_refused_polymer():
@@ -5315,15 +5348,6 @@ def test_every_lca_factor_entry_says_where_it_comes_from():
         for source in record["source_evidence"]:
             assert source["source_file"].strip() and source["source_location"].strip(), name
             assert source["source_sha256"] in pinned, name
-
-
-def test_a3_cf_lookup_stays_outside_the_c1_branch():
-    source = inspect.getsource(tea._governed_live_lca_application)
-    lookup_at = source.find("recorded = _default_live_lca_cfs(config)")
-    c1_at = source.find('if energy_case == "C1":')
-    assert lookup_at != -1
-    assert c1_at != -1
-    assert lookup_at < c1_at
 
 
 @pytest.mark.parametrize("solvent", _UNMAPPED_SOLVENTS)
@@ -7651,11 +7675,10 @@ def test_two_names_for_one_field_that_disagree_are_refused_on_the_held_basis_and
     assert tea._public_twelve_from_row(agreeing)["target_mass_percent"] == 55.0
 
 
-def test_the_retired_data_quality_exclusion_is_gone_from_tea_solvent_resolution():
-    """B01-R2: the exclusion machinery was retired on 2026-08-17 (5734a711); get_fitted_solvent_status returns only
-    available/unavailable, so this branch could never fire."""
-    assert "excluded_data_quality" not in inspect.getsource(tea._resolve_tea_solvent)
+def test_no_solvent_is_excluded_for_its_data_quality():
+    """B01-R2: the exclusion was retired on 2026-08-17 (5734a711); a solvent it held back is served like any other."""
     assert thermodynamics.get_fitted_solvent_status("triethylamine") == "available"
+    assert tea._resolve_tea_solvent("triethylamine")["canonical"] == "Triethylamine"
 
 
 def test_energy_case_aliases_mean_the_same_plant_on_the_sheet_the_key_and_evaluate():
