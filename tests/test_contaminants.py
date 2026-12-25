@@ -58,15 +58,15 @@ def held_files_only(monkeypatch):
     assert commands == [] and embedded == []
 
 
-# Not published: COSMObase (licensed COSMOtherm solvent files), the ORCA surfaces computed on the owner's machine, and
-# the ORCA polymer COSMO outputs. New surfaces need ORCA 6 and openCOSMO-RS, so these tests skip where they are absent.
-needs_cosmobase = pytest.mark.skipif(
-    not cl.DEFAULT_COSMOBASE_SOLVENTS_DIR.is_dir(), reason="needs COSMObase (licensed COSMOtherm solvent files)",
-)
-needs_held_surfaces = pytest.mark.skipif(
-    not (cl.DEFAULT_COSMOBASE_SOLVENTS_DIR.is_dir() and cl.DEFAULT_ORCA_ARTIFACTS_DIR.is_dir()),
-    reason="needs COSMObase and ORCA solvent surfaces (new ones need ORCA 6 and openCOSMO-RS)",
-)
+@pytest.fixture
+def held_surfaces(monkeypatch, tmp_path):
+    """Made-up ORCA surfaces and COSMObase files where the command line looks for them. The real ones are not published
+    (COSMObase is licensed; new surfaces need ORCA 6), and only their names matter when ln(gamma) is stubbed."""
+    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+    monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(artifacts))
+    monkeypatch.setattr(cl, "DEFAULT_ORCA_ARTIFACTS_DIR", artifacts)
+    monkeypatch.setattr(cl, "DEFAULT_COSMOBASE_SOLVENTS_DIR", solvents)
+
 
 # --- from test_contaminant_aliases.py: Commit F: table lookup + served identity. No query-time parser.
 _ROOT = Path(__file__).resolve().parents[1]
@@ -503,11 +503,9 @@ def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
     assert "dft=not_run" in buf.getvalue() or "dft=not_run" in text or "absolute_logp_refused" in text
 
 
-@needs_held_surfaces
 def test_logp_prints_delta_against_named_water_when_gamma_is_mocked(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, held_surfaces, held_files_only,
 ):
-    monkeypatch.delenv(cl.ARTIFACTS_DIR_ENV)  # reads this machine's held ORCA surfaces
     monkeypatch.setattr(
         cl, "ln_gamma_infinite_dilution",
         lambda *a, **k: 1.0,
@@ -530,15 +528,16 @@ def test_logp_prints_delta_against_named_water_when_gamma_is_mocked(
     assert "dft=not_run" in text
     assert "solute_sha256=" in text
     assert "ln_gamma_solvent=" in text
+    row = r"delta solvent={} reference=water delta_logd=\S+ route=\S+ param={} "
+    unwrapped = " ".join(text.split())
+    for solvent, parameterisation in (("dichloromethane", "24a"), ("toluene", "2002")):
+        assert re.search(row.format(solvent, parameterisation), unwrapped)
     for line in text.splitlines():
         if "xylene" in line and "delta_logd=" in line:
             raise AssertionError(line)
 
 
-@needs_cosmobase
-def test_logp_unknown_smiles_is_no_validation_basis(tmp_path, monkeypatch):
-    monkeypatch.setenv("DISSOLVE_COSMO_JOBS_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setenv("DISSOLVE_COSMO_ARTIFACTS_DIR", str(tmp_path / "orca"))
+def test_logp_unknown_smiles_is_no_validation_basis(tmp_path, monkeypatch, held_surfaces, held_files_only):
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command(
         "/contaminant logp --smiles CCO --solvents toluene"
@@ -553,9 +552,9 @@ def test_logp_unknown_smiles_is_no_validation_basis(tmp_path, monkeypatch):
     assert "contaminant_mode" not in app.session
 
 
-@needs_held_surfaces
-def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(tmp_path, monkeypatch):
-    monkeypatch.delenv(cl.ARTIFACTS_DIR_ENV)  # reads this machine's held ORCA surfaces
+def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(
+    tmp_path, monkeypatch, held_surfaces, held_files_only,
+):
     monkeypatch.setattr(cl, "ln_gamma_infinite_dilution", lambda *a, **k: 1.0)
     smiles_file = tmp_path / "batch.smi"
     smiles_file.write_text("\n".join([cl.DEP_SMILES, "not_a_smiles", "CCO"]) + "\n")
@@ -1659,6 +1658,60 @@ def test_solvent_file_stem_maps_corpus_names_to_cosmobase():
     assert cl.solvent_file_stem("toluene") == "toluene"      # identity fallback
 
 
+# ------------------------------------- a made-up .cosmo file, for machines without the licensed ones
+
+@pytest.fixture
+def obabel(monkeypatch, tmp_path):
+    """Open Babel if it is installed, else a stand-in with its command line that perceives bonds with RDKit."""
+    pytest.importorskip("rdkit")
+    if HAS_OBABEL:
+        return
+    program = tmp_path / "bin" / "obabel"
+    program.parent.mkdir()
+    program.write_text(f"""#!{sys.executable}
+import sys
+from rdkit import Chem
+from rdkit.Chem import rdDetermineBonds
+assert sys.argv[2:] == ["-oinchikey"]
+molecule = Chem.MolFromXYZFile(sys.argv[1])
+rdDetermineBonds.DetermineBonds(molecule, charge=0)
+print(Chem.MolToInchiKey(molecule))
+""")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(program.parent), prepend=os.pathsep)
+
+
+def _cosmo_file(path: Path, atoms: list[Atom]) -> Path:
+    """The coordinate block as COSMObase files hold it: bohr, lower-case elements, a radius column."""
+    rows = "".join(
+        f"{number:4d} {atom.x / cl.BOHR_TO_ANGSTROM:.12f} {atom.y / cl.BOHR_TO_ANGSTROM:.12f}"
+        f" {atom.z / cl.BOHR_TO_ANGSTROM:.12f}  {atom.element.lower()}  2.00000\n"
+        for number, atom in enumerate(atoms, 1))
+    path.write_text(f"$cosmo_data\n  fepsi=1.0\n$coord_rad\n#atom x y z element radius [A]\n{rows}$screening_charge\n")
+    return path
+
+
+def test_a_cosmo_file_is_read_in_angstrom_and_named_by_its_structure(tmp_path, obabel):
+    """Ortho and para diethyl ester differ in neither formula nor mass, only in what is bonded to what."""
+    atoms, _energy = cl.generate_conformers(cl.DEP_SMILES, n_embed=5)[0]
+    path = _cosmo_file(tmp_path / "diethylphthalate_c0.cosmo", atoms)
+    read = cl.parse_cosmo_geometry(path)
+    assert [atom.element for atom in read] == [atom.element for atom in atoms]
+    for got, wanted in zip(read, atoms):
+        assert (got.x, got.y, got.z) == pytest.approx((wanted.x, wanted.y, wanted.z), abs=1e-9)
+    assert cl.verify_identity(path, cl.DEP_INCHIKEY, scratch=tmp_path) == cl.DEP_INCHIKEY
+    with pytest.raises(cl.CosmoIdentityError, match=cl.DEP_INCHIKEY):
+        cl.verify_identity(path, _TEREPHTHALATES["DEP"][1], scratch=tmp_path)
+
+
+def test_a_cosmo_file_without_coordinates_is_refused(tmp_path):
+    path = tmp_path / "broken.cosmo"
+    for text in ("$cosmo_data\n", "$coord_rad\n#atom x y z element radius [A]\n$screening_charge\n"):
+        path.write_text(text)
+        with pytest.raises(cl.CosmoError, match="coord_rad"):
+            cl.parse_cosmo_geometry(path)
+
+
 # --------------------------------------------- real data, skipped if absent
 
 @pytest.mark.skipif(not HAS_COSMOBASE, reason="COSMObase .cosmo library not present")
@@ -2622,17 +2675,78 @@ def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(tmp_path, monkeypa
     assert trow.get("delta_logd") is None
 
 
-def test_p4b_bridge_uses_argv_list_and_does_not_use_a_shell():
-    src = Path(cl.__file__).read_text()
-    worker = Path(cl.LN_GAMMA_WORKER).read_text()
-    assert "shell=True" not in src
-    assert "shell=True" not in worker
-    assert "shell=False" in src
-    assert "subprocess.run(" in src
-    # SMILES is JSON payload, not interpolated into a shell string.
-    assert "shell=True" not in Path(cl.LN_GAMMA_WORKER).read_text()
-    assert "/tmp/" not in worker
-    assert "world-writable" not in worker
+_STUB_ENGINE = """
+from pathlib import Path
+
+
+class Parameterization:
+    pass
+
+
+class COSMORS:
+    def __init__(self, parameters):
+        self.scale, self.surfaces = parameters.scale, []
+
+    def add_molecule(self, files):
+        self.surfaces.append(float(Path(files[0]).read_text().split("=")[1]))
+
+    def add_job(self, x, T, refst):
+        assert refst == "pure_component"
+        self.factor = self.scale * T * float(x[0])
+
+    def calculate(self):
+        solute, solvent = self.surfaces
+        return {"tot": {"lng": [[(solute - solvent) * self.factor]]}}
+"""
+
+
+def test_p4b_bridge_returns_the_engines_values_through_an_argv_list_and_no_shell(tmp_path, monkeypatch):
+    """A stand-in opencosmorspy in the isolated interpreter: its numbers come back unchanged, and the surfaces reach it
+    as JSON on stdin, so no name of a file is ever read by a shell."""
+    pytest.importorskip("rdkit")
+    package = tmp_path / "engine" / "opencosmorspy"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(_STUB_ENGINE)
+    (package / "parameterization.py").write_text("class openCOSMORS24a:\n    scale = 24.0\n")
+    monkeypatch.setenv("PYTHONPATH", str(package.parent))
+    monkeypatch.setenv(cl.COSMO_PYTHON_ENV, sys.executable)
+    monkeypatch.setitem(sys.modules, "opencosmorspy", None)  # not in this interpreter
+    artifacts, solvents = _dummy_p3_dirs(tmp_path / "a b; $(id)")
+    ethanol = "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"
+    for stem, value in ((ethanol, 1.0), ("dcm", 3.5), ("water", -9.0), ("hexane", 0.25)):
+        _touch(artifacts / f"{stem}_cosmo.solute.orcacosmo", f"value={value}\n")
+    runs = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, command, **options):
+            runs.append({"command": command, "shell": options.get("shell")})
+            super().__init__(command, **options)
+
+        def communicate(self, input=None, timeout=None):
+            runs[-1]["request"] = json.loads(input)
+            return super().communicate(input, timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+
+    def engine(solute, solvent, *, temperature):
+        solute, solvent = (float(Path(path).read_text().split("=")[1]) for path in (solute, solvent))
+        return (solute - solvent) * (24.0 * temperature * 1e-5)
+
+    def compute(**options):
+        return cl.compute_delta_logd(
+            "CCO", ["dichloromethane", "hexane"],
+            artifacts_dir=artifacts, solvents_dir=solvents, **options)
+
+    through_the_bridge = compute()
+    assert runs
+    for run in runs:
+        assert run["command"] == [sys.executable, str(cl.LN_GAMMA_WORKER)] and not run["shell"]
+        assert str(artifacts) in json.dumps(run["request"])
+    assert [row["success"] for row in through_the_bridge["results"]] == [True, True]
+    assert through_the_bridge == compute(ln_gamma=engine)
+    worker = Path(cl.LN_GAMMA_WORKER).read_text()  # a program of its own: what it must not contain is its text
+    for text in ("shell=True", "/tmp/", "world-writable"):
+        assert text not in worker
 
 
 def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
@@ -2792,10 +2906,7 @@ def test_p4c_dep_reuse_serves_held_orca_delta_without_new_dft(tmp_path):
     assert by_key["dichloromethane"]["parameterisation"] == "24a"
 
 
-def test_p4c_identity_changed_refuses_delta(tmp_path):
-    pytest.importorskip("rdkit")
-    if shutil.which("obabel") is None:
-        pytest.skip("obabel is required to perceive identity from xyz")
+def test_p4c_identity_changed_refuses_delta(tmp_path, obabel):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"
 
@@ -3008,10 +3119,7 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     assert row["parameterisation"] != "2002"
 
 
-def test_p4d_identity_changed_refuses_and_does_not_serve_delta(tmp_path):
-    pytest.importorskip("rdkit")
-    if shutil.which("obabel") is None:
-        pytest.skip("obabel is required to perceive identity from xyz")
+def test_p4d_identity_changed_refuses_and_does_not_serve_delta(tmp_path, obabel):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"
 
