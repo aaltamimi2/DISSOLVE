@@ -25,6 +25,7 @@ from dissolve import (
     contaminants,
     separation,
     tea,
+    tea_process_config,
     tea_ranking,
     tea_records,
     tea_schema,
@@ -7838,11 +7839,11 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
     as a default."""
     first = {k: v for k, v in _REVIEW_BASE.items() if k != "solvent_loss_pct"}
     second = {**_REVIEW_BASE, "solvent_loss_pct": 2.0}
-    silent, origin, by_scenario = tea._batch_field_origin([first, second])
+    silent, origin, by_scenario = tea_process_config._batch_field_origin([first, second])
     assert origin["solvent_loss_pct"] == "mixed_by_scenario"
     assert by_scenario["solvent_loss_pct"] == ["default", "supplied"]
     assert "solvent_loss_pct" not in silent
-    basis = tea._evaluate_basis(
+    basis = tea_process_config._evaluate_basis(
         {"success": True, "comparison_rows": []},
         field_origin=origin, silently_defaulted=silent, field_origin_by_scenario=by_scenario,
     )
