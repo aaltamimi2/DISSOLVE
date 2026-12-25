@@ -13,6 +13,7 @@ from .contracts import tool_success
 from .polymer_screens import _DirectionGrid, _rank_screen_candidates
 from .pubchem_readers import _number
 from .safety import (
+    _RISK_PRIORITY,
     SafetySnapshotRefuse,
     _box,
     _grid_gscore,
@@ -64,12 +65,6 @@ def _screening_metric(metric: object, maximum_chem21_score: object) -> str:
     if token == "g_score" and maximum_chem21_score is not None:
         raise _InputError("invalid_metric_filter", "maximum_chem21_score applies only when metric is a CHEM21 score.")
     return token
-
-
-_RISK_PRIORITY = {
-    "not_assessed": 0, "low": 1, "moderate": 2,
-    "incomplete": 3, "high": 4, "critical": 5,
-}
 
 
 def _safety_priority(row: dict[str, Any]) -> tuple[float, ...]:

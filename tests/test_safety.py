@@ -2147,3 +2147,15 @@ def test_a_g_score_change_or_a_gap_of_zero_is_a_value():
     assert data["minimum_comparable_selectivity_points"] < 0
     assert {row["solvent"]: row["selectivity_pct"] for row in data["candidate_substitutions"]}[
         "Tetrahydrofuran (THF)"] == 0
+
+
+def test_a_comparison_and_a_route_substitution_order_the_heating_risks_alike():
+    # Fumaronitrile has no flash point on record: "incomplete" may hide a high risk, "low" does not.
+    data = parse_tool_result(safety.compare_solvent_safety_at_conditions([
+        {"solvent_name": "Benzyl Chloride", "operating_temp_c": 25},
+        {"solvent_name": "Fumaronitrile", "operating_temp_c": 25}]))["data"]
+    assert [row["heating_risk_level"] for row in data["comparison_rows"]] == ["low", "incomplete"]
+    assert data["highest_heating_risk_level"] == "incomplete"
+    assert data["highest_heating_risk_solvents"] == ["Fumaronitrile"]
+    low, incomplete = data["comparison_rows"]
+    assert green_screens._safety_priority(incomplete) > green_screens._safety_priority(low)

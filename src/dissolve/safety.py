@@ -454,6 +454,11 @@ def _toxicity(pubchem: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# The risk levels of _assessment, the worst highest. "incomplete" lacks a flash point or an autoignition temperature,
+# so it may hide a high risk.
+_RISK_PRIORITY = {"not_assessed": 0, "low": 1, "moderate": 2, "incomplete": 3, "high": 4, "critical": 5}
+
+
 def _assessment(operating: Optional[float], physical: Mapping[str, Any]) -> dict[str, Any]:
     """What heating the solvent to the operating temperature means, against its boiling point, flash point,
     autoignition temperature and vapor pressure."""
@@ -1369,8 +1374,7 @@ def compare_solvent_safety_at_conditions(
     source_families = list(dict.fromkeys(
         source for row in rows for source in _model_source_families(row)
     ))
-    risk_order = {"critical": 5, "high": 4, "moderate": 3, "low": 2, "incomplete": 1, "not_assessed": 0}
-    highest = max((row["heating_risk_level"] for row in rows), key=lambda value: risk_order.get(value, 0))
+    highest = max((row["heating_risk_level"] for row in rows), key=lambda value: _RISK_PRIORITY.get(value, 0))
     display = format_safety_comparison(rows, _RANK_RULES[rank_by][1] if rank_by else None)
     ranked_fields: dict[str, Any] = {}
     if rank_by:
