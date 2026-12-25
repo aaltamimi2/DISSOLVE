@@ -432,14 +432,14 @@ def _within(cand: Candidate, limits: Mapping[str, tuple[str, float]] | None) -> 
 
 def solver_name() -> str | None:
     """The MILP solver on this machine, or None when only enumeration is available."""
+    installed = next((name for name in ("scip", "highs", "cbc", "glpk") if shutil.which(name)), None)
+    if installed is None:
+        return None  # checked first: importing Pyomo takes most of a second
     try:
-        import pyomo.environ as pyo  # noqa: F401
+        import pyomo.environ  # noqa: F401
     except ImportError:
         return None
-    for name in ("scip", "highs", "cbc", "glpk"):
-        if shutil.which(name):
-            return name
-    return None
+    return installed
 
 
 def solve_milp(
