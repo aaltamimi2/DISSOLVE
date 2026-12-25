@@ -3188,6 +3188,25 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     assert row["parameterisation"] != "2002"
 
 
+def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
+    """Neither the check against a literature logP nor a solute's job needs the licensed file of the same solvent."""
+    pytest.importorskip("rdkit")
+    artifacts, _solvents = _dummy_p3_dirs(tmp_path)
+    folders = dict(artifacts_dir=artifacts, solvents_dir=tmp_path / "no-cosmobase")
+    assert cl.resolve_solvent("octanol", **folders)["error_code"] == "solvent_not_available"
+    cl.submit_solvent_dft_job("octanol", jobs_dir=tmp_path / "jobs", artifacts_dir=artifacts,
+                              runner=_p4d_fake_runner(artifacts), background=False)
+    octanol = cl.resolve_solvent("n-octanol", **folders)
+    assert octanol["success"] is True and octanol["cosmobase"]["available"] is False
+    assert octanol["orca"] == {"available": True, "route": cl.ORCA_ROUTE, "parameterisation": "24a"}
+    sanity = cl.octanol_water_sanity(cl.DEP_SMILES, 2.5, ln_gamma=lambda *a, **k: 0.0, **folders)
+    assert sanity["success"] is True and sanity["route"] == cl.ORCA_ROUTE
+    job = cl.submit_solute_dft_job(cl.DEP_SMILES, ["octanol"], jobs_dir=tmp_path / "jobs", background=False,
+                                   ln_gamma=lambda *a, **k: 0.0, **folders)
+    assert job["held_solvents"] == ["1-octanol"] and job["refusals"] == []
+    assert cl.resolve_solvent("toluene", **folders)["error_code"] == "solvent_not_available"
+
+
 def test_p4d_identity_changed_refuses_and_does_not_serve_delta(tmp_path, obabel):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"

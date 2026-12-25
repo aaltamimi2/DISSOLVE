@@ -963,9 +963,11 @@ def cosmotherm_file_for(
 
 
 def resolve_solvent(
-    name: str, *, solvents_dir: str | Path | None = None,
+    name: str, *, solvents_dir: str | Path | None = None, artifacts_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Which routes can serve this solvent. No DFT. No silent fallback.
+
+    The ORCA route serves its table solvents and any other solvent whose surface a job has made (1-octanol).
 
     A COSMObase hit is labelled 2002 / Turbomole and is never presented as 24a.
     ``xylene`` does not become ``o-xylene``. A missing name is
@@ -973,7 +975,7 @@ def resolve_solvent(
     """
     query = "" if name is None else str(name).strip()
     key = canonical_solvent_key(query)
-    orca = bool(key) and key in ORCA_ROUTE_SOLVENTS
+    orca = key in ORCA_ROUTE_SOLVENTS or orca_solvent_cosmo_path(key, artifacts_dir=artifacts_dir) is not None
     cosmotherm = cosmotherm_file_for(key, solvents_dir=solvents_dir) if key else None
     payload: dict[str, Any] = {
         "query": query,
@@ -1428,7 +1430,7 @@ def _classify_job_solvents(
     missing_orca: list[dict[str, Any]] = []
     unavailable: list[dict[str, Any]] = []
     for name in solvents:
-        row = resolve_solvent(name, solvents_dir=solvents_dir)
+        row = resolve_solvent(name, solvents_dir=solvents_dir, artifacts_dir=artifacts_dir)
         if not row.get("success"):
             unavailable.append(row)
             continue
@@ -1939,7 +1941,7 @@ def compute_delta_logd(
     ref_name = str(reference).strip() if reference is not None else "water"
     if not ref_name:
         ref_name = "water"
-    ref_row = resolve_solvent(ref_name, solvents_dir=solvents_dir)
+    ref_row = resolve_solvent(ref_name, solvents_dir=solvents_dir, artifacts_dir=artifacts_dir)
     payload = {
         **ingested,
         "success": True,
@@ -1956,7 +1958,7 @@ def compute_delta_logd(
         payload["validation_status"] = VALIDATION_NO_BASIS
         payload["validated_ok"] = False
         return payload
-    solvent_rows = [resolve_solvent(name, solvents_dir=solvents_dir) for name in solvents]
+    solvent_rows = [resolve_solvent(name, solvents_dir=solvents_dir, artifacts_dir=artifacts_dir) for name in solvents]
     known: dict[tuple, float] = {}
     if ln_gamma is None:
         served = [row["solvent_key"] for row in solvent_rows if row["success"]]
