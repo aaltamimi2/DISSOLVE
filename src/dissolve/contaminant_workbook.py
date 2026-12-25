@@ -12,14 +12,14 @@ from typing import Any, Mapping, Optional, Sequence
 
 import duckdb
 
-from . import safety
+from . import plastchem_store, safety
 from . import thermodynamics as thermo
 from .contaminants import (
     _ASSET_SHA256, _DEFAULT_DISSOLUTION_MIN, _DEFAULT_PRECIPITATION_THRESHOLD, _connection, _families, _finite,
     _polymer_status, _solvent_keys, default_thresholds,
 )
 from .contracts import parse_tool_result, tool_error, tool_success
-from .plastchem_store import _in_plastchem, _items, _key
+from .plastchem_store import _in_plastchem, _key, _known_aliases
 from .tool_inputs import _polymer_ambiguity_error
 
 _LOCAL = threading.local()
@@ -57,6 +57,31 @@ def _logd_passes(logd: Optional[float]) -> bool:
 def _at_default_thresholds(inputs: Mapping[str, Any], *, include_precipitation: bool) -> bool:
     defaults = default_thresholds(include_precipitation=include_precipitation)
     return all(inputs[key] == value for key, value in defaults.items())
+
+
+_MOST_COMMAS = 52  # in one name of the data, a PlastChem systematic name
+
+
+def _split_names(text: str) -> list[str]:
+    """The names in comma-separated text. A name can hold commas itself ("1,2-propanediol", "nylon 6,6"), so pieces
+    that together are one known name stay together, the longest such run first."""
+    pieces, names = [piece for piece in text.split(",") if piece.strip()], []
+    while pieces:
+        runs = [",".join(pieces[:count]).strip() for count in range(min(len(pieces), _MOST_COMMAS + 1), 1, -1)]
+        in_release = _known_aliases(runs)
+        names.append(next((run for run in runs if _key(run) in in_release or _is_curated_name(run)), pieces[0]))
+        del pieces[:names[-1].count(",") + 1]
+    return names
+
+
+def _is_curated_name(name: str) -> bool:
+    return (_key(name) in _contaminant_lookup() or _solvent_in_workbook(name)
+            or bool(thermo.expand_polymer_identity(name)))
+
+
+def _items(value: str | Sequence[str] | None) -> list[str]:
+    """The contaminants, solvents or polymers of a list argument."""
+    return plastchem_store._items(value, _split_names)
 
 
 @dataclass(frozen=True)

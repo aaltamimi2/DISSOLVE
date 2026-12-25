@@ -5521,3 +5521,46 @@ def test_a_solvent_outside_the_panel_is_refused_with_the_whole_panel():
     out = _data(contaminants.lookup_plastchem_contaminants(["bisphenol A"], "1-butanol"))
     assert out["error_code"] == "solvent_not_in_panel" and len(out["panel_solvents"]) == 32
     assert all(solvent in out["error"] for solvent in out["panel_solvents"])
+
+
+def _comma_names() -> list[str]:
+    """Every name with a comma that the curated data and the polymers have, and one in fifty of PlastChem's."""
+    release = [row[0] for row in contaminants._plastchem().execute(
+        "SELECT DISTINCT alias FROM aliases WHERE alias LIKE '%,%' ORDER BY alias").fetchall()]
+    assert max(name.count(",") for name in release) == C._MOST_COMMAS
+    polymers = [name for record in thermodynamics.POLYMER_IDENTITIES.values() for name in record.get("aliases", ())]
+    curated = [*C._contaminant_lookup(), *sorted(C._workbook().solvent_labels), *polymers]
+    return [name for name in curated if "," in name] + release[::50]
+
+
+def test_a_name_with_commas_stays_whole_in_comma_separated_text():
+    names = _comma_names()
+    assert {"1,2-propanediol", "n,n-dimethylformamide", "nylon 6,6", "ammonium 4,8-dioxa-3h-perfluorononanoate",
+            "sodium dodecafluoro-3h-4, 8-dioxanonanoate"} <= set(names) and len(names) > 80
+    for name in names:
+        assert C._items(name) == [name]
+        assert C._items(f"PFOA,{name}, toluene") == ["PFOA", name, "toluene"]
+    assert C._items("nylon 6, nylon 6,6") == ["nylon 6", "nylon 6,6"]
+    assert C._items("1,2-propanediol,2,3-dihydropyran") == ["1,2-propanediol", "2,3-dihydropyran"]
+
+
+def test_text_without_such_a_name_is_split_at_every_comma_and_lists_are_not_split():
+    names = [*C._contaminant_lookup(), *sorted(C._workbook().solvent_labels), "PFAS", "unobtainium"]
+    plain = [name for name in names if "," not in name]
+    for first, second in zip(plain, plain[1:]):
+        assert C._items(f" {first},, {second} ,") == [first, second]
+    assert C._items(["1", "2-propanediol", "water, ethanol"]) == ["1", "2-propanediol", "water, ethanol"]
+    assert C._items('["1,2-propanediol", "water, ethanol"]') == ["1,2-propanediol", "water, ethanol"]
+
+
+@pytest.mark.parametrize(("text", "as_list"), [
+    ({"solvents": "ethanol, 1,2-propanediol"}, {"solvents": ["ethanol", "1,2-propanediol"]}),
+    ({"other_polymers": "nylon 6,6"}, {"other_polymers": ["nylon 6,6"]}),
+    ({"contaminants": "2,3,3,3-Tetrafluoro-2-(heptafluoropropoxy)propanoic acid, PFOA"},
+     {"contaminants": ["2,3,3,3-Tetrafluoro-2-(heptafluoropropoxy)propanoic acid", "PFOA"]}),
+    ({"contaminants": "1,6-hexanediyl dioleate"}, {"contaminants": ["1,6-hexanediyl dioleate"]}),  # PlastChem has it
+])
+def test_the_removal_screens_answer_alike_for_text_and_for_a_list(text, as_list):
+    asked = {"target_polymer": "PVC", "contaminants": ["PFOA"], "solvents": ["ethanol"]}
+    for screen in (C.screen_contaminant_leaching, C.screen_contaminant_strap_removal):
+        assert screen(**{**asked, **text}) == screen(**{**asked, **as_list})

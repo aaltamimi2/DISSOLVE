@@ -122,6 +122,16 @@ def _resolve_plastchem(con: duckdb.DuckDBPyConnection, requested: Sequence[str]
     return chosen, families, unknown, ambiguous
 
 
+def _known_aliases(names: Iterable[str]) -> set[str]:
+    """The names, folded, that the release knows a contaminant by, computed or not."""
+    con = _plastchem()
+    folded = sorted(set(map(_key, names)))
+    if con is None or not folded:
+        return set()
+    return {row[0] for row in con.execute(
+        "SELECT alias FROM aliases WHERE alias IN (SELECT unnest(?))", [folded]).fetchall()}
+
+
 def _in_plastchem(names: Sequence[str]) -> list[str]:
     """The names the PlastChem screen computes, contaminants or families. A workbook screen that refuses them says so,
     so the agent can turn to it."""
