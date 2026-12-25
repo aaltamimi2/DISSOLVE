@@ -1785,6 +1785,26 @@ def _strict_verifier(turn: _TurnModel) -> Callable[[str], str]:
     return verify
 
 
+def _provider_error_text(error: Exception) -> str:
+    if isinstance(error, MissingProviderKey):
+        return str(error)
+    if type(error).__name__ == "RateLimitError":  # still limited after complete() waited: say so plainly
+        return ("The model is busy right now: its provider's per-minute request limit for this site "
+                "stayed used up for over two minutes. Please try again in a minute.")
+    return f"provider error: {type(error).__name__}: {error}"
+
+
+def _call_arguments(call: dict[str, Any]) -> dict[str, Any]:
+    """A call's arguments. Some models encode them twice, so they can arrive as text; text that is not JSON is dropped."""
+    args = call.get("args") or {}
+    if isinstance(args, str):
+        try:
+            return json.loads(args)
+        except json.JSONDecodeError:
+            return {}
+    return args
+
+
 def run_turn(
     query: str, *, session: dict, model: str, messages: list | None = None,
     on_event: Callable[[ToolEvent], None] | None = None,
@@ -1794,39 +1814,30 @@ def run_turn(
     """One user turn: tool calls until the model answers. ``run_tool`` stands in for dispatch, as the command line does
     to have a person confirm a plant first."""
     schemas = tool_schemas(session)
-    if messages is None:
-        msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": query}]
-    else:
-        msgs = messages
-        if not msgs or msgs[0].get("role") != "system":
-            msgs.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-        msgs.append({"role": "user", "content": query})
+    msgs = [] if messages is None else messages
+    if not msgs or msgs[0].get("role") != "system":
+        msgs.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+    msgs.append({"role": "user", "content": query})
     trace: list[ToolEvent] = []
     rounds = 0
     acc = []
     cap = _tool_round_cap()
+
+    def ask(sent: list, **more: Any) -> dict[str, Any]:
+        return _until_finished(lambda: complete(
+            sent, schemas, model=model, api_base=api_base, api_key_env=api_key_env, **more), acc)
+
+    def finish(answer: str, status: str) -> TurnResult:
+        return TurnResult(answer=answer, status=status, tool_trace=trace, turn_record=tid, tool_rounds=rounds,
+                          usage=_fold_usage(acc))
+
     with bind_tool_session(session) as bound, _turn_model(_TurnModel(model, api_base, api_key_env, query, acc)):
         tid = open_turn_record(bound)
         for _ in range(cap):
             try:
-                reply = _until_finished(
-                    lambda: complete(msgs, schemas, model=model, api_base=api_base, api_key_env=api_key_env), acc)
-            except MissingProviderKey as e:
-                return TurnResult(
-                    answer=str(e), status="provider_error",
-                    tool_trace=trace, turn_record=tid, tool_rounds=rounds,
-                    usage=_fold_usage(acc),
-                )
+                reply = ask(msgs)
             except Exception as e:
-                answer = f"provider error: {type(e).__name__}: {e}"
-                if type(e).__name__ == "RateLimitError":  # still limited after complete() waited: say so plainly
-                    answer = ("The model is busy right now: its provider's per-minute request limit for this site "
-                              "stayed used up for over two minutes. Please try again in a minute.")
-                return TurnResult(
-                    answer=answer,
-                    status="provider_error", tool_trace=trace, turn_record=tid,
-                    tool_rounds=rounds, usage=_fold_usage(acc),
-                )
+                return finish(_provider_error_text(e), "provider_error")
             acc.append(reply.get("usage"))
             calls, text = reply.get("tool_calls") or [], reply.get("text") or ""
             if not calls:
@@ -1836,61 +1847,39 @@ def run_turn(
                 else:
                     text = (_LENGTH_LEAD if cut else "") + _plain_math(_complete_tables(text))
                 msgs.append({"role": "assistant", "content": text})
-                return TurnResult(
-                    answer=text, status="answer_cut_short" if cut else "ok", tool_trace=trace,
-                    turn_record=tid, tool_rounds=rounds, usage=_fold_usage(acc),
-                )
+                return finish(text, "answer_cut_short" if cut else "ok")
             rounds += 1
             calls, guard_note = _guarded_calls(calls)
             msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
             for n, call in enumerate(calls):
-                args = call.get("args") or {}
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = {}
+                args = _call_arguments(call)
                 result = (run_tool or dispatch)(call["name"], **args)
                 event = ToolEvent(name=call["name"], args=args, result=result)
                 trace.append(event)
                 if on_event:
                     on_event(event)
-                sent = {**result, "reply_note": guard_note} if guard_note and n == 0 and isinstance(result, dict) else result
                 msgs.append({
-                    "role": "tool", "tool_call_id": call.get("id"),
-                    "name": call["name"], "content": json.dumps(sent),
+                    "role": "tool", "tool_call_id": call.get("id"), "name": call["name"],
+                    "content": json.dumps({**result, "reply_note": guard_note} if guard_note and n == 0 else result),
                 })
             try:
                 compact_messages(msgs, bound, window=context_window(model))
             except CompactionBudgetError as e:
-                return TurnResult(
-                    answer=str(e), status="compaction_error",
-                    tool_trace=trace, turn_record=tid, tool_rounds=rounds,
-                    usage=_fold_usage(acc),
-                )
+                return finish(str(e), "compaction_error")
         # The round limit: one closing call with no tools, so what was retrieved still becomes an answer.
-        closing = msgs + [{"role": "user", "content": _CLOSING_NOTE.format(rounds=cap)}]
         try:
-            reply = _until_finished(lambda: complete(closing, schemas, model=model, api_base=api_base,
-                                                     api_key_env=api_key_env, tool_choice="none"), acc)
+            reply = ask(msgs + [{"role": "user", "content": _CLOSING_NOTE.format(rounds=cap)}], tool_choice="none")
         except Exception:  # noqa: BLE001  a failed closing call leaves the limit message, never a crash
-            reply = None
-        text = ((reply or {}).get("text") or "").strip()
-        if reply is not None:
+            reply = {}
+        else:
             acc.append(reply.get("usage"))
-        cut = (reply or {}).get("cut_short")
+        text, cut = (reply.get("text") or "").strip(), reply.get("cut_short")
         if text and not reply.get("tool_calls") and (not cut or cut in _LENGTH_REASONS):
             text = _PARTIAL_LEAD.format(rounds=cap) + (_LENGTH_LEAD if cut else "") + _plain_math(_complete_tables(text))
             msgs.append({"role": "assistant", "content": text})
-            return TurnResult(
-                answer=text, status="round_cap", tool_trace=trace, turn_record=tid,
-                tool_rounds=rounds, usage=_fold_usage(acc),
-            )
-        return TurnResult(
-            answer=f"round cap ({cap}) reached; see the tool trace for what was retrieved. No guessed answer.",
-            status="round_cap", tool_trace=trace, turn_record=tid,
-            tool_rounds=rounds, usage=_fold_usage(acc),
-        )
+            return finish(text, "round_cap")
+        return finish(f"round cap ({cap}) reached; see the tool trace for what was retrieved. No guessed answer.",
+                      "round_cap")
 
 def _main() -> None:
     import argparse
