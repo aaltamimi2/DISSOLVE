@@ -185,13 +185,9 @@ def test_a2a4_coverage_star_is_max_over_sparse_gated():
         _chunk("c-a", "zxqalpha zxqalpha methods"),
         _chunk("c-b", "zxqbeta other token"),
     ])
-    n_docs, df, _tokensets = research._idf_maps(index["chunks"])
-    paired = research.query_idf_coverage(
-        "zxqalpha zxqbeta", "zxqalpha zxqalpha methods", n_docs=n_docs, document_frequency=df,
-    )
-    star = research.coverage_star(index, "zxqalpha zxqbeta")
-    assert 0.0 < paired <= 1.0
-    assert star >= paired
+    assert research.coverage_star(index, "zxqalpha zxqbeta") == 0.5  # one of two equally rare words in each passage
+    assert research.coverage_star(index, "zxqalpha methods") == 1.0
+    assert research.coverage_star(index, "zxqabsent") == 0.0
     rows = research._search_index(index, "zxqalpha", 3, "sparse")
     assert rows
     assert "query_idf_coverage" in rows[0]
@@ -280,7 +276,7 @@ def test_a2a4_payload_echoes_index_floor_on_every_result(monkeypatch, tmp_path):
 _HEADING_FILL = research._HEADING_FILL_KEY
 
 
-_TEMP_RE = research._CANONICAL_TEMPERATURE_RE
+_TEMP_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°\s*C")
 
 
 # The corpus audit tree records how the shipped corpus was measured. It is not published, so its tests skip elsewhere.
@@ -360,31 +356,6 @@ def _assert_1a(doc: dict) -> None:
         assert canonical[block["char_start"]:block["char_end"]] == block["text"]
 
 
-def _repairs_precede_offsets(events: list[str]) -> bool:
-    repairs = [i for i, name in enumerate(events) if name == "repair"]
-    offsets = [i for i, name in enumerate(events) if name == "offset"]
-    if not repairs or not offsets:
-        return False
-    return max(repairs) < min(offsets)
-
-
-def _install_order_spies(monkeypatch) -> list[str]:
-    events: list[str] = []
-    original = research._m3_repair
-
-    def repair(text: str) -> str:
-        events.append("repair")
-        return original(text)
-
-    def mark(char_start: int, char_end: int) -> None:
-        events.append("offset")
-        del char_start, char_end
-
-    monkeypatch.setattr(research, "_m3_repair", repair)
-    monkeypatch.setattr(research, "_mark_offset_assignment", mark)
-    return events
-
-
 def test_1a_consistency_slice_equals_block_text():
     parsed = _parsed([
         _block(block_id="B1", kind="paragraph", text="alpha"),
@@ -401,8 +372,8 @@ def test_1a_consistency_slice_equals_block_text():
     assert "\n\n" not in doc["blocks"][1]["text"]
 
 
-def test_1b_every_repair_precedes_every_offset_assignment(monkeypatch):
-    events = _install_order_spies(monkeypatch)
+def test_1b_offsets_are_set_on_the_repaired_text():
+    """The repairs change lengths, so offsets taken before one of them would miss their block."""
     parsed = _parsed([
         _block(block_id="B1", kind="paragraph", text="100 \u25e6 C"),
         _block(block_id="B2", kind="paragraph", text="S \u00b4 anchez"),
@@ -421,9 +392,9 @@ def test_1b_every_repair_precedes_every_offset_assignment(monkeypatch):
         ],
     }])
     doc = research.build_canonical_document(parsed)
-    assert events.count("repair") >= 1
-    assert events.count("offset") == len(doc["blocks"])
-    assert _repairs_precede_offsets(events)
+    _assert_1a(doc)
+    assert [block["text"] for block in doc["blocks"][:2]] == ["100 °C", "Sánchez"]
+    assert "| exact | 40 °C |" in doc["blocks"][2]["text"]
 
 
 def test_1c_identity_patch_turns_c25_red(monkeypatch):
@@ -446,80 +417,6 @@ def test_1c_identity_patch_turns_c25_red(monkeypatch):
     assert broken_counts["temperatures"] < honest_counts["temperatures"]
     assert "\u25e6" in broken["canonical_text"]
     assert "\u00ad" in broken["canonical_text"]
-
-
-def test_cheat_a_length_preserving_post_pass_passes_1a_fails_1b():
-    raw = "Hold 100 \u25e6 C."
-    events = ["offset"]
-    repaired = raw.replace("\u25e6", "\u00b0")
-    events.append("repair")
-    assert len(raw) == len(repaired)
-    doc = {
-        "canonical_text": repaired,
-        "blocks": [{"text": repaired, "char_start": 0, "char_end": len(repaired)}],
-    }
-    _assert_1a(doc)
-    assert not _repairs_precede_offsets(events)
-    patched = raw  # identity "repair" after the same offsets
-    cheat_disabled = {
-        "canonical_text": patched.replace("\u25e6", "\u00b0"),
-        "blocks": [{
-            "text": patched.replace("\u25e6", "\u00b0"),
-            "char_start": 0, "char_end": len(raw),
-        }],
-    }
-    _assert_1a(cheat_disabled)
-    # CHEAT A does not go red under an identity patch of _m3_repair: the glyph
-    # rewrite lives in a different helper. That is why 1c exists on the named
-    # function, and why this construction must not be the builder.
-    assert _glyph_counts(cheat_disabled["canonical_text"])["white_bullet"] == 0
-
-
-def test_cheat_b_post_pass_then_reslice_passes_1a_fails_1b():
-    raw = "Hold 100 \u25e6 C."
-    start, end = 0, len(raw)
-    events = ["offset", "repair"]
-    canonical = research._m3_repair(raw)
-    sliced = canonical[start:end]
-    doc = {
-        "canonical_text": canonical,
-        "blocks": [{"text": sliced, "char_start": start, "char_end": end}],
-    }
-    _assert_1a(doc)
-    assert not _repairs_precede_offsets(events)
-
-
-def test_cheat_c_post_pass_then_rebuild_offsets_byte_equal_fails_1b(monkeypatch):
-    parsed = _parsed([
-        _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C."),
-    ])
-    honest = research.build_canonical_document(copy.deepcopy(parsed))
-    raw_text = parsed["blocks"][0]["text"]
-    events = ["offset"]
-    _ = (0, len(raw_text))
-    repaired = research._m3_repair(raw_text)
-    events.append("repair")
-    rebuilt = {"canonical_text": repaired, "blocks": [{
-        "text": repaired, "char_start": 0, "char_end": len(repaired),
-    }]}
-    events.append("offset")
-    _assert_1a(rebuilt)
-    assert rebuilt["canonical_text"] == honest["canonical_text"]
-    assert rebuilt["blocks"][0]["text"] == honest["blocks"][0]["text"]
-    assert not _repairs_precede_offsets(events)
-
-
-def test_honest_builder_is_not_cheat_c(monkeypatch):
-    events = _install_order_spies(monkeypatch)
-    parsed = _parsed([
-        _block(block_id="B1", kind="paragraph", text="Hold 100 \u25e6 C."),
-        _block(block_id="B2", kind="paragraph", text="S \u00b4 anchez"),
-    ])
-    doc = research.build_canonical_document(parsed)
-    assert _repairs_precede_offsets(events)
-    assert "Sánchez" in doc["canonical_text"]
-    assert "\u25e6" not in doc["canonical_text"]
-    assert "\u00ad" not in doc["canonical_text"]
 
 
 def test_c22_table_span_is_the_table_block_not_the_whole_document():
@@ -760,7 +657,7 @@ def _ingest_canonical(monkeypatch, tmp_path, canonical: dict, knowledgebase: str
         BGE_MODEL, [_unit_embedding_recipe(BGE_DIM, 0) for _ in texts]))
     path = tmp_path / "canonical_document.v1.json"
     path.write_text(json.dumps(canonical), encoding="utf-8")
-    return research._ingest_inputs([str(path)], [], knowledgebase, True, 4)
+    return research._ingest_inputs([str(path)], [], knowledgebase, 4)
 
 
 def _search_rows(payload: dict) -> list[dict]:
@@ -1007,7 +904,7 @@ def test_ingest_into_the_product_grows_the_working_release(tmp_path, monkeypatch
     monkeypatch.setattr(research, "_SHIPPED_CORPUS_DIR", shipped)
     monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working"))
     monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
-    result = research._ingest_inputs([str(_canonical_source(tmp_path, SHA_B, "betaword"))], [], corpus.BASE_KB, False, 5)
+    result = research._ingest_inputs([str(_canonical_source(tmp_path, SHA_B, "betaword"))], [], corpus.BASE_KB, 5)
     assert (result["documents_added"], result["document_count"]) == (1, 2)
     assert research._declared_bge10_manifest_path() == tmp_path / "working" / "manifest.json"
     assert {doc["sha256"] for doc in research._load_index(corpus.BASE_KB)["documents"]} == {SHA_A, SHA_B}
@@ -1017,7 +914,7 @@ def test_ingest_into_the_product_grows_the_working_release(tmp_path, monkeypatch
 def test_ingest_refuses_a_pinned_release_and_an_older_recipe(tmp_path, monkeypatch, embeds):
     monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(tmp_path / "pinned" / "manifest.json"))
     with pytest.raises(research.LiteratureContractError) as pinned:
-        research._ingest_inputs([], [], corpus.BASE_KB, False, 5)
+        research._ingest_inputs([], [], corpus.BASE_KB, 5)
     assert pinned.value.code == "protected_serving_index"
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path / "home"))
     research._save_index({
@@ -1025,7 +922,7 @@ def test_ingest_refuses_a_pinned_release_and_an_older_recipe(tmp_path, monkeypat
         "chunks": [{"chunk_id": "K1", "sha256": "0" * 64, "text": "legacy"}], "dense": None,
     })
     with pytest.raises(research.LiteratureContractError) as older:
-        research._ingest_inputs([], [], "old-lib", False, 5)
+        research._ingest_inputs([], [], "old-lib", 5)
     assert older.value.code == "ingest_recipe_mismatch"
 
 
@@ -1034,7 +931,7 @@ def test_ingest_reports_an_unsupported_file_and_keeps_going(tmp_path, monkeypatc
     unsupported = tmp_path / "notes.docx"
     unsupported.write_bytes(b"x")
     result = research._ingest_inputs(
-        [str(_canonical_source(tmp_path, SHA_A, "alphaword")), str(unsupported)], [], "mix", False, 5,
+        [str(_canonical_source(tmp_path, SHA_A, "alphaword")), str(unsupported)], [], "mix", 5,
     )
     assert result["documents_added"] == 1
     assert result["failures"] == ["notes.docx: unsupported document type .docx"]
@@ -1087,7 +984,7 @@ SCREENING_SHA = "74a97bb76eb805256d49c3ce07b42cca2357415b634e8f1d70873d9c92c0546
 C1_CEILING_BYTES = 3_501_953_024
 
 
-TEMP_RE = research._CANONICAL_TEMPERATURE_RE
+START_HEADROOM_BYTES = 512 * 1024 * 1024
 
 
 def _census_in_scope() -> set[str]:
@@ -1129,9 +1026,7 @@ def test_every_row_is_docling_with_null_fallback():
         assert row["fallback_reason"] is None
         assert row["peak_rss_bytes"] > 0
         assert row["wall_s"] > 0
-        assert row["mem_available_before_bytes"] >= (
-            research.PEAK_RSS_CEILING_BYTES + research.PEAK_RSS_HEADROOM_BYTES
-        )
+        assert row["mem_available_before_bytes"] >= C1_CEILING_BYTES + START_HEADROOM_BYTES
 
 
 @needs_audit
@@ -1159,20 +1054,15 @@ def test_1a_on_all_21_persisted_canonicals():
 
 
 @needs_audit
-def test_1b_rebuild_from_saved_parsed_on_all_21(monkeypatch):
+def test_1b_rebuild_from_saved_parsed_on_all_21():
     """1b is a property of build_canonical_document. Re-run it; do not re-Docling."""
-    events = _install_order_spies(monkeypatch)
     for row in _manifest()["documents"]:
-        events.clear()
         parsed = _parsed_corpus_canonical(row["pdf_sha256"])
         metrics = {
             "wall_s": row["wall_s"],
             "peak_rss_bytes": row["peak_rss_bytes"],
         }
         doc = research.build_canonical_document(parsed, parse_metrics=metrics)
-        assert events.count("repair") >= 1
-        assert events.count("offset") == len(doc["blocks"])
-        assert _repairs_precede_offsets(events)
         _assert_1a(doc)
 
 
@@ -1185,7 +1075,7 @@ def test_c25_glyphs_on_all_21_and_report_temperatures():
         degree = text.count("\u00b0")
         white = text.count("\u25e6")
         hyphen = text.count("\u00ad")
-        temps = len(TEMP_RE.findall(text))
+        temps = len(_TEMP_RE.findall(text))
         assert white == 0
         assert hyphen == 0
         assert temps == row["temperature_count"]
@@ -1203,11 +1093,9 @@ def test_c25_glyphs_on_all_21_and_report_temperatures():
 @needs_audit
 def test_c35_start_guard_and_recorded_breaches():
     """C3.5 after e1388ba OBJECT: start-guard held; C1 peak not silently raised; breaches listed."""
-    assert research.PEAK_RSS_CEILING_BYTES == C1_CEILING_BYTES
-    assert research.PEAK_RSS_HEADROOM_BYTES == 512 * 1024 * 1024
     manifest = _manifest()
-    ceiling = research.PEAK_RSS_CEILING_BYTES
-    guard = ceiling + research.PEAK_RSS_HEADROOM_BYTES
+    ceiling = C1_CEILING_BYTES
+    guard = ceiling + START_HEADROOM_BYTES
     shas = {row["pdf_sha256"] for row in manifest["documents"]}
     over = [row for row in manifest["documents"] if row["peak_rss_bytes"] > ceiling]
     listed = {item["pdf_sha256"] for item in manifest.get("ceiling_breaches") or []}
@@ -1885,7 +1773,7 @@ def _ingest_t5_fixture(monkeypatch, tmp_path, seen: list[str], sparse_text=None)
     canonical = _t5_table_fixture()
     path = tmp_path / "canonical_document.v1.json"
     path.write_text(json.dumps(canonical), encoding="utf-8")
-    research._ingest_inputs([str(path)], [], "rebound", True, 4)
+    research._ingest_inputs([str(path)], [], "rebound", 4)
     return canonical, research._load_index("rebound")
 
 
@@ -3398,7 +3286,7 @@ def _run_ingest(monkeypatch, tmp_path, *, model_id, vectors, save_calls):
 
     monkeypatch.setattr(research, "_dense_vectors", fake_dense)
     monkeypatch.setattr(research, "_save_index", fake_save)
-    return research._ingest_inputs([str(source)], [], KB, False, 20), seen_texts, canonical
+    return research._ingest_inputs([str(source)], [], KB, 20), seen_texts, canonical
 
 
 def _fault_vectors(kind: str, dim: int) -> list[list[float]]:

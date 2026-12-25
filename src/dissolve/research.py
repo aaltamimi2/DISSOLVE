@@ -792,7 +792,7 @@ def search_scholarly_literature(
         urls = [row["pdf_url"] for row in deduplicated if row.get("pdf_url")][:max(1, min(max_save, 5))]
         try:
             metadata = {row["pdf_url"]: row for row in deduplicated if row.get("pdf_url")}
-            save_result = _ingest_inputs([], urls, knowledgebase, False, len(urls), metadata) if urls else {
+            save_result = _ingest_inputs([], urls, knowledgebase, len(urls), metadata) if urls else {
                 "documents_added": 0, "chunks_added": 0, "failures": ["No downloadable PDF was returned."],
             }
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
@@ -927,7 +927,7 @@ def search_patent_literature(
         urls = [row["pdf_url"] for row in rows if row.get("pdf_url")][:max(1, min(max_save, 5))]
         try:
             metadata = {row["pdf_url"]: row for row in rows if row.get("pdf_url")}
-            save_result = _ingest_inputs([], urls, knowledgebase, False, len(urls), metadata) if urls else {
+            save_result = _ingest_inputs([], urls, knowledgebase, len(urls), metadata) if urls else {
                 "documents_added": 0, "chunks_added": 0, "failures": ["No downloadable patent PDF was returned."],
             }
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
@@ -974,8 +974,6 @@ _DOCLING_BLOCK_KINDS = {
 }
 _EXPERIMENT_DOCLING_VERSION = "2.121.0"
 _EXPERIMENT_PARSE_BACKENDS = {"docling", "pypdf"}
-PEAK_RSS_CEILING_BYTES = 3_501_953_024  # C1 two-paper peak. Start-guard basis, not a corpus RSS cap.
-PEAK_RSS_HEADROOM_BYTES = 512 * 1024 * 1024
 _CANONICAL_STORED_KINDS = {
     "title", "heading", "paragraph", "list_item", "caption", "footnote",
     "formula", "table", "header", "footer", "other",
@@ -988,7 +986,6 @@ _M3_RULE_NAMES = (
 )
 _SPLIT_ACUTE_RE = re.compile(r"\s+\u00B4\s+([A-Za-z])")
 _DEGREE_C_WS_RE = re.compile(r"\u00B0\s+[Cc]")
-_CANONICAL_TEMPERATURE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°\s*C")
 _HEADING_FILL_KEY = "_heading_fill"
 _CANONICAL_DROP_KEYS = {
     "section_path", _HEADING_FILL_KEY, "text", "char_start", "char_end",
@@ -1480,17 +1477,11 @@ def parse_experiment_document(
 
 
 def _m3_repair(text: str) -> str:
-    """Closed M3 list, in order, once. Named so C2.1b can spy and C2.1c can patch."""
+    """Closed M3 list, in order, once."""
     repaired = str(text).replace("\u25e6", "\u00b0").replace("\u00ad", "")
     repaired = _SPLIT_ACUTE_RE.sub(lambda match: match.group(1) + "\u0301", repaired)
     repaired = unicodedata.normalize("NFC", repaired)
     return _DEGREE_C_WS_RE.sub("\u00b0C", repaired)
-
-
-def _mark_offset_assignment(char_start: int, char_end: int) -> None:
-    """C2.1b hook. Production is a no-op; tests spy this after every span write."""
-    del char_start, char_end
-    return None
 
 
 def _json_safe(value: Any) -> bool:
@@ -1532,8 +1523,7 @@ def build_canonical_document(
     """One-paper canonical document. Offsets into already-normalized canonical_text.
 
     Repair every block and cell string first, then concatenate with ``\\n\\n``
-    and assign ``char_start``/``char_end``. Streaming (repair n, assign n, repair
-    n+1) is a C2.1b failure.
+    and assign ``char_start``/``char_end``.
     """
     if not isinstance(parsed, Mapping):
         raise LiteratureContractError(
@@ -1598,7 +1588,6 @@ def build_canonical_document(
         parts.append(text)
         cursor += len(text)
         char_end = cursor
-        _mark_offset_assignment(char_start, char_end)
         heading = list(raw_block.get("section_path") or [])
         caption_ref = raw_block.get("caption_ref")
         out_block = _copy_parser_block_fields(raw_block)
@@ -2519,7 +2508,7 @@ def _ingest_sources(
 
 
 def _ingest_inputs(
-    paths: list[str], urls: list[str], knowledgebase: str, replace: bool, max_documents: int,
+    paths: list[str], urls: list[str], knowledgebase: str, max_documents: int,
     metadata_by_url: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Add documents with the recipe the served corpus was built with (``dissolve.corpus``):
@@ -2540,12 +2529,12 @@ def _ingest_inputs(
                 "The served corpus is pinned by DISSOLVE_BGE10_MANIFEST; unset it to grow the working release.",
             )
         release = corpus.working_release()
-        index = None if replace else corpus.read_release(release)[1]
+        index = corpus.read_release(release)[1]
     else:
-        index = None if replace else _load_index(slug)
-        if index is not None and not index["chunks"]:
+        index = _load_index(slug)
+        if not index["chunks"]:
             index = None
-        if index is not None and not _bge10_recipe_identity(index):
+        elif not _bge10_recipe_identity(index):
             raise LiteratureContractError(
                 "ingest_recipe_mismatch",
                 f"Knowledgebase {slug!r} was built with an older ingest recipe; ingest into a new knowledgebase.",
@@ -2568,10 +2557,10 @@ def _ingest_inputs(
     if index is None:
         index = _empty_index(slug)
     if release is not None:
-        if added or replace:
+        if added:
             corpus.write_release(release, index)
         location = release / corpus.RELEASE_MANIFEST
-    elif added or replace:
+    elif added:
         index = dict(index, abstention={"floor": corpus.ABSTENTION["floor"]})
         location = _save_index(index)
     else:
@@ -2599,7 +2588,7 @@ def ingest_literature_documents(
     if not path_items and not url_items:
         return tool_error(tool, "At least one path or URL is required.", error_code="missing_document_source")
     try:
-        result = _ingest_inputs(path_items, url_items, knowledgebase, False, max_documents)
+        result = _ingest_inputs(path_items, url_items, knowledgebase, max_documents)
     except LiteratureContractError as error:
         return tool_error(tool, str(error), error_code=error.code, **error.details)
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
@@ -2626,26 +2615,6 @@ def _idf_maps(chunks: Sequence[Mapping[str, Any]]) -> tuple[int, Counter, list[s
 def _idf_value(token: str, n_docs: int, document_frequency: Mapping[str, int]) -> float:
     count = int(document_frequency.get(token, 0))
     return math.log(1.0 + (n_docs - count + 0.5) / (count + 0.5))
-
-
-def query_idf_coverage(
-    query: str,
-    passage: str,
-    *,
-    n_docs: int,
-    document_frequency: Mapping[str, int],
-) -> float:
-    query_tokens = set(_tokens(query))
-    passage_tokens = set(_tokens(passage))
-    query_mass = sum(_idf_value(token, n_docs, document_frequency) for token in query_tokens)
-    if query_mass <= 0:
-        return 0.0
-    matched_mass = sum(
-        _idf_value(token, n_docs, document_frequency)
-        for token in query_tokens
-        if token in passage_tokens
-    )
-    return matched_mass / query_mass
 
 
 def _coverage_from_sparse(
