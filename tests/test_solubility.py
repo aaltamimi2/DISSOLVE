@@ -16,7 +16,7 @@ from guards import forbid_live_tea as _forbid_live
 from dissolve import agent, analysis, tea, tea_ranking
 from dissolve import thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
-from dissolve.cli import EXPECTED_REGISTRY_NAMES, CliApp, _parse_solvents_slash
+from dissolve.cli import EXPECTED_REGISTRY_NAMES, SOLVENTS, CliApp
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session
 from dissolve.thermodynamics import solubility_query
@@ -502,10 +502,10 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
         store_root=tmp_path,
         console=Console(file=io.StringIO()),
     )
-    assert _parse_solvents_slash([]) is None
-    assert _parse_solvents_slash(["common"]) == {"scope": "common"}
+    assert SOLVENTS.parse([]) is None
+    assert SOLVENTS.parse(["common"]) == {"scope": "common"}
     try:
-        _parse_solvents_slash(["nope"])
+        SOLVENTS.parse(["nope"])
         raise AssertionError("expected ValueError")
     except ValueError:
         pass

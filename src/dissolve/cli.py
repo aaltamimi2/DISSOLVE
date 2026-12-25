@@ -32,8 +32,8 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
-from dissolve import RELEASE, tea
-from dissolve.agent import SYSTEM_PROMPT, ToolEvent, TurnResult, run_turn
+from dissolve import RELEASE, tea, thermodynamics
+from dissolve.agent import LITERATURE_MODE_SURFACE, SYSTEM_PROMPT, ToolEvent, TurnResult, run_turn
 from dissolve.contracts import indented_json, normalize_json
 from dissolve.session import SessionRecord, handle_total, new_session
 
@@ -48,23 +48,6 @@ _PICKER_BREADTH_PRESETS = (1, 3, 5, 10)
 _PICKER_BREADTH_BOUND = 20
 _PickerFn = Callable[..., Any]
 _InputFn = Callable[[str], str]
-
-
-def _format_solvent_scope_default(stored: dict[str, Any] | None, *, origin: str) -> str:
-    scope = (stored or {}).get("scope") or "all"
-    return f"solvent_scope={scope}  ({origin})"
-
-
-def _parse_solvents_slash(tokens: Sequence[str]) -> dict[str, Any] | None:
-    """None is the no-argument path. Raises ValueError on a bad token."""
-    if not tokens:
-        return None
-    if len(tokens) != 1:
-        raise ValueError("usage: /solvents [common | all]")
-    token = str(tokens[0]).strip().casefold()
-    if token not in {"common", "all"}:
-        raise ValueError("usage: /solvents [common | all]")
-    return {"scope": token}
 
 
 _SAFETY_USAGE = "usage: /safety"
@@ -287,50 +270,6 @@ def _parse_contaminant_slash(tokens: Sequence[str]) -> dict[str, Any] | None:
     return None
 
 
-_LITERATURE_USAGE = "usage: /literature [off | corpus | strict | scholarly]"
-
-
-def _format_literature_default(stored: dict[str, Any] | None, *, origin: str) -> str:
-    mode = (stored or {}).get("mode") or "off"
-    return f"literature_mode={mode}  ({origin})"
-
-
-def _parse_literature_slash(tokens: Sequence[str]) -> dict[str, Any] | None:
-    """None is the no-argument path. Raises ValueError on a bad token. No 'on'."""
-    if not tokens:
-        return None
-    if len(tokens) != 1:
-        raise ValueError(_LITERATURE_USAGE)
-    token = str(tokens[0]).strip().casefold()
-    if token in {"off", "corpus", "strict", "scholarly"}:
-        return {"mode": token}
-    raise ValueError(_LITERATURE_USAGE)
-
-
-def _literature_status_line(stored: dict[str, Any] | None, origin: str) -> str:
-    shown = stored if origin == "session" else None
-    return _format_literature_default(shown, origin=origin)
-
-
-def _literature_picker_options(
-    current_mode: str,
-) -> tuple[list[tuple[str, str]], int]:
-    rows = (
-        ("off", "1. off         no literature tools offered"),
-        ("corpus", "2. corpus      local pinned index, offline"),
-        ("strict", "3. strict      corpus, answered only when a model check confirms the passages"),
-        ("scholarly", "4. scholarly   corpus plus arXiv / Scholar / WoS / patents"),
-    )
-    options: list[tuple[str, str]] = []
-    selected = 0
-    for i, (key, base) in enumerate(rows):
-        suffix = "      (current)" if key == current_mode else ""
-        options.append((key, base + suffix))
-        if key == current_mode:
-            selected = i
-    return options, selected
-
-
 def _interactive_stdin(*, quiet: bool) -> bool:
     """`/process` confirmation and slash pickers share this. Never prompt a pipe or campaign."""
     return bool(sys.stdin.isatty()) and not quiet
@@ -342,17 +281,8 @@ def _slash_picker_live(*, quiet: bool) -> bool:
         return False
     if not sys.stdout.isatty():
         return False
-    try:
-        from prompt_toolkit.utils import is_dumb_terminal
-    except ImportError:
-        return False
+    from prompt_toolkit.utils import is_dumb_terminal
     return not is_dumb_terminal()
-
-
-def _slash_picker_armed(*, quiet: bool, picker_fn: _PickerFn | None) -> bool:
-    if picker_fn is not None:
-        return True
-    return _slash_picker_live(quiet=quiet)
 
 
 def _run_arrow_picker(
@@ -364,16 +294,13 @@ def _run_arrow_picker(
     """Inline highlighted list. Returns the chosen value, or None on cancel / TUI failure."""
     if not options:
         return None
-    try:
-        from prompt_toolkit.application import Application
-        from prompt_toolkit.key_binding import KeyBindings
-        from prompt_toolkit.layout import Layout, Window
-        from prompt_toolkit.layout.controls import FormattedTextControl
-        from prompt_toolkit.layout.dimension import Dimension
-        from prompt_toolkit.layout.margins import ScrollbarMargin
-        from prompt_toolkit.styles import Style
-    except ImportError:
-        return None
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
+    from prompt_toolkit.layout.margins import ScrollbarMargin
+    from prompt_toolkit.styles import Style
 
     index = max(0, min(int(selected), len(options) - 1))
     chosen: dict[str, Any] = {"value": None, "done": False}
@@ -481,125 +408,105 @@ def _ask_picker_line(message: str, *, input_fn: _InputFn | None = None) -> str |
         return None
 
 
-def _invoke_picker(
-    title: str,
-    options: Sequence[tuple[Any, str]],
-    *,
-    selected: int,
-    quiet: bool,
-    picker_fn: _PickerFn | None,
-) -> Any | None:
-    if picker_fn is not None:
-        return picker_fn(title=title, options=options, selected=selected)
-    if not _slash_picker_live(quiet=quiet):
-        return None
-    return _run_arrow_picker(title, options, selected=selected)
+def _mark_current(
+    rows: Sequence[tuple[Any, str]], current: Any, note: str = "(current)",
+) -> tuple[list[tuple[Any, str]], int]:
+    """The picker's rows, numbered, with a note after the one now in force, and that row's index (0 when none is)."""
+    options = [
+        (value, f"{number}. {label}" + (f"      {note}" if note and value == current else ""))
+        for number, (value, label) in enumerate(rows, 1)
+    ]
+    selected = next((i for i, (value, _label) in enumerate(rows) if value == current), 0)
+    return options, selected
+
+
+@dataclass(frozen=True)
+class _ChoiceSetting:
+    """A session setting that is one word from a short list, as /solvents and /literature are."""
+
+    key: str  # where the session keeps it, and the name printed before its value
+    field: str
+    choices: tuple[str, ...]
+    default: str
+    usage: str
+    picker_title: str
+    picker_options: Callable[[str], tuple[list[tuple[str, str]], int]]
+
+    def parse(self, tokens: Sequence[str]) -> dict[str, Any] | None:
+        """The setting the words name; None without words. Raises ValueError on anything else."""
+        if not tokens:
+            return None
+        word = str(tokens[0]).strip().casefold()
+        if len(tokens) != 1 or word not in self.choices:
+            raise ValueError(self.usage)
+        return {self.field: word}
+
+    def _chosen(self, stored: Any) -> str | None:
+        word = stored.get(self.field) if isinstance(stored, dict) else None
+        return word if word in self.choices else None
+
+    def line(self, stored: Any) -> str:
+        word = self._chosen(stored)
+        return f"{self.key}={word or self.default}  ({'session' if word else 'built-in'})"
+
+    def pick(self, stored: Any, picker: _PickerFn) -> dict[str, Any] | None:
+        options, selected = self.picker_options(self._chosen(stored) or self.default)
+        word = picker(title=self.picker_title, options=options, selected=selected)
+        return {self.field: word} if word in self.choices else None
 
 
 def _solvents_picker_options(current_scope: str) -> tuple[list[tuple[str, str]], int]:
-    from dissolve import thermodynamics as thermo
-
-    n_common = len(thermo.COMMON_INTERP_KEYS)
-    n_all = len(thermo._available_solvents())
-    rows = (
-        ("common", f"1. common   {n_common} curated solvents"),
-        ("all", f"2. all      {n_all} grid solvents"),
-    )
-    options: list[tuple[str, str]] = []
-    selected = 0
-    for i, (key, base) in enumerate(rows):
-        suffix = "      (current)" if key == current_scope else ""
-        options.append((key, base + suffix))
-        if key == current_scope:
-            selected = i
-    return options, selected
+    return _mark_current((
+        ("common", f"common   {len(thermodynamics.COMMON_INTERP_KEYS)} curated solvents"),
+        ("all", f"all      {len(thermodynamics._available_solvents())} grid solvents"),
+    ), current_scope)
 
 
-def _breadth_choice_key(stored: dict[str, Any] | None) -> str:
+def _literature_picker_options(current_mode: str) -> tuple[list[tuple[str, str]], int]:
+    return _mark_current((
+        ("off", "off         no literature tools offered"),
+        ("corpus", "corpus      local pinned index, offline"),
+        ("strict", "strict      corpus, answered only when a model check confirms the passages"),
+        ("scholarly", "scholarly   corpus plus arXiv / Scholar / WoS / patents"),
+    ), current_mode)
+
+
+SOLVENTS = _ChoiceSetting(
+    "solvent_scope", "scope", ("common", "all"), "all", "usage: /solvents [common | all]",
+    "Select solvent scope", _solvents_picker_options,
+)
+LITERATURE = _ChoiceSetting(
+    "literature_mode", "mode", tuple(LITERATURE_MODE_SURFACE), "off",
+    f"usage: /literature [{' | '.join(LITERATURE_MODE_SURFACE)}]",
+    "Select literature mode", _literature_picker_options,
+)
+
+
+def _breadth_picker_options(stored: dict[str, Any] | None) -> tuple[list[tuple[Any, str]], int]:
+    rows: list[tuple[Any, str]] = [(preset, str(preset)) for preset in _PICKER_BREADTH_PRESETS]
+    rows[0] = (1, "1     one solvent per stage (today's behaviour)")
+    rows += [
+        ("all", f"all   every qualifying candidate, cap {_PLANNER_STAGE_CAP}"),
+        ("window", "window..."),
+        ("custom", f"custom...   enter 1–{_PICKER_BREADTH_BOUND}"),
+    ]
     if not isinstance(stored, dict) or not stored:
-        return "count"
+        return _mark_current(rows, 1)
     if (stored.get("branch_rule") or "count") == "window":
-        return "window"
-    if stored.get("breadth") == "all":
-        return "all"
-    return "count"
-
-
-def _breadth_picker_options(
-    stored: dict[str, Any] | None,
-) -> tuple[list[tuple[Any, str]], int]:
-    key = _breadth_choice_key(stored)
-    current_count: Any = 1
-    if isinstance(stored, dict) and stored:
-        if key == "count":
-            current_count = stored.get("breadth")
-        else:
-            current_count = None
-    options: list[tuple[Any, str]] = []
-    for preset in _PICKER_BREADTH_PRESETS:
-        number = len(options) + 1
-        label = f"{number}. {preset}"
-        if preset == 1:
-            label += "     one solvent per stage (today's behaviour)"
-        if key == "count" and current_count == preset:
-            label += "      (current)"
-        options.append((preset, label))
-    all_n = len(options) + 1
-    all_label = (
-        f"{all_n}. all   every qualifying candidate, cap {_PLANNER_STAGE_CAP}"
-    )
-    if key == "all":
-        all_label += "      (current)"
-    options.append(("all", all_label))
-    win_n = len(options) + 1
-    win_label = f"{win_n}. window..."
-    if key == "window" and isinstance(stored, dict):
-        win_label += f"      (current: {stored.get('selectivity_window_pct')})"
-    options.append(("window", win_label))
-    custom_n = len(options) + 1
-    custom_label = (
-        f"{custom_n}. custom...   enter 1–{_PICKER_BREADTH_BOUND}"
-    )
-    custom_current = (
-        key == "count"
-        and current_count not in _PICKER_BREADTH_PRESETS
-        and current_count is not None
-    )
-    if custom_current:
-        custom_label += f"      (current: {current_count})"
-    options.append(("custom", custom_label))
-    selected = 0
-    if key == "all":
-        selected = next(i for i, (value, _) in enumerate(options) if value == "all")
-    elif key == "window":
-        selected = next(
-            i for i, (value, _) in enumerate(options) if value == "window"
-        )
-    elif current_count in _PICKER_BREADTH_PRESETS:
-        selected = next(
-            i for i, (value, _) in enumerate(options) if value == current_count
-        )
-    else:
-        selected = next(
-            i for i, (value, _) in enumerate(options) if value == "custom"
-        )
-    return options, selected
+        return _mark_current(rows, "window", f"(current: {stored.get('selectivity_window_pct')})")
+    breadth = stored.get("breadth")
+    if breadth == "all" or breadth in _PICKER_BREADTH_PRESETS:
+        return _mark_current(rows, breadth)
+    return _mark_current(rows, "custom", "" if breadth is None else f"(current: {breadth})")
 
 
 def _parse_picker_custom_breadth(raw: str) -> dict[str, Any]:
-    text = str(raw).strip()
     try:
-        if "." in text:
-            raise ValueError
-        count = int(text)
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            f"picker custom must be an integer 1–{_PICKER_BREADTH_BOUND}"
-        ) from error
+        count = int(raw)
+    except ValueError:
+        count = 0
     if count < 1:
-        raise ValueError(
-            f"picker custom must be an integer 1–{_PICKER_BREADTH_BOUND}"
-        )
+        raise ValueError(f"picker custom must be an integer 1–{_PICKER_BREADTH_BOUND}")
     if count > _PICKER_BREADTH_BOUND:
         raise ValueError(
             f"picker custom bound is {_PICKER_BREADTH_BOUND}; "
@@ -608,24 +515,12 @@ def _parse_picker_custom_breadth(raw: str) -> dict[str, Any]:
     return {"branch_rule": "count", "breadth": count}
 
 
-def _solvent_status_line(scope: str, origin: str) -> str:
-    stored = {"scope": scope} if origin == "session" else None
-    return _format_solvent_scope_default(stored, origin=origin)
-
-
-def _breadth_status_line(stored: dict[str, Any] | None, origin: str) -> str:
-    if stored:
-        return _format_breadth_default(stored, origin=origin)
-    return "breadth=1  branch_rule=count  (built-in)"
-
-
-def _format_breadth_default(stored: dict[str, Any], *, origin: str) -> str:
-    rule = stored.get("branch_rule") or "count"
-    if rule == "window":
-        window = stored.get("selectivity_window_pct")
-        return f"branch_rule=window  selectivity_window_pct={window}  ({origin})"
-    breadth = stored.get("breadth")
-    return f"breadth={breadth}  branch_rule=count  ({origin})"
+def _breadth_line(stored: Any) -> str:
+    if not isinstance(stored, dict) or not stored:
+        return "breadth=1  branch_rule=count  (built-in)"
+    if (stored.get("branch_rule") or "count") == "window":
+        return f"branch_rule=window  selectivity_window_pct={stored.get('selectivity_window_pct')}  (session)"
+    return f"breadth={stored.get('breadth')}  branch_rule=count  (session)"
 
 
 def _parse_breadth_slash(tokens: Sequence[str]) -> dict[str, Any] | None:
@@ -640,19 +535,18 @@ def _parse_breadth_slash(tokens: Sequence[str]) -> dict[str, Any] | None:
             raise ValueError("usage: /breadth window <positive number>")
         try:
             window = float(tokens[1])
-        except (TypeError, ValueError) as error:
-            raise ValueError("selectivity_window_pct must be a positive number") from error
+        except ValueError:
+            window = 0.0
         if not math.isfinite(window) or window <= 0:
             raise ValueError("selectivity_window_pct must be a positive number")
         return {"branch_rule": "window", "selectivity_window_pct": window}
+    usage = f"usage: /breadth [1–{_PLANNER_STAGE_CAP} | all | window <positive number>]"
     if len(tokens) != 1:
-        raise ValueError("usage: /breadth [1–50 | all | window <positive number>]")
+        raise ValueError(usage)
     try:
-        if isinstance(tokens[0], bool) or "." in str(tokens[0]):
-            raise ValueError
-        count = int(str(tokens[0]).strip())
-    except (TypeError, ValueError) as error:
-        raise ValueError("usage: /breadth [1–50 | all | window <positive number>]") from error
+        count = int(head)
+    except ValueError:
+        raise ValueError(usage) from None
     if count < 1 or count > _PLANNER_STAGE_CAP:
         raise ValueError(f"breadth must be an integer 1–{_PLANNER_STAGE_CAP} or all")
     return {"branch_rule": "count", "breadth": count}
@@ -847,8 +741,6 @@ def doctor_report(
         analysis,
         contaminants,
         safety,
-        tea,
-        thermodynamics,
     )
     from dissolve.agent import BY_NAME, REGISTRY
 
@@ -1499,53 +1391,68 @@ class CliApp:
         self.console.file.write(format_published_hazard_methods_copy())
         self.console.file.flush()
 
-    def _handle_solvents_command(
+    def _change_setting(
         self,
+        key: str,
         tokens: Sequence[str],
-        *,
-        picker_fn: _PickerFn | None = None,
+        parse: Callable[[Sequence[str]], dict[str, Any] | None],
+        line: Callable[[Any], str],
+        pick: Callable[[Any, _PickerFn], dict[str, Any] | None],
+        picker_fn: _PickerFn | None,
     ) -> None:
+        """Store the setting the words name, or else the one picked from the list. Without either (no terminal to
+        draw the list on, or the person cancelled) print the one in force."""
         try:
-            stored = _parse_solvents_slash(tokens)
+            chosen = parse(tokens)
         except ValueError as error:
             self.console.print(f"[red]{error}[/]")
             return
-        if stored is None:
-            current = self.session.get("solvent_scope")
-            if isinstance(current, dict) and current.get("scope") in {"common", "all"}:
-                scope, origin = str(current["scope"]), "session"
-            else:
-                scope, origin = "all", "built-in"
-            if not _slash_picker_armed(quiet=self.quiet, picker_fn=picker_fn):
-                self.console.print(_solvent_status_line(scope, origin))
+        if chosen is None:
+            current = self.session.get(key)
+            picker = picker_fn or (_run_arrow_picker if _slash_picker_live(quiet=self.quiet) else None)
+            chosen = pick(current, picker) if picker else None
+            if chosen is None:
+                self.console.print(line(current))
                 return
-            stored = self._pick_solvent_scope(
-                scope, picker_fn=picker_fn,
-            )
-            if stored is None:
-                self.console.print(_solvent_status_line(scope, origin))
-                return
-        self.session["solvent_scope"] = stored
+        self.session[key] = chosen
         self._save()
-        self.console.print(_format_solvent_scope_default(stored, origin="session"))
+        self.console.print(line(chosen))
 
-    def _pick_solvent_scope(
-        self,
-        current_scope: str,
-        *,
-        picker_fn: _PickerFn | None = None,
-    ) -> dict[str, Any] | None:
-        options, selected = _solvents_picker_options(current_scope)
-        chosen = _invoke_picker(
-            "Select solvent scope",
-            options,
-            selected=selected,
-            quiet=self.quiet,
-            picker_fn=picker_fn,
+    def _handle_solvents_command(self, tokens: Sequence[str], *, picker_fn: _PickerFn | None = None) -> None:
+        self._change_setting(SOLVENTS.key, tokens, SOLVENTS.parse, SOLVENTS.line, SOLVENTS.pick, picker_fn)
+
+    def _handle_literature_command(self, tokens: Sequence[str], *, picker_fn: _PickerFn | None = None) -> None:
+        self._change_setting(LITERATURE.key, tokens, LITERATURE.parse, LITERATURE.line, LITERATURE.pick, picker_fn)
+
+    def _handle_breadth_command(
+        self, tokens: Sequence[str], *, picker_fn: _PickerFn | None = None, input_fn: _InputFn | None = None,
+    ) -> None:
+        self._change_setting(
+            "planner_breadth", tokens, _parse_breadth_slash, _breadth_line,
+            lambda stored, picker: self._pick_breadth(stored, picker, input_fn), picker_fn,
         )
-        if chosen in {"common", "all"}:
-            return {"scope": chosen}
-        return None
+
+    def _pick_breadth(self, stored: Any, picker: _PickerFn, input_fn: _InputFn | None) -> dict[str, Any] | None:
+        options, selected = _breadth_picker_options(stored)
+        chosen = picker(title="Select planner breadth", options=options, selected=selected)
+        if chosen in _PICKER_BREADTH_PRESETS:
+            return {"branch_rule": "count", "breadth": int(chosen)}
+        if chosen == "all":
+            return _parse_breadth_slash(["all"])
+        if chosen == "window":
+            question, parse = "selectivity_window_pct", lambda text: _parse_breadth_slash(["window", text])
+        elif chosen == "custom":
+            question, parse = f"custom breadth 1–{_PICKER_BREADTH_BOUND}", _parse_picker_custom_breadth
+        else:
+            return None
+        typed = _ask_picker_line(question, input_fn=input_fn)
+        if not typed:
+            return None
+        try:
+            return parse(typed)
+        except ValueError as error:
+            self.console.print(f"[red]{error}[/]")
+            return None
 
     def _handle_contaminant_command(self, tokens: Sequence[str]) -> None:
         try:
@@ -1841,134 +1748,6 @@ class CliApp:
                     f"validated_ok={'yes' if sol['validated_ok'] else 'no'}  "
                     "dft=not_run"
                 )
-
-
-    def _handle_literature_command(
-        self,
-        tokens: Sequence[str],
-        *,
-        picker_fn: _PickerFn | None = None,
-    ) -> None:
-        try:
-            stored = _parse_literature_slash(tokens)
-        except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
-            return
-        if stored is None:
-            current = self.session.get("literature_mode")
-            if isinstance(current, dict) and current.get("mode") in {
-                "off", "corpus", "strict", "scholarly",
-            }:
-                shown, origin = current, "session"
-            else:
-                shown, origin = None, "built-in"
-            if not _slash_picker_armed(quiet=self.quiet, picker_fn=picker_fn):
-                self.console.print(_literature_status_line(shown, origin))
-                return
-            stored = self._pick_literature_mode(
-                (shown or {}).get("mode") or "off", picker_fn=picker_fn,
-            )
-            if stored is None:
-                self.console.print(_literature_status_line(shown, origin))
-                return
-        self.session["literature_mode"] = stored
-        self._save()
-        self.console.print(_format_literature_default(stored, origin="session"))
-
-    def _pick_literature_mode(
-        self,
-        current_mode: str,
-        *,
-        picker_fn: _PickerFn | None = None,
-    ) -> dict[str, Any] | None:
-        options, selected = _literature_picker_options(current_mode)
-        chosen = _invoke_picker(
-            "Select literature mode",
-            options,
-            selected=selected,
-            quiet=self.quiet,
-            picker_fn=picker_fn,
-        )
-        if chosen in {"off", "corpus", "strict", "scholarly"}:
-            return {"mode": chosen}
-        return None
-
-    def _handle_breadth_command(
-        self,
-        tokens: Sequence[str],
-        *,
-        picker_fn: _PickerFn | None = None,
-        input_fn: _InputFn | None = None,
-    ) -> None:
-        try:
-            stored = _parse_breadth_slash(tokens)
-        except ValueError as error:
-            self.console.print(f"[red]{error}[/]")
-            return
-        if stored is None:
-            current = self.session.get("planner_breadth")
-            origin = (
-                "session"
-                if isinstance(current, dict) and current
-                else "built-in"
-            )
-            shown = current if origin == "session" else None
-            if not _slash_picker_armed(quiet=self.quiet, picker_fn=picker_fn):
-                self.console.print(_breadth_status_line(shown, origin))
-                return
-            stored = self._pick_planner_breadth(
-                shown, picker_fn=picker_fn, input_fn=input_fn,
-            )
-            if stored is None:
-                self.console.print(_breadth_status_line(shown, origin))
-                return
-        self.session["planner_breadth"] = stored
-        self._save()
-        self.console.print(_format_breadth_default(stored, origin="session"))
-
-    def _pick_planner_breadth(
-        self,
-        current: dict[str, Any] | None,
-        *,
-        picker_fn: _PickerFn | None = None,
-        input_fn: _InputFn | None = None,
-    ) -> dict[str, Any] | None:
-        options, selected = _breadth_picker_options(current)
-        chosen = _invoke_picker(
-            "Select planner breadth",
-            options,
-            selected=selected,
-            quiet=self.quiet,
-            picker_fn=picker_fn,
-        )
-        if chosen in _PICKER_BREADTH_PRESETS:
-            return {"branch_rule": "count", "breadth": int(chosen)}
-        if chosen == "all":
-            return _parse_breadth_slash(["all"])
-        if chosen == "window":
-            follow = _ask_picker_line(
-                "selectivity_window_pct", input_fn=input_fn,
-            )
-            if not follow:
-                return None
-            try:
-                return _parse_breadth_slash(["window", follow])
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
-                return None
-        if chosen == "custom":
-            follow = _ask_picker_line(
-                f"custom breadth 1–{_PICKER_BREADTH_BOUND}",
-                input_fn=input_fn,
-            )
-            if not follow:
-                return None
-            try:
-                return _parse_picker_custom_breadth(follow)
-            except ValueError as error:
-                self.console.print(f"[red]{error}[/]")
-                return None
-        return None
 
     def _print_process_sheet(
         self,

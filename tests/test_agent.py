@@ -44,10 +44,9 @@ from dissolve.agent import (
 )
 from dissolve.cli import (
     EXPECTED_REGISTRY_NAMES,
+    LITERATURE,
     CliApp,
-    _format_literature_default,
     _parse_breadth_slash,
-    _parse_literature_slash,
     doctor_report,
     main,
     resolve_model,
@@ -7078,18 +7077,18 @@ def _literature_names(session=None) -> set[str]:
 
 
 def test_parse_rejects_on_and_unknown():
-    assert _parse_literature_slash([]) is None
-    assert _parse_literature_slash(["off"]) == {"mode": "off"}
-    assert _parse_literature_slash(["corpus"]) == {"mode": "corpus"}
-    assert _parse_literature_slash(["strict"]) == {"mode": "strict"}
-    assert _parse_literature_slash(["scholarly"]) == {"mode": "scholarly"}
+    assert LITERATURE.parse([]) is None
+    assert LITERATURE.parse(["off"]) == {"mode": "off"}
+    assert LITERATURE.parse(["corpus"]) == {"mode": "corpus"}
+    assert LITERATURE.parse(["strict"]) == {"mode": "strict"}
+    assert LITERATURE.parse(["scholarly"]) == {"mode": "scholarly"}
     with pytest.raises(ValueError, match="usage: /literature"):
-        _parse_literature_slash(["on"])
+        LITERATURE.parse(["on"])
     with pytest.raises(ValueError, match="usage: /literature"):
-        _parse_literature_slash(["network"])
+        LITERATURE.parse(["network"])
     with pytest.raises(ValueError, match="usage: /literature"):
-        _parse_literature_slash(["ingest"])
-    assert _format_literature_default(None, origin="built-in") == (
+        LITERATURE.parse(["ingest"])
+    assert LITERATURE.line(None) == (
         "literature_mode=off  (built-in)"
     )
 
