@@ -158,9 +158,8 @@ def build_index(
         returned, fresh = research._dense_vectors([research.chunk_sparse_corpus(row) for row in new], model)
         if returned != model:
             raise research.LiteratureContractError("dense_model", "The embedder returned a different model.")
-        research._assert_generated_dense_vectors(
-            fresh, expected_count=len(new), model_name=model, expected_dim=research._compatible_embedding_dim(model),
-        )
+        if research._unit_vectors(fresh, len(new)) is None:
+            raise research.LiteratureContractError("dense_vectors_invalid", "Generated dense vectors are invalid.")
         vectors += fresh
     earlier = {doc["sha256"]: doc for doc in old["documents"]}
     documents = []

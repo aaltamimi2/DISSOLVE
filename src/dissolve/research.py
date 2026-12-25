@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, NoReturn, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -1877,13 +1877,6 @@ def _is_product_knowledgebase(knowledgebase: str) -> bool:
     return _slug(knowledgebase) == _PRODUCT_KNOWLEDGEBASE
 
 
-def _dense_union_error() -> NoReturn:
-    raise LiteratureContractError(
-        "dense_union_incompatible",
-        "Dense union members are incompatible.",
-    )
-
-
 def _finite_int(value: Any, code: str, message: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LiteratureContractError(code, message)
@@ -1896,39 +1889,41 @@ def _finite_int(value: Any, code: str, message: str) -> int:
     return int(numeric)
 
 
-def _validate_dense_rows(
-    chunk_ids: Sequence[str],
-    vectors: Any,
-    *,
-    dim: int,
-    require_bge_geometry: bool,
-) -> list[list[float]]:
-    if not isinstance(vectors, list) or len(chunk_ids) != len(vectors):
-        _dense_union_error()
-    if len(chunk_ids) != len(set(chunk_ids)) or any(not item for item in chunk_ids):
-        _dense_union_error()
-    rows: list[list[float]] = []
+def _sums_in_order(products: Any) -> Any:
+    """The sum of each row, added strictly left to right as Python's sum() adds it: numpy's own sum and dot product
+    group the terms, which can change the last digit."""
+    import numpy
+    return numpy.add.accumulate(products, axis=1)[:, -1]
+
+
+def _row_blocks(rows: Sequence[Sequence[float]], size: int = 512) -> Iterator[Any]:
+    """``rows`` as matrices of at most ``size`` rows, so that working on all of them never needs a second full copy."""
+    import numpy
+    for start in range(0, len(rows), size):
+        yield numpy.array(rows[start:start + size], dtype=float)
+
+
+def _unit_vectors(vectors: Any, count: int) -> list[array] | None:
+    """``vectors`` as rows of doubles, or None unless they are ``count`` rows of _BGE_DIM finite numbers, none of them
+    a boolean, and each row has length 1 within the tolerance."""
+    import numpy
+    if not isinstance(vectors, list) or len(vectors) != count:
+        return None
+    rows: list[array] = []
     for row in vectors:
-        if not isinstance(row, (list, tuple)) or len(row) != dim:
-            _dense_union_error()
-        parsed: list[float] = []
-        for value in row:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                _dense_union_error()
-            try:
-                numeric = float(value)
-            except OverflowError:
-                _dense_union_error()
-            if not math.isfinite(numeric):
-                _dense_union_error()
-            parsed.append(numeric)
-        if require_bge_geometry:
-            if all(component == 0.0 for component in parsed):
-                _dense_union_error()
-            norm = math.sqrt(sum(component * component for component in parsed))
-            if abs(norm - 1.0) > _BGE_UNIT_NORM_TOLERANCE:
-                _dense_union_error()
-        rows.append(parsed)
+        if not isinstance(row, (list, tuple)) or len(row) != _BGE_DIM:
+            return None
+        if any(kind is bool or not issubclass(kind, (int, float)) for kind in set(map(type, row))):
+            return None
+        try:
+            rows.append(array("d", row))
+        except OverflowError:  # an integer beyond the largest double
+            return None
+    with numpy.errstate(over="ignore"):
+        for block in _row_blocks(rows):
+            lengths = numpy.sqrt(_sums_in_order(block * block))
+            if not (abs(lengths - 1.0) <= _BGE_UNIT_NORM_TOLERANCE).all():  # false for NaN and infinity as well
+                return None
     return rows
 
 
@@ -2203,16 +2198,13 @@ def _load_bge10_product_index() -> dict[str, Any]:
             "bge10_chunk_membership",
             "BGE serving chunk membership is incompatible.",
         )
-    rows = _validate_dense_rows(
-        recorded,
-        dense.get("vectors"),
-        dim=_BGE_DIM,
-        require_bge_geometry=True,
-    )
+    rows = _unit_vectors(dense.get("vectors"), len(recorded))
+    if rows is None or "" in recorded:
+        raise LiteratureContractError("dense_union_incompatible", "Dense union members are incompatible.")
     out = dict(payload)
     out["abstention"] = abstention
     # The same doubles in 8 bytes each, not a Python float object each: about 80 MB less for the 89-paper release.
-    out["dense"] = dict(dense, vectors=[array("d", row) for row in rows])
+    out["dense"] = dict(dense, vectors=rows)
     _SERVED_INDEX.clear()  # one served release at a time
     _SERVED_INDEX[served] = out
     return out
@@ -2253,13 +2245,6 @@ def _save_index(index: dict[str, Any]) -> Path:
     return path
 
 
-def _generated_dense_error() -> NoReturn:
-    raise LiteratureContractError(
-        "dense_vectors_invalid",
-        "Generated dense vectors are invalid.",
-    )
-
-
 def _compatible_embedding_dim(model_name: str) -> int:
     if model_name != _BGE_MODEL_ID:
         raise LiteratureContractError("dense_model", "Corpora are embedded with the pinned BGE-base encoder only.")
@@ -2278,69 +2263,6 @@ def _attach_generated_recipe(block: dict[str, Any]) -> dict[str, Any]:
     if block.get("model") == _BGE_MODEL_ID:
         block.update(_bge_generated_recipe_fields())
     return block
-
-
-def _bge_row_geometry_ok(row: Sequence[float]) -> bool:
-    if all(component == 0.0 for component in row):
-        return False
-    norm = math.sqrt(sum(component * component for component in row))
-    return abs(norm - 1.0) <= _BGE_UNIT_NORM_TOLERANCE
-
-
-def _assert_generated_dense_vectors(
-    vectors: Any,
-    *,
-    expected_count: int,
-    model_name: str,
-    expected_dim: int | None = None,
-) -> int:
-    try:
-        count = len(vectors)
-    except TypeError:
-        _generated_dense_error()
-    if count != expected_count:
-        _generated_dense_error()
-    width: int | None = None
-    parsed_rows: list[list[float]] = []
-    for row in vectors:
-        try:
-            length = len(row)
-        except TypeError:
-            _generated_dense_error()
-        if width is None:
-            if length < 1:
-                _generated_dense_error()
-            width = length
-        elif length != width:
-            _generated_dense_error()
-        parsed: list[float] = []
-        try:
-            values = list(row)
-        except TypeError:
-            _generated_dense_error()
-        if len(values) != length:
-            _generated_dense_error()
-        for value in values:
-            if isinstance(value, bool):
-                _generated_dense_error()
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError, OverflowError):
-                _generated_dense_error()
-            if not math.isfinite(numeric):
-                _generated_dense_error()
-            parsed.append(numeric)
-        parsed_rows.append(parsed)
-    if width is None:
-        _generated_dense_error()
-    if expected_dim is not None and width != expected_dim:
-        _generated_dense_error()
-    if model_name == _BGE_MODEL_ID:
-        if width != _BGE_DIM:
-            _generated_dense_error()
-        if any(not _bge_row_geometry_ok(row) for row in parsed_rows):
-            _generated_dense_error()
-    return width
 
 
 #: The encoders this process holds, by (class, model), each with the library object it was built from.

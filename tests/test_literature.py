@@ -3412,6 +3412,16 @@ class TestEmbeddingRecipe:
         for leaked in (TEXT_A, TEXT_B, "injected"):
             assert leaked not in failure
 
+    def test_vectors_are_refused_past_the_length_tolerance_and_for_booleans(self):
+        def row(first):
+            return [first] + [0.0] * (BGE_DIM - 1)
+
+        limit = 1.0 + research._BGE_UNIT_NORM_TOLERANCE
+        inside = limit if limit - 1.0 <= research._BGE_UNIT_NORM_TOLERANCE else math.nextafter(limit, 0.0)
+        assert research._unit_vectors([row(inside), row(1)], 2)[0].tolist() == row(inside)
+        for refused in (math.nextafter(inside, 2.0), True, math.nan, 10**400, "1.0"):
+            assert research._unit_vectors([row(refused)], 1) is None
+
 
 # --- from test_manifest_failclosed.py: Synthetic fail-closed tests for canonical product manifest and sidecar load.
 _OMIT = object()
