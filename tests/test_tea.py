@@ -32,6 +32,7 @@ from dissolve import (
     tea_ranking,
     tea_records,
     tea_results,
+    tea_route,
     tea_schema,
     tea_worker,
     thermodynamics,
@@ -3927,7 +3928,7 @@ def test_parent_refuses_unlabelled_provisional_live_result():
 
 
 def test_classify_live_feed_uses_parameter_surface_not_old_three_names():
-    unrecognised, unmodelled = tea._classify_live_feed_polymers(
+    unrecognised, unmodelled = tea_route._classify_live_feed_polymers(
         ["LDPE", "PES", "PET", "PU", "not-a-polymer"],
     )
     assert "not-a-polymer" in unrecognised
@@ -7954,7 +7955,7 @@ def test_pe_in_a_feed_is_ldpe():
     """B04-R4: the feed gap asked whether PE meant LDPE or HDPE, against the owner rule that PE is LDPE, and did not
     ask for "polyethylene"."""
     for name in ("PE", "polyethylene"):
-        payload = tea._feed_basis_gap(
+        payload = tea_route._feed_basis_gap(
             {name: 0.6, "PET": 0.4}, None, processing_capacity=20000.0, product_capacity=None,
             comparison_capacities=None, energy_case="C1", metrics=["msp"],
         ).details
