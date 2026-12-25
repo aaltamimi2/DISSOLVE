@@ -25,6 +25,7 @@ from dissolve import (
     contaminants,
     separation,
     tea,
+    tea_handles,
     tea_process_config,
     tea_ranking,
     tea_records,
@@ -7435,11 +7436,11 @@ def _cost(monkeypatch, composition: dict, route: dict) -> dict:
 
 
 def test_wash_identity_is_step_kind_not_a_polymer_sentinel():
-    ident = tea._stage_identity(None, "acetone", 25.0, "wash")
+    ident = tea_handles._stage_identity(None, "acetone", 25.0, "wash")
     assert ident[3] == "wash"
     assert ident[0] == ""
-    assert tea._stage_visible(ident) is True
-    dissolution = tea._stage_identity("LDPE", "toluene", 145.0)
+    assert tea_handles._stage_visible(ident) is True
+    dissolution = tea_handles._stage_identity("LDPE", "toluene", 145.0)
     assert dissolution[3] == "dissolution"
     assert dissolution[0] == "ldpe"
 
@@ -7521,10 +7522,10 @@ def _refuse_fields(payload: dict) -> None:
 
 
 def test_leaching_wash_position_0_reaches_tea_and_refuses(monkeypatch):
-    ident = tea._stage_identity(None, "acetone", 25.0, "wash")
+    ident = tea_handles._stage_identity(None, "acetone", 25.0, "wash")
     assert ident[3] == "wash"
     assert ident[0] == ""
-    assert tea._stage_visible(ident) is True
+    assert tea_handles._stage_visible(ident) is True
     composition, route = _exact_planner_route()
     first = copy.deepcopy(route)
     first["steps"] = [_wash()] + [dict(item) for item in first["steps"]]
@@ -7610,7 +7611,7 @@ def _dissolutions(route: dict) -> list[tuple[str, str, float | None]]:
 
 def _identities(route: dict) -> list[tuple[str, str, float | None]]:
     return [
-        tea._stage_identity(polymer, solvent, temperature)
+        tea_handles._stage_identity(polymer, solvent, temperature)
         for polymer, solvent, temperature in _dissolutions(route)
     ]
 
@@ -7680,7 +7681,7 @@ def test_two_names_for_one_field_that_disagree_are_refused_on_the_held_basis_and
         {"target_polymer": "LDPE", "solvent": "toluene", "dissolution_temperature_c": 95},
     ]}
     with pytest.raises(tea._ScenarioInputError) as held_error:
-        tea._expand_screening_evaluate_handoff(shortlist, held)
+        tea_handles._expand_screening_evaluate_handoff(shortlist, held)
     assert held_error.value.error_code == "conflicting_process_field"
     row = {**_REVIEW_BASE, "target_mass_percent": 6.0, "target_plastic_percent": 8.0}
     with pytest.raises(tea._ScenarioInputError) as row_error:
@@ -7776,11 +7777,11 @@ def test_a_row_label_is_matched_before_a_position_and_an_integral_float_is_a_pos
     """B02-R2: row_id "1" returned the first row even when the second row's record_id is "1", and 2.0 was
     unknown_handle although row 2 exists."""
     rows = [{"record_id": "a"}, {"record_id": "1"}, {"record_id": "c"}]
-    assert tea._select_economics_handle_row(rows, "1", handle="h") is rows[1]
-    assert tea._select_economics_handle_row(rows, 2.0, handle="h") is rows[1]
-    assert tea._select_economics_handle_row(rows, 3, handle="h") is rows[2]
+    assert tea_handles._select_economics_handle_row(rows, "1", handle="h") is rows[1]
+    assert tea_handles._select_economics_handle_row(rows, 2.0, handle="h") is rows[1]
+    assert tea_handles._select_economics_handle_row(rows, 3, handle="h") is rows[2]
     with pytest.raises(tea._ScenarioInputError):
-        tea._select_economics_handle_row(rows, "9", handle="h")
+        tea_handles._select_economics_handle_row(rows, "9", handle="h")
 
 
 def test_a_screening_estimate_below_zero_is_refused_not_served_as_zero(monkeypatch):
