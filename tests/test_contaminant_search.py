@@ -257,3 +257,25 @@ def test_the_agent_can_call_the_search_and_page_a_large_class():
     assert paged["available"] is True and paged["total"] > paged["shown"] > 0 and paged["handle"]
     assert paged["source_basis"] == "plastchem_identity"
     assert "contains B:" in json.dumps(empty)
+
+
+def test_a_name_with_two_meanings_is_reported_and_not_searched_as_no_match():
+    lookup = _data(contaminants.lookup_plastchem_contaminants(["dodecenylsuccinic acid"]))["ambiguous_contaminants"]
+    assert len(lookup["dodecenylsuccinic acid"]) == 2
+    found = _data(search.find_plastchem_contaminants(elements="O", contaminants=["dodecenylsuccinic acid", "DEHP"]))
+    assert [row["cas"] for row in found["matches"]] == ["117-81-7"]
+    assert found["unsupported_contaminants"] == [] and found["ambiguous_contaminants"] == lookup
+    assert "ambiguous_contaminants" not in _data(search.find_plastchem_contaminants(elements="O", contaminants="DEHP"))
+
+
+@pytest.mark.parametrize(("filters", "same_as"), [
+    ({"elements": '["Cl"]'}, {"elements": ["Cl"]}),
+    ({"elements": ' ["chlorine", "N"] ', "exclude_elements": '["halogen"]'},
+     {"elements": ["chlorine", "N"], "exclude_elements": ["halogen"]}),
+    ({"functional_groups": '["ester", "phenol"]'}, {"functional_groups": "ester, phenol"}),
+    ({"elements": "[]", "functional_groups": '["ester"]'}, {"functional_groups": ["ester"]}),
+])
+def test_a_list_sent_as_a_json_string_is_the_list(filters, same_as):
+    read, refusal = search.structure_filters(**filters)
+    assert refusal is None and (read, None) == search.structure_filters(**same_as)
+    assert search.find_plastchem_contaminants(**filters) == search.find_plastchem_contaminants(**same_as)

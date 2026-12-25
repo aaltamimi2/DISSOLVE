@@ -14,7 +14,7 @@ import threading
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import duckdb
 
@@ -74,6 +74,17 @@ def _plastchem_family(name: Any) -> dict[str, Any] | None:
         if key in names:
             return family
     return None
+
+
+def _items(value: Any, split: Callable[[str], Iterable[str]] = lambda text: text.split(",")) -> list[str]:
+    """The items of a list argument: a list, an array that the provider sent as a JSON string, or text to split."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = None
+        value = parsed if isinstance(parsed, list) else split(value)
+    return [text for item in (() if value is None else value) if (text := str(item).strip())]
 
 
 def _requested(contaminants: str | list[str] | None) -> list[str]:

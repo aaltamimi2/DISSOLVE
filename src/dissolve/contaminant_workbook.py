@@ -4,7 +4,6 @@ wash rules the planner's removal assessment uses, and the checks of one separati
 
 from __future__ import annotations
 
-import json
 import math
 import threading
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from .contaminants import (
     _polymer_status, _solvent_keys, default_thresholds,
 )
 from .contracts import parse_tool_result, tool_error, tool_success
-from .plastchem_store import _in_plastchem, _key
+from .plastchem_store import _in_plastchem, _items, _key
 from .tool_inputs import _polymer_ambiguity_error
 
 _LOCAL = threading.local()
@@ -58,26 +57,6 @@ def _logd_passes(logd: Optional[float]) -> bool:
 def _at_default_thresholds(inputs: Mapping[str, Any], *, include_precipitation: bool) -> bool:
     defaults = default_thresholds(include_precipitation=include_precipitation)
     return all(inputs[key] == value for key, value in defaults.items())
-
-
-def _items(value: str | Sequence[str] | None) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        # Providers routinely serialize an array argument as a JSON string.
-        # Comma-splitting that produces '["PFAS"' and '"phthalates"]', which
-        # match no catalog entry, so a well-formed request would be reported
-        # as entirely unsupported. Parse the JSON form first and keep the
-        # comma-delimited fallback, matching analysis._items and
-        # research._items.
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, list):
-            return [str(item).strip() for item in parsed if str(item).strip()]
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return [str(item).strip() for item in value if str(item).strip()]
 
 
 @dataclass(frozen=True)

@@ -165,20 +165,12 @@ def _symbol(text: str) -> Optional[str]:
         return None
 
 
-def _items(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [part for part in (piece.strip() for piece in value.split(",")) if part]
-    return [str(item).strip() for item in value if str(item).strip()]
-
-
 def structure_filters(
     elements: Any = None, exclude_elements: Any = None, functional_groups: Any = None,
     mw_min_g_mol: Optional[float] = None, mw_max_g_mol: Optional[float] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """(filters, None), (None, None) when no filter was given, or (None, refusal fields) for a bad one."""
-    present, absent, groups = _items(elements), _items(exclude_elements), _items(functional_groups)
+    present, absent, groups = store._items(elements), store._items(exclude_elements), store._items(functional_groups)
     if not (present or absent or groups) and mw_min_g_mol is None and mw_max_g_mol is None:
         return None, None
     resolved: dict[str, list[Any]] = {"all_of": [], "any_of": [], "none_of": []}
@@ -339,8 +331,9 @@ def find_plastchem_contaminants(
     chosen = select(filters, computed_only=False)
     named = store._requested(contaminants)
     unknown: list[str] = []
+    ambiguous: dict[str, list[str]] = {}
     if named:
-        ids, _families, unknown, _ambiguous = store._resolve_plastchem(con, named)
+        ids, _families, unknown, ambiguous = store._resolve_plastchem(con, named)
         chosen &= set(ids)
     features = _features(_asset_key())
     rows = []
@@ -361,6 +354,7 @@ def find_plastchem_contaminants(
         tool, analysis_type="contaminant_structure_search", filters=filters, described=describe(filters),
         matches=rows, total=len(rows), with_partition_data=sum(row["partition_data"] for row in rows),
         within=named or None, unsupported_contaminants=unknown,
+        **({"ambiguous_contaminants": ambiguous} if ambiguous else {}),
         **({"empty_because": reason} if reason else {}),
         **({"scope_note": note} if note else {}),
         coverage=(f"PlastChem compounds built from {_spoken(campaign, 'and')}, and {_PAPER_SETS}; "
