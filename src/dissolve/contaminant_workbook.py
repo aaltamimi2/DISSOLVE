@@ -13,6 +13,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import duckdb
 
+from . import safety
 from . import thermodynamics as thermo
 from .contaminants import (
     _ASSET_SHA256, _DEFAULT_DISSOLUTION_MIN, _DEFAULT_PRECIPITATION_THRESHOLD, _connection, _families, _finite,
@@ -439,8 +440,6 @@ def wash_conditions(solvent: str, maximum: Optional[float]) -> dict[str, Any]:
 
 def wash_safety(solvent: str) -> dict[str, Any]:
     """The solvent's stored CHEM21 band and sub-scores, and whether a wash may use it without being named (D7)."""
-    from . import safety  # safety reads thermodynamics; imported here so neither module imports the other at load
-
     scores = safety.score_chem21_she(solvent)
     band = scores.get("chem21_default_ranking")
     subs = [scores.get(key) for key in ("chem21_safety_score", "chem21_health_score", "chem21_environment_score")]
