@@ -22,7 +22,7 @@ from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
-from dissolve import agent, safety, separation, tea
+from dissolve import agent, chem21, pubchem_readers, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -72,7 +72,7 @@ _GAP_FLASH_4 = (398, 6568, 7762, 7964)
 _GAP_FLASH_5 = (12021,)
 
 
-_PAYLOAD_KEYS = safety._CHEM21_PAYLOAD_KEYS
+_PAYLOAD_KEYS = chem21._CHEM21_PAYLOAD_KEYS
 
 
 def _inputs(**fields):
@@ -214,7 +214,7 @@ def test_snapshot_data_gap_payload_has_every_key():
         assert out["chem21_unavailable_reason"] == "flash_point_missing"
     else:
         assert 1 <= out["chem21_safety_score"] <= 10
-        assert out["chem21_safety_score"] == safety._chem21_safety_basic(
+        assert out["chem21_safety_score"] == chem21._chem21_safety_basic(
             out["chem21_inputs"]["flash_point_c"]
         ) + int(out["chem21_adjustments"]["ait_adjustment_applied"]) + int(
             out["chem21_adjustments"]["euh019_adjustment_applied"]
@@ -401,12 +401,12 @@ def test_packed_table6_114_vs_144_must_fire():
         "chem21_health_score": 4,
         "chem21_environment_score": 4,
     }
-    assert safety._chem21_ranking(1, 1, 4)[0] == "recommended"
-    assert safety._chem21_ranking(1, 4, 4)[0] == "problematic"
-    assert safety._chem21_ranking(7, 1, 1)[0] == "problematic"
-    assert safety._chem21_ranking(6, 6, 1)[0] == "problematic"
-    assert safety._chem21_worst(recommended) == 4
-    assert safety._chem21_worst(problematic) == 14
+    assert chem21._chem21_ranking(1, 1, 4)[0] == "recommended"
+    assert chem21._chem21_ranking(1, 4, 4)[0] == "problematic"
+    assert chem21._chem21_ranking(7, 1, 1)[0] == "problematic"
+    assert chem21._chem21_ranking(6, 6, 1)[0] == "problematic"
+    assert chem21._chem21_worst(recommended) == 4
+    assert chem21._chem21_worst(problematic) == 14
 
 
 def _chem21_worst_sort_ids(routes):
@@ -447,8 +447,8 @@ def test_table6_disagrees_with_max_on_127_of_1000():
     for s in range(1, 11):
         for h in range(1, 11):
             for e in range(1, 11):
-                word, _ = safety._chem21_ranking(s, h, e)
-                by_max, _ = safety._chem21_ranking(max(s, h, e), 1, 1)
+                word, _ = chem21._chem21_ranking(s, h, e)
+                by_max, _ = chem21._chem21_ranking(max(s, h, e), 1, 1)
                 if word != by_max:
                     n += 1
     assert n == 127
@@ -705,8 +705,8 @@ def _data(raw: str) -> dict:
 
 def _forget_fetched_headings():
     """So that a heading fetched by an earlier test cannot stand in for a fetch that _nothing_live would catch."""
-    safety._heading.cache_clear()
-    safety._pubchem.cache_clear()
+    pubchem_readers._heading.cache_clear()
+    pubchem_readers._pubchem.cache_clear()
 
 
 def _empty_payload(_url: str) -> dict:
@@ -725,8 +725,8 @@ def test_registry_keeps_cid_tool_after_thermal_estimator_retirement():
     assert "fetch_solvent_safety_by_cid" in names
     assert "estimate_thermal_properties" not in names
     assert "fetch_solvent_safety_by_cid" not in PUBCHEM
-    assert safety._HEADINGS == _LIVE_HEADINGS
-    assert "Biodegradation" not in safety._HEADINGS
+    assert pubchem_readers._HEADINGS == _LIVE_HEADINGS
+    assert "Biodegradation" not in pubchem_readers._HEADINGS
 
 
 def test_cached_card_via_registry_is_snapshot_with_network_forbidden():
@@ -944,7 +944,7 @@ def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch)
         assert heading != "Biodegradation"
         return _empty_payload(url)
 
-    monkeypatch.setattr(safety, "_request_json", fake_request)
+    monkeypatch.setattr(pubchem_readers, "_request_json", fake_request)
     _forget_fetched_headings()
     before = hashlib.sha256(_SNAPSHOT.read_bytes()).hexdigest()
     payload = _data(agent.call("fetch_solvent_safety_by_cid", cid=_TOLUENE_CID))
@@ -1007,7 +1007,7 @@ def test_the_whole_fetched_card_is_pinned(monkeypatch):
         return io.BytesIO(json.dumps(_pubchem_page(request.full_url)).encode("utf-8"))
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(safety.time, "sleep", lambda _seconds: None)  # between the tries of a missing page
+    monkeypatch.setattr(pubchem_readers.time, "sleep", lambda _seconds: None)  # between the tries of a missing page
     _forget_fetched_headings()
     raw = agent.BY_NAME["fetch_solvent_safety_by_cid"].fn(cid=_TOLUENE_CID)
     _forget_fetched_headings()
@@ -1644,7 +1644,7 @@ def test_safety_helper_is_format_only(tmp_path, monkeypatch):
         "cli.py", "doctor.py"}
     assert _plain(buf) == _FENCE
     assert _package_files_run_by(monkeypatch, lambda: safety.score_chem21_she("water", inputs=_inputs())) == {
-        "safety.py"}
+        "safety.py", "chem21.py", "pubchem_readers.py"}
 
 
 def test_keep_outs_ident_parent_tree():
@@ -1798,24 +1798,24 @@ def _heading_payload(*pairs):
 
 
 def test_readers_parse_the_strings_that_broke_the_v2_snapshot():
-    read = lambda *pairs: safety._source_strings(_heading_payload(*pairs))  # noqa: E731
+    read = lambda *pairs: pubchem_readers._source_strings(_heading_payload(*pairs))  # noqa: E731
     # Nitromethane: "95-96 °F" is a range; v2 read -96 °F and stored -71 °C.
     nitromethane = read(("CAMEO", "95-96 °F"), ("HSDB", "95 °F (35 °C) (Closed Cup)"), ("ICSC", "35 °C c.c."))
-    assert safety._flash_point_reading(nitromethane)["value_c"] == pytest.approx(35.0)
+    assert pubchem_readers._flash_point_reading(nitromethane)["value_c"] == pytest.approx(35.0)
     # MTBE: HSDB's own "-80 °C" is one source's value; -28 °C is confirmed by another (-14 °F = -25.6 °C).
     mtbe = read(("CAMEO", "-14 °F (USCG, 1999)"), ("HSDB", "-80 °C"), ("ICSC", "-28 °C c.c."))
-    assert safety._flash_point_reading(mtbe)["value_c"] == pytest.approx(-28.0)
-    assert safety._flash_point_reading(read(("EPA", "None (EPA, 1998)")))["nonflammable"] is True
-    gas = safety._flash_point_reading(read(("CAMEO", "Flammable gas"), ("NIOSH", "NA (Gas)")))
+    assert pubchem_readers._flash_point_reading(mtbe)["value_c"] == pytest.approx(-28.0)
+    assert pubchem_readers._flash_point_reading(read(("EPA", "None (EPA, 1998)")))["nonflammable"] is True
+    gas = pubchem_readers._flash_point_reading(read(("CAMEO", "Flammable gas"), ("NIOSH", "NA (Gas)")))
     assert gas["flammable_gas"] is True and gas["nonflammable"] is False and gas["value_c"] is None
     # Acetanilide: "+ or - 10 °F" is a tolerance; v2 stored an autoignition of -12 °C.
-    acetanilide = safety._autoignition_reading(read(("HSDB", "985 + or - 10 °F")))
+    acetanilide = pubchem_readers._autoignition_reading(read(("HSDB", "985 + or - 10 °F")))
     assert acetanilide["value_c"] == pytest.approx((985 - 32) * 5 / 9)
     # Water: PubChem's bare "[mmHg]" value is the room-temperature one, not the 100 °C one.
     water = read(("Haz-Map", "23.75 [mmHg]"), ("HSDB", "VP: 760 mm Hg at 100 °C"))
-    assert safety._vapor_pressure_reading(water)["kpa"] == pytest.approx(23.75 * 0.133322)
+    assert pubchem_readers._vapor_pressure_reading(water)["kpa"] == pytest.approx(23.75 * 0.133322)
     # Scientific notation, which v2 read as its first number.
-    assert safety._vapor_pressure_reading(read(("HSDB", "1.6X10-7 mm Hg at 20 °C")))["kpa"] == pytest.approx(
+    assert pubchem_readers._vapor_pressure_reading(read(("HSDB", "1.6X10-7 mm Hg at 20 °C")))["kpa"] == pytest.approx(
         1.6e-7 * 0.133322)
     # Benzene: the NIOSH limit is not the first string; v2 kept a note and lost 0.1 ppm.
     benzene = read(
@@ -1824,12 +1824,12 @@ def test_readers_parse_the_strings_that_broke_the_v2_snapshot():
         ("NIOSH", "Recommended Exposure Limit: 10 Hour Time-Weighted Average: 0.1 ppm"),
         ("NIOSH", "Recommended Exposure Limit: 15 Min Short-Term Exposure Limit: 1 ppm"),
     )
-    assert [(item["basis"], item["ppm"]) for item in safety._exposure_limits(benzene, "NIOSH REL")] == [
+    assert [(item["basis"], item["ppm"]) for item in pubchem_readers._exposure_limits(benzene, "NIOSH REL")] == [
         ("10-hour TWA", 0.1), ("15-minute STEL", 1.0)]
     # Ethylene glycol: a sentence about a proposed OSHA ceiling is not a NIOSH limit.
     glycol = read(("NIOSH", "NIOSH questioned whether the OSHA PEL proposed for ethylene glycol [ceiling 50 ppm] is "
                             "adequate to protect workers from recognized health hazards."))
-    assert safety._exposure_limits(glycol, "NIOSH REL") == []
+    assert pubchem_readers._exposure_limits(glycol, "NIOSH REL") == []
 
 
 def test_ghs_leaves_out_another_substances_eu_entry_and_derives_the_signal_word():
@@ -1851,7 +1851,7 @@ def test_ghs_leaves_out_another_substances_eu_entry_and_derives_the_signal_word(
                 {"String": "H400: Very toxic to aquatic life [Warning Hazardous to the aquatic environment]"}]}},
         ]}],
     }}
-    ghs = safety._compose_ghs(payload)
+    ghs = pubchem_readers._compose_ghs(payload)
     assert ghs["basis_codes"] == ["H225", "H319", "H336"]
     assert ghs["signal_word"] == "Danger" and ghs["pictograms"] == ["Flammable", "Irritant"]
     assert ghs["skipped_other_substance_entries"] == [{"entry": "607-403-00-6", "name": "reaction mass of:..."}]
@@ -1864,7 +1864,7 @@ def test_v3_snapshot_serves_the_corrected_values():
     assert served[15413]["flash_point_c"] == pytest.approx(-28.0)    # MTBE; v2 -80
     assert served[3283]["autoignition_c"] == pytest.approx(160.0)    # diethyl ether; v2 -180
     codes = lambda cid: {code for text in served[cid]["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in safety._GHS_CODE.findall(text)}
+                         for code in pubchem_readers._GHS_CODE.findall(text)}
     assert codes(3776) == {"H225", "H319", "H336"}                    # isopropanol's own EU entry only
     assert not codes(7843) & {"H340", "H350"}                        # butane is not a carcinogen
     niosh = [item for item in served[241]["occupational_exposure_limits"] if item["authority"] == "NIOSH REL"]
@@ -1933,7 +1933,7 @@ def test_hazard_statements_read_every_lead_registrant_record_for_the_substance_i
     aspiration hazard. Now every record for the substance itself counts, and a record for a special grade is left out
     (toluene's '>= 0.1 % benzene' commercial grade would add carcinogenicity and mutagenicity)."""
     codes = lambda cid: {code for text in safety._snapshot_pubchem(cid)["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in safety._GHS_CODE.findall(text)}
+                         for code in pubchem_readers._GHS_CODE.findall(text)}
     assert codes(6344) == {"H315", "H319", "H336", "H351"}                  # dichloromethane
     assert {"H304", "H319", "H335"} <= codes(7237)                          # o-xylene
     assert "H318" in codes(7967) and safety._snapshot_pubchem(7967)["ghs"]["signal_word"] == "Danger"  # cyclohexanone
@@ -1949,13 +1949,13 @@ def test_a_closed_cup_flash_point_may_lower_the_reading_never_raise_it():
     """Acetonitrile read 5.6 °C from four open-cup sources against ICSC's standard 2 °C closed cup. A closed-cup rule
     that could also raise values picked mislabelled ones (2-methyl-2-butanol 19 -> 67 °C), so it only lowers."""
     assert safety._snapshot_pubchem(6342)["flash_point_c"] == 2.0
-    reading = safety._flash_point_reading([
+    reading = pubchem_readers._flash_point_reading([
         ("ILO-WHO International Chemical Safety Cards (ICSCs)", "2 °C c.c."),
         ("Hazardous Substances Data Bank (HSDB)", "42 °F (6 °C) (Open Cup)"),
         ("OSHA", "42 °F (open cup)"),
     ])
     assert reading["value_c"] == 2.0 and reading["basis"].startswith("closed cup (ILO-WHO")
-    higher = safety._flash_point_reading([
+    higher = pubchem_readers._flash_point_reading([
         ("ILO-WHO International Chemical Safety Cards (ICSCs)", "67 °C c.c."),
         ("Hazardous Substances Data Bank (HSDB)", "19 °C"), ("Haz-Map", "19.4 °C"),
     ])
@@ -1981,7 +1981,7 @@ def test_hazard_statements_follow_each_solvents_own_eu_classification():
     from a polymer entry, and propylene glycol "Danger" from Japan's list against the EU's "not classified". The
     snapshot now serves each solvent's own EU classification, with REACH status for CHEM21."""
     codes = lambda cid: {code for text in safety._snapshot_pubchem(cid)["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in safety._GHS_CODE.findall(text)}
+                         for code in pubchem_readers._GHS_CODE.findall(text)}
     assert codes(284) == {"H226", "H290", "H302", "H314", "H318", "H331"}   # formic acid: its harmonised entry
     assert codes(962) == set() and safety._snapshot_pubchem(962)["ghs"]["signal_word"] is None   # water
     assert codes(1030) == set()                                              # propylene glycol: not classified

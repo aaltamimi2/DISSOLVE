@@ -113,7 +113,8 @@ def _density_table() -> dict[str, Any]:
 
 def _density_row(solvent: Any) -> tuple[dict[str, Any] | None, str]:
     """The solvent's row, and why it has no usable density ('' when it has one)."""
-    from .safety import _key, _local_properties
+    from .pubchem_readers import _key
+    from .safety import _local_properties
     table = _density_table()
     name = str(solvent or "").strip()
     if not name:
@@ -185,7 +186,8 @@ def _stage_chem21_safety(item: dict[str, Any]) -> float | None:
 
 
 def _stage_chem21_worst(item: dict[str, Any]) -> float | None:
-    from .safety import _chem21_worst, score_chem21_she
+    from .chem21 import _chem21_worst
+    from .safety import score_chem21_she
     raw = item.get("chem21_worst")
     if raw is None:
         safety_score = item.get("chem21_safety_score")
@@ -232,7 +234,7 @@ def _route_step_summary(route: dict[str, Any]) -> dict[str, Any]:
 def _route_least_safe_stage(route: dict[str, Any]) -> dict[str, Any]:
     """The CHEM21 band and worst score of the route's least safe stage. max_stage_chem21_worst is only the sort key
     (10 × band ordinal + the highest of Safety, Health and Environment), not a score to report."""
-    from .safety import _CHEM21_BAND_ORDINAL
+    from .chem21 import _CHEM21_BAND_ORDINAL
     keys = _stage_values(route.get("steps"), _stage_chem21_worst)
     if not keys:
         return {"chem21_least_safe_band": None, "chem21_least_safe_worst_score": None}

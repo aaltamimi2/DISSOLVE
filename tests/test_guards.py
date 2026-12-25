@@ -9,7 +9,7 @@ import pytest
 from guards import block_conformers, block_network, block_processes, forbid_live_tea
 from standin_tea import patch_everywhere
 
-from dissolve import cosmo_logp, safety, tea
+from dissolve import cosmo_logp, pubchem_readers, safety, tea
 
 
 def _uncached_plant() -> dict:
@@ -47,14 +47,14 @@ def test_a_live_plant_run_and_a_default_record_are_forbidden(monkeypatch):
 
 def test_a_pubchem_fetch_is_blocked(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)  # between its retries
-    safety._heading.cache_clear()
-    safety._pubchem.cache_clear()
+    pubchem_readers._heading.cache_clear()
+    pubchem_readers._pubchem.cache_clear()
     hosts = block_network(monkeypatch)
     try:
         safety.fetch_solvent_safety_by_cid(1140)  # turns the failure into an answer, so only the list shows it
     finally:
-        safety._heading.cache_clear()
-        safety._pubchem.cache_clear()
+        pubchem_readers._heading.cache_clear()
+        pubchem_readers._pubchem.cache_clear()
     assert hosts
 
 

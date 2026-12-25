@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 import duckdb
 
-from . import safety
+from . import chem21, pubchem_readers
 
 PEROXIDE_TABLE = Path(str(files("dissolve").joinpath("data/peroxide_formers.v1.json")))
 EU_CLASSIFICATION = Path(str(files("dissolve").joinpath("data/eu_classification.v2.json")))
@@ -84,7 +84,7 @@ def _phrases(records: list[dict[str, Any]]) -> dict[str, str]:
     counts: dict[str, dict[str, int]] = {}
     for record in records:
         entry = record["headings"].get("GHS Classification") or {}
-        composed = safety._compose_ghs(entry.get("payload") if entry.get("ok") else {})
+        composed = pubchem_readers._compose_ghs(entry.get("payload") if entry.get("ok") else {})
         for line in composed["provenance"]:
             if len(line["codes"]) != 1:
                 continue
@@ -104,15 +104,15 @@ def eu_ghs(fields: dict[str, Any], eu: dict[str, Any], phrases: dict[str, str]) 
     composition = fields["ghs_composition"]
     pubchem_codes = {code for line in composition["provenance"] for code in line["codes"]}
     return {
-        "signal_word": safety._signal_word(statements),
-        "pictograms": safety._pictograms_for(set(codes)),
+        "signal_word": pubchem_readers._signal_word(statements),
+        "pictograms": pubchem_readers._pictograms_for(set(codes)),
         "hazard_statements": statements,
         "basis": eu.get("basis") or "no EU data",
         "basis_codes": codes,
         "nonbasis_severe": [
             {"code": code, "sources": sorted({line["source_name"] for line in composition["provenance"]
                                               if code in line["codes"]}), "echa_share_pct": None}
-            for code in sorted((pubchem_codes - set(codes)) & safety._GHS_SEVERE)
+            for code in sorted((pubchem_codes - set(codes)) & pubchem_readers._GHS_SEVERE)
         ],
         "skipped_other_substance_entries": composition["skipped_other_substance_entries"],
         "provenance": [{**line, "in_basis": bool(set(line["codes"]) & set(codes))} for line in composition["provenance"]],
@@ -127,7 +127,7 @@ def chem21_inputs(fields: dict[str, Any], cas: Optional[str], boiling: Optional[
     (dichloromethane) or by the EU's "not classified" (water): the guide scores that Safety 1. A flammable gas stays
     without a flash point."""
     statements = list((fields.get("ghs") or {}).get("hazard_statements") or [])
-    codes = set(safety._chem21_parse_codes(statements))
+    codes = set(chem21._chem21_parse_codes(statements))
     classified = bool(codes) or eu_basis == "not classified in the EU"
     inferred = (fields.get("flash_point_c") is None and not fields.get("flammable_gas") and classified
                 and not codes & FLAMMABILITY_CODES)
@@ -175,7 +175,7 @@ def build(raw: Path, out: Path, fetched_at_utc: str) -> str:
     for record in records:
         cid = int(record["cid"])
         payloads = {heading: (entry["payload"] if entry["ok"] else {}) for heading, entry in record["headings"].items()}
-        fields = safety._pubchem_fields(payloads)
+        fields = pubchem_readers._pubchem_fields(payloads)
         eu = eu_by_cid.get(cid)
         if eu is not None:
             composition = eu_ghs(fields, eu, phrases)
@@ -198,7 +198,7 @@ def build(raw: Path, out: Path, fetched_at_utc: str) -> str:
              fields["nonflammable"], fields["flammable_gas"], fields["explodes"], fields["autoignition_spread_c"],
              fields["vapor_pressure_basis"], json.dumps(composition["skipped_other_substance_entries"]),
              reach, json.dumps((eu or {}).get("code_sources") or {})])
-        for heading in safety._HEADINGS:
+        for heading in pubchem_readers._HEADINGS:
             entry = record["headings"][heading]
             connection.execute("INSERT INTO pubchem_heading_raw VALUES (?,?,?,?,?)",
                                [cid, heading, entry["ok"], entry["failure_class"], entry["attempts"]])
@@ -207,13 +207,13 @@ def build(raw: Path, out: Path, fetched_at_utc: str) -> str:
                                [cid, line["source_name"], line["share_pct"], json.dumps(line["codes"]),
                                 line["line_text"], line["in_basis"]])
         peroxide = peroxide_by_cid.get(cid) or peroxide_by_cas.get(str(cas or "").strip())
-        scores = safety._chem21_score_from_inputs(
+        scores = chem21._chem21_score_from_inputs(
             record["solvent_name"], chem21_inputs(fields, cas, boiling.get(cid), peroxide, reach,
                                                   (eu or {}).get("basis")))
         connection.execute(
             "INSERT INTO chem21_scores VALUES (?,?,?,?,?,?,?,?,?,?)",
             [cid, record["solvent_name"], cas, scores["chem21_safety_score"], scores["chem21_health_score"],
-             scores["chem21_environment_score"], scores["chem21_default_ranking"], safety._chem21_worst(scores),
+             scores["chem21_environment_score"], scores["chem21_default_ranking"], chem21._chem21_worst(scores),
              scores["chem21_unavailable_reason"], json.dumps(scores, default=str, sort_keys=True)])
     for row in peroxide_rows:
         connection.execute(
@@ -225,7 +225,7 @@ def build(raw: Path, out: Path, fetched_at_utc: str) -> str:
         "schema": "dissolve.pubchem-safety-snapshot.v3",
         "fetched_at_utc": fetched_at_utc,
         "source": "PubChem PUG-View per (cid, heading); raw pull " + raw.name,
-        "headings": json.dumps(list(safety._HEADINGS)),
+        "headings": json.dumps(list(pubchem_readers._HEADINGS)),
         "parser": "dissolve.safety._pubchem_fields (shared with live safety cards)",
         "flash_point_rule": "lowest value a second source confirms within 3 °C, else the median of the sources; "
                             "a lower closed-cup value from ICSC or NIOSH, or one a second source confirms, replaces "
@@ -268,7 +268,7 @@ def content_digest(connection: duckdb.DuckDBPyConnection) -> str:
 
 
 def _flash_band(flash: Optional[float]) -> Optional[int]:
-    return None if flash is None else safety._chem21_safety_basic(flash)
+    return None if flash is None else chem21._chem21_safety_basic(flash)
 
 
 def guide_agreement(path: Path) -> dict[str, Any]:
@@ -324,8 +324,8 @@ def check(path: Path) -> list[str]:
             expected_signal = "Danger" if danger else "Warning" if any("[Warning" in text for text in kept) else None
             if signal != expected_signal:
                 failures.append(f"{name}: signal word {signal} but its statements give {expected_signal}")
-            codes = {code for text in kept for code in safety._GHS_CODE.findall(text)}
-            if set(json.loads(pictograms or "[]")) - set(safety._pictograms_for(codes)):
+            codes = {code for text in kept for code in pubchem_readers._GHS_CODE.findall(text)}
+            if set(json.loads(pictograms or "[]")) - set(pubchem_readers._pictograms_for(codes)):
                 failures.append(f"{name}: a pictogram none of its statements supports")
         skipped = connection.execute(
             "SELECT count(*) FROM pubchem_safety WHERE ghs_hazard_statements LIKE '%reaction mass%'").fetchone()[0]
