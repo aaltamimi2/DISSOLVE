@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import time
 from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from . import safety, tea, thermodynamics
 from .waste_pathway_milp import Economics, Feed, Impacts, Pathway, Technology, WashStage
@@ -356,35 +358,40 @@ class _Options(list):
         self.screened, self.pool, self.passed_solubility, self.passed = screened, pool, passed_solubility, passed
 
 
-def stage_options(
-    feed: Feed, removed: frozenset[str], polymer: str, solvents: Sequence[str], *, max_options: int,
-    temperature_min_c: float = 25.0, temperature_max_c: float = 160.0, temperature_step_c: float = 5.0,
-    min_solubility_pct: float = MIN_SOLUBILITY_PCT, max_retained_pct: float = MAX_RETAINED_PCT,
-    boiling_margin_c: float = BOILING_MARGIN_C, precipitation_temperature_c: float | None = None,
-    max_precipitated_pct: float = MAX_PRECIPITATED_PCT, avoid_danger_solvents: bool = False,
-) -> _Options:
-    """Solvents and temperatures that take ``polymer`` out of the stream left after ``removed``.
+class _WashCondition(NamedTuple):
+    """The thermodynamic screen's row for one solvent at one temperature."""
 
-    The screen reports each solvent only at its single best-gap temperature, which can fall outside the retention
-    limit although a lower temperature clears it, so every grid temperature is screened. A condition within
-    ``boiling_margin_c`` of the solvent's boiling point is dropped. When ``precipitation_temperature_c`` is given the
-    wash must be a dissolve-then-precipitate cycle: it dissolves above that temperature and the polymer stays at or
-    below ``max_precipitated_pct`` wt% in solution once cooled to it; each solvent then keeps the lowest dissolution
-    temperature that clears every test (the cheapest to heat). Solvents are ranked by the gap between the target and the
-    most soluble retained polymer.
+    solvent: str
+    temperature_c: float
+    target_solubility_pct: float
+    max_retained_pct: float
+    limiting_retained_polymer: str | None
+    selectivity_pct: float | None
+    boiling_point_margin_c: float | None
+
+
+@lru_cache(maxsize=512)  # one entry per stream and target: a feed of eight polymers needs 512 for four washes
+def _lowest_dissolving_conditions(
+    screen: Callable[..., str], solvent_scope: str, polymers: tuple[str, ...], polymer: str, solvents: tuple[str, ...],
+    temperature_min_c: float, temperature_max_c: float, temperature_step_c: float, min_solubility_pct: float,
+    max_retained_pct: float, boiling_margin_c: float, above_c: float | None,
+) -> Mapping[str, _WashCondition | None]:
+    """Each solvent that dissolves ``polymer`` and leaves the rest of ``polymers``, with the lowest temperature above
+    ``above_c`` where it does so (None: only at or below ``above_c``).
+
+    The screen reports each solvent only at its single best-gap temperature, which can fall outside the retention limit
+    although a lower temperature clears it, so every grid temperature is screened. That sweep is most of the time a pathway
+    request takes and does not depend on the feed's composition, so it is remembered for the next request. ``screen`` and
+    ``solvent_scope`` are arguments because the answer depends on them.
     """
-    mass_in, masses = stream_after(feed, removed)
-    if polymer not in masses or len(masses) < 2:
-        return _Options()  # the last polymer is the residue, not a wash
-    fractions = {p: m / mass_in for p, m in masses.items()}
-    hits: dict[str, list[dict[str, Any]]] = {}
+    lowest: dict[str, _WashCondition | None] = {}
     temperature = float(temperature_min_c)
     while temperature <= float(temperature_max_c) + 1e-9:
-        payload = json.loads(thermodynamics.screen_polymer_separation(
-            feed_polymers=sorted(masses), target_polymers=[polymer], solvents=list(solvents),
+        payload = json.loads(screen(
+            feed_polymers=list(polymers), target_polymers=[polymer], solvents=list(solvents),
             temperature_min_c=temperature, temperature_max_c=temperature, strict_maximum=False,
             ranking_mode="separation_gap", require_atmospheric=True, top_k=max(len(solvents), 10),
-            min_solubility_pct=min_solubility_pct, max_retained_pct=max_retained_pct, feed_mass_fractions=fractions,
+            min_solubility_pct=min_solubility_pct, max_retained_pct=max_retained_pct,
         ))
         screened = payload.get("data") or {}
         if not screened.get("success"):
@@ -396,59 +403,87 @@ def stage_options(
                 continue  # the screen's own retained_intact flag uses the engine's 1 wt% level, not the caller's limit
             if margin is not None and float(margin) < boiling_margin_c:
                 continue
-            hits.setdefault(str(item["solvent"]), []).append({**item, "temperature_c": float(item["temperature_c"])})
+            found = _WashCondition(str(item["solvent"]), float(item["temperature_c"]), target, retained,
+                                   item.get("limiting_off_target_polymer"), item.get("selectivity_pct"), margin)
+            if lowest.get(found.solvent) is None:  # temperatures ascend, so the first one above above_c is the lowest
+                lowest[found.solvent] = found if above_c is None or found.temperature_c > above_c else None
         temperature += float(temperature_step_c)
+    return MappingProxyType(lowest)
+
+
+def stage_options(
+    feed: Feed, removed: frozenset[str], polymer: str, solvents: Sequence[str], *, max_options: int,
+    temperature_min_c: float = 25.0, temperature_max_c: float = 160.0, temperature_step_c: float = 5.0,
+    min_solubility_pct: float = MIN_SOLUBILITY_PCT, max_retained_pct: float = MAX_RETAINED_PCT,
+    boiling_margin_c: float = BOILING_MARGIN_C, precipitation_temperature_c: float | None = None,
+    max_precipitated_pct: float = MAX_PRECIPITATED_PCT, avoid_danger_solvents: bool = False,
+) -> _Options:
+    """Solvents and temperatures that take ``polymer`` out of the stream left after ``removed``.
+
+    A condition within ``boiling_margin_c`` of the solvent's boiling point is dropped. When ``precipitation_temperature_c``
+    is given the wash must be a dissolve-then-precipitate cycle: it dissolves above that temperature and the polymer stays at
+    or below ``max_precipitated_pct`` wt% in solution once cooled to it; each solvent then keeps the lowest dissolution
+    temperature that clears every test (the cheapest to heat). Solvents are ranked by the gap between the target and the
+    most soluble retained polymer.
+    """
+    mass_in, masses = stream_after(feed, removed)
+    if polymer not in masses or len(masses) < 2:
+        return _Options()  # the last polymer is the residue, not a wash
+    if not math.isfinite(mass_in):
+        raise StageUnavailable("thermodynamic_screen_failed",
+                               "feed_mass_fractions contains an unknown polymer or invalid value")
+    conditions = _lowest_dissolving_conditions(
+        thermodynamics.screen_polymer_separation, thermodynamics.resolve_solvent_scope()[0], tuple(sorted(masses)), polymer,
+        tuple(solvents), temperature_min_c, temperature_max_c, temperature_step_c, min_solubility_pct, max_retained_pct,
+        boiling_margin_c, precipitation_temperature_c)
     left_dissolved: dict[str, float] = {}
-    if precipitation_temperature_c is not None and hits:
-        left_dissolved = precipitated_pct(polymer, sorted(hits), precipitation_temperature_c)
+    if precipitation_temperature_c is not None and conditions:
+        left_dissolved = precipitated_pct(polymer, sorted(conditions), precipitation_temperature_c)
         if not left_dissolved:
             raise StageUnavailable("precipitation_temperature_not_on_grid",
                                    f"no stored solubility for {polymer} at {precipitation_temperature_c:g} C")
-    best: dict[str, dict[str, Any]] = {}
+    passed: list[_WashCondition] = []
     melting = solvent_melting_points_c()
-    for name, found in hits.items():  # temperatures ascend within each solvent's hits
+    for name, condition in conditions.items():
         if precipitation_temperature_c is not None:
             if left_dissolved.get(name) is None or left_dissolved[name] > max_precipitated_pct:
                 continue  # the polymer would stay in solution on cooling: the wash would recover little of it
             mp = melting.get(thermodynamics.resolve_solvent(name) or "")
             if mp is not None and mp > precipitation_temperature_c:
                 continue  # the solvent would freeze when the process cools, so it cannot carry a precipitate out
-            found = [it for it in found if it["temperature_c"] > precipitation_temperature_c]
-        if found and avoid_danger_solvents:
-            if (solvent_hazard(name, found[0]["temperature_c"]) or {}).get("ghs_signal_word") == "Danger":
-                continue  # the caller asked to keep out solvents with the GHS Danger signal word
-        if found:
-            best[name] = {**found[0], "precipitated_pct": left_dissolved.get(name),
-                          "melting_point_c": melting.get(thermodynamics.resolve_solvent(name) or "")}
-    ranked = sorted(best.values(), key=lambda it: (-float(it.get("selectivity_pct") or 0.0), it["temperature_c"], it["solvent"]))
+        if condition is None:
+            continue
+        if avoid_danger_solvents and solvent_hazard(name, condition.temperature_c).get("ghs_signal_word") == "Danger":
+            continue  # the caller asked to keep out solvents with the GHS Danger signal word
+        passed.append(condition)
+    passed.sort(key=lambda c: (-float(c.selectivity_pct or 0.0), c.temperature_c, c.solvent))
     target_t = masses[polymer]
     solvent_t = target_t * (100.0 / DISSOLUTION_LOADING_PCT - 1.0)
 
-    def pickup_pct_of_product(retained_pct: float | None) -> float | None:
+    def pickup_pct_of_product(retained_pct: float) -> float | None:
         """Most retained polymer the solvent could take up, as a share of the product: the solvent saturated at the
         retained solubility, limited by the retained polymer present. An upper bound, not a prediction."""
-        if retained_pct is None or retained_pct >= 100.0:
+        if retained_pct >= 100.0:
             return None
         return 100.0 * min(mass_in - target_t, retained_pct / (100.0 - retained_pct) * solvent_t) / target_t
 
     return _Options([
         StageSpec(
-            removed_before=removed, polymer=polymer, solvent=str(item["solvent"]), temperature_c=item["temperature_c"],
+            removed_before=removed, polymer=polymer, solvent=condition.solvent, temperature_c=condition.temperature_c,
             mass_in_t=mass_in, target_mass_percent=100.0 * masses[polymer] / mass_in,
             thermo={
-                "target_solubility_pct": item.get("target_solubility_pct"),
-                "max_retained_pct": item.get("max_off_target_solubility_pct"),
-                "limiting_retained_polymer": item.get("limiting_off_target_polymer"),
-                "selectivity_pct": item.get("selectivity_pct"),
-                "boiling_point_margin_c": item.get("boiling_point_margin_c"),
-                "target_left_dissolved_pct_after_cooling": item.get("precipitated_pct"),
-                "solvent_melting_point_c": item.get("melting_point_c"),
-                "retained_pickup_upper_bound_pct_of_product": pickup_pct_of_product(
-                    item.get("max_off_target_solubility_pct")),
+                "target_solubility_pct": condition.target_solubility_pct,
+                "max_retained_pct": condition.max_retained_pct,
+                "limiting_retained_polymer": condition.limiting_retained_polymer,
+                "selectivity_pct": condition.selectivity_pct,
+                "boiling_point_margin_c": condition.boiling_point_margin_c,
+                "target_left_dissolved_pct_after_cooling": left_dissolved.get(condition.solvent),
+                "solvent_melting_point_c": melting.get(thermodynamics.resolve_solvent(condition.solvent) or ""),
+                "retained_pickup_upper_bound_pct_of_product": pickup_pct_of_product(condition.max_retained_pct),
             },
         )
-        for item in ranked[:max_options]
-    ], screened=True, pool=len(solvents), passed_solubility=len(hits), passed=len(best))
+        for condition in passed[:max_options]
+    ], screened=True, pool=len(solvents), passed_solubility=len(conditions), passed=len(passed))
 
 
 def process_config(spec: StageSpec, *, energy_case: str = "C1", overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
