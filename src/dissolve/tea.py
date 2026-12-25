@@ -624,14 +624,10 @@ def _default_live_lca_cfs(config: dict[str, Any]) -> dict[str, float]:
         raise RuntimeError("Unexpected TEA LCA characterization-factor order")
     shared = payload["shared"]
     result: dict[str, float] = {}
-    for prefix, source in (
-        ("natural_gas", "natural_gas"),
-        ("water", "water"),
-    ):
-        values = shared[source]["values"]
+    for name in ("natural_gas", "water"):
         result.update({
-            f"{prefix}_{metric}": float(value)
-            for metric, value in zip(order, values)
+            f"{name}_{metric}": float(value)
+            for metric, value in zip(order, shared[name]["values"])
         })
 
     solvent_name = str(config.get("solvent") or "")
@@ -681,6 +677,7 @@ def _governed_live_lca_application(
     methods, not fill omitted characterization. C1 toxicity has no direct
     process inventory counterpart and can be restored without either conflict.
     """
+    # C2 and C3 apply none of these factors, but a solvent without them is refused in every energy case.
     recorded = _default_live_lca_cfs(config)
     energy_case = str(config.get("energy_case") or "C1").upper()
     metric_fields = {
@@ -702,13 +699,8 @@ def _governed_live_lca_application(
                 if field != "gwp_kg_co2e_per_kg"
             },
         }
-        offsets = dict(zip(
-            ("gwp", "htc", "htnc", "etox"),
-            lca_factor_payload()["shared"]["solvent_transport_offset"][
-                "values"
-            ],
-        ))
-        offsets.pop("gwp")
+        _gwp, *toxicity = lca_factor_payload()["shared"]["solvent_transport_offset"]["values"]
+        offsets = dict(zip(("htc", "htnc", "etox"), toxicity))
         notes = [
             "Cache-generator GWP factors were not applied: their production-"
             "plus-use natural-gas boundary overlaps the model's direct stack-"
@@ -776,7 +768,7 @@ def _public_design_point(
 ) -> dict[str, Any]:
     """Project one exact cache key into the stored-route public vocabulary."""
     point = {
-        public: copy.deepcopy(config.get(internal))
+        public: config.get(internal)
         for internal, public in _DESIGN_POINT_PUBLIC_FIELDS
     }
     if record_id is not None:
@@ -3544,11 +3536,9 @@ def _sensitivity_row_process_fields(
     public["msp_usd_per_kg"] = tea_block.get("msp_usd_per_kg")
     public["gwp_kg_co2e_per_kg"] = lca_block.get("gwp_kg_co2e_per_kg")
     if source.get("lca_coverage"):
-        public["lca_coverage"] = copy.deepcopy(source["lca_coverage"])
+        public["lca_coverage"] = source["lca_coverage"]
     if source.get("process_parameter_status"):
-        public["process_parameter_status"] = copy.deepcopy(
-            source["process_parameter_status"],
-        )
+        public["process_parameter_status"] = source["process_parameter_status"]
     if "can_cite_as_validated_process" in source:
         public["can_cite_as_validated_process"] = source[
             "can_cite_as_validated_process"
@@ -5087,13 +5077,13 @@ _SAFETY_STANDING_STATUSES = frozenset({
 
 
 def _comparison_safety_standing(source: Any = None) -> dict[str, Any]:
-    """Producer default: no safety call was made. Copy a legal bound object."""
+    """Producer default: no safety call was made. Pass on a legal bound object."""
     if isinstance(source, dict):
         bound = source.get("safety_standing")
         if isinstance(bound, dict):
             status = str(bound.get("status") or "").strip()
             if status in _SAFETY_STANDING_STATUSES:
-                return copy.deepcopy(bound)
+                return bound
     return {"status": "not_requested"}
 
 
@@ -5326,30 +5316,11 @@ def _comparison_row(label: str, result: dict[str, Any]) -> dict[str, Any]:
         "engine_mode": result.get("engine_mode"),
         "cache_record_label": result.get("cache_record_label"),
         "estimate_basis": result.get("estimate_basis"),
-        **(
-            {
-                "process_parameter_status": copy.deepcopy(
-                    result["process_parameter_status"],
-                )
-            }
-            if result.get("process_parameter_status") else {}
-        ),
-        **(
-            {
-                "process_parameter_status_definitions": copy.deepcopy(
-                    result["process_parameter_status_definitions"],
-                )
-            }
-            if result.get("process_parameter_status_definitions") else {}
-        ),
-        **(
-            {
-                "live_parameter_standing": copy.deepcopy(
-                    result["live_parameter_standing"],
-                )
-            }
-            if result.get("live_parameter_standing") else {}
-        ),
+        **{
+            key: result[key]
+            for key in ("process_parameter_status", "process_parameter_status_definitions", "live_parameter_standing")
+            if result.get(key)
+        },
         **(
             {
                 "can_cite_as_validated_process": result[
@@ -5358,15 +5329,9 @@ def _comparison_row(label: str, result: dict[str, Any]) -> dict[str, Any]:
             }
             if "can_cite_as_validated_process" in result else {}
         ),
-        **(
-            {"lca_coverage": copy.deepcopy(result["lca_coverage"])}
-            if result.get("lca_coverage") else {}
-        ),
+        **({"lca_coverage": result["lca_coverage"]} if result.get("lca_coverage") else {}),
         "safety_standing": _comparison_safety_standing(result),
-        **(
-            {"live_provenance": copy.deepcopy(result["live_provenance"])}
-            if result.get("live_provenance") else {}
-        ),
+        **({"live_provenance": result["live_provenance"]} if result.get("live_provenance") else {}),
         **(
             {
                 "original_thermo_rank": config[_ORIGINAL_THERMO_RANK_KEY]
@@ -5375,7 +5340,7 @@ def _comparison_row(label: str, result: dict[str, Any]) -> dict[str, Any]:
         ),
         **(
             {
-                key: copy.deepcopy(result[key])
+                key: result[key]
                 for key in (
                     "error", "error_type", "requested_solvent",
                     "canonical_solvent", "engine_solvent",
@@ -5530,7 +5495,7 @@ def _normalize_sensitivity_labels(
 
 
 def _normalized_admitted_record(record: dict[str, Any]) -> dict[str, Any]:
-    config = copy.deepcopy(record.get("config") or {})
+    config = record.get("config") or {}
     result = _cached_result(config) or {}
     label = str(record.get("label") or "")
     axis = _sensitivity_axis_for_record(label)
@@ -5543,13 +5508,11 @@ def _normalized_admitted_record(record: dict[str, Any]) -> dict[str, Any]:
         "record_group": "sensitivity" if axis else "energy_case",
         **({"sensitivity_axis": axis, "sensitivity_level": level} if axis else {}),
         "config": config,
-        "economics": copy.deepcopy(result.get("tea") or {}),
-        "lca": copy.deepcopy(result.get("lca") or {}),
-        "operations": copy.deepcopy(result.get("operations") or {}),
-        "energy_normalization": copy.deepcopy(
-            result.get("energy_normalization") or {},
-        ),
-        **({"lca_coverage": copy.deepcopy(result["lca_coverage"])} if result.get("lca_coverage") else {}),
+        "economics": result.get("tea") or {},
+        "lca": result.get("lca") or {},
+        "operations": result.get("operations") or {},
+        "energy_normalization": result.get("energy_normalization") or {},
+        **({"lca_coverage": result["lca_coverage"]} if result.get("lca_coverage") else {}),
         "cache_stored_basis": cache_record_stored_basis(config),
     }
 
@@ -5588,7 +5551,7 @@ def _admitted_record_summary(record: dict[str, Any]) -> dict[str, Any]:
             "sensitivity_level": record.get("sensitivity_level"),
         })
     if record.get("lca_coverage"):
-        summary["lca_coverage"] = copy.deepcopy(record["lca_coverage"])
+        summary["lca_coverage"] = record["lca_coverage"]
     for _metric, (section, field, _unit) in (
         _ADMITTED_RECORD_METRICS.items()
     ):
@@ -6059,7 +6022,7 @@ def lookup_admitted_process_records(
         )
     assumptions = [{
         "record_id": row["record_id"],
-        **copy.deepcopy(row["config"]),
+        **row["config"],
     } for row in normalized_records]
     stored_basis_statuses = [
         str((row.get("cache_stored_basis") or {}).get("status") or "")
@@ -6341,7 +6304,7 @@ def _project_route_comparison_rows(raw: str) -> str:
     stages = data.get("stage_results")
     if not isinstance(stages, list) or not stages:
         return raw
-    data["comparison_rows"] = copy.deepcopy(stages)
+    data["comparison_rows"] = stages
     return json.dumps(
         envelope, ensure_ascii=False, indent=2, allow_nan=False,
     )
@@ -6365,18 +6328,18 @@ def _published_route_from_plan(exact: dict[str, Any]) -> dict[str, Any] | None:
         return None
     route: dict[str, Any] = {
         "complete": exact.get("complete"),
-        "steps": copy.deepcopy(exact["steps"]),
+        "steps": exact["steps"],
     }
     if "final_residue" in exact:
-        route["final_residue"] = copy.deepcopy(exact.get("final_residue"))
+        route["final_residue"] = exact["final_residue"]
     sequence = exact.get("best_sequence")
     if sequence is None:
         sequence = exact.get("sequence")
     if sequence is not None:
-        route["sequence"] = copy.deepcopy(sequence)
+        route["sequence"] = sequence
     mapping = exact.get("solvent_mapping")
     if mapping is not None:
-        route["solvent_mapping"] = copy.deepcopy(mapping)
+        route["solvent_mapping"] = mapping
     return route
 
 
@@ -6689,13 +6652,7 @@ def evaluate_process(
                 "plant would also run as part of the list.",
                 error_code="conflicting_process_config_arguments",
             )
-        scenarios: list[dict[str, Any]] | None = None
-        if process_config is not None or process_configs is not None:
-            scenarios = []
-            if process_config is not None:
-                scenarios.append(process_config)
-            if process_configs is not None:
-                scenarios.extend(process_configs)
+        scenarios = [process_config] if process_config is not None else process_configs
         forwarded = {
             name: kwargs[name]
             for name in _EVALUATE_MODE_FORWARD
@@ -6707,15 +6664,9 @@ def evaluate_process(
             forwarded["held_process_basis"] = held_process_basis
         if confirm_live_tea is not None:
             forwarded["confirm_live_tea"] = confirm_live_tea
-        callers = [
-            item for item in ([process_config] if process_config is not None else list(process_configs or []))
-            if isinstance(item, dict)
-        ]
-        caller = callers[0] if callers else None
+        callers = [item for item in scenarios or [] if isinstance(item, dict)]
         silent, origin, by_scenario = _batch_field_origin(callers)
-        energy = _evaluate_energy_case(
-            caller, held_process_basis, process_config,
-        )
+        energy = _evaluate_energy_case(*callers[:1], held_process_basis)
         return _evaluate_process_envelope(
             _stamp_evaluate_silent_defaults(
                 evaluate_tea_lca_scenarios(scenarios, **forwarded),
@@ -6937,15 +6888,11 @@ class DensityTableRefuse(Exception):
 def _density_table() -> dict[str, Any]:
     """Load the validated density table, refusing unless its content digest
     re-derives to the pinned constant (a stored digest is not evidence)."""
-    import hashlib as _hashlib
-    import json as _json
-    import os as _os
-
-    import duckdb as _duckdb
-    path = Path(_os.environ.get("DISSOLVE_DENSITY_TABLE") or _DENSITY_TABLE_DEFAULT)
+    import duckdb
+    path = Path(os.environ.get("DISSOLVE_DENSITY_TABLE") or _DENSITY_TABLE_DEFAULT)
     if not path.is_file():
         raise DensityTableRefuse("density_table_missing", f"validated density table missing at {path}", path=str(path))
-    con = _duckdb.connect(str(path), read_only=True)
+    con = duckdb.connect(str(path), read_only=True)
     try:
         cols = [c[0] for c in con.execute("DESCRIBE density_validated").fetchall()]
         rows = con.execute("SELECT * FROM density_validated ORDER BY interp_key").fetchall()
@@ -6954,7 +6901,7 @@ def _density_table() -> dict[str, Any]:
         ).fetchall()
     finally:
         con.close()
-    digest = _hashlib.sha256(_json.dumps([rows, meta], default=str, sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps([rows, meta], default=str, sort_keys=True).encode()).hexdigest()
     if digest != _DENSITY_TABLE_CONTENT_DIGEST:
         raise DensityTableRefuse(
             "density_table_digest_mismatch", "validated density table content digest mismatch",
@@ -8067,7 +8014,7 @@ def evaluate_tea_lca_scenarios(
             failures=failures, live_engine=live_engine_status(),
             provenance=_provenance([str(result.get("engine_mode")) for result in results]),
             **{
-                key: copy.deepcopy(primary[key])
+                key: primary[key]
                 for key in (
                     "requested_solvent", "canonical_solvent",
                     "engine_solvent", "solvent_support_status",
@@ -9503,7 +9450,7 @@ def analyze_tea_sensitivity(
             **_sensitivity_row_process_fields(run_config, result),
             **(
                 {
-                    key: copy.deepcopy(result[key])
+                    key: result[key]
                     for key in (
                         "error", "error_type",
                         "nonfinite_served_metrics", "underlying_errors",
