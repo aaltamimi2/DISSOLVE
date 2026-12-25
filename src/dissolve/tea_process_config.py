@@ -189,16 +189,15 @@ def missing_public_process_fields(config: dict[str, Any]) -> list[str]:
     return missing
 
 
-def caller_named_public_process_fields(config: Mapping[str, Any]) -> set[str]:
-    """Public names the caller actually sent, including surviving aliases."""
-    named: set[str] = set()
-    for key, value in config.items():
-        if not _scenario_value_present(value):
-            continue
-        public = _process_config_public_name(str(key))
-        if public is not None:
-            named.add(public)
-    return named
+def caller_named_public_process_fields(config: Mapping[str, Any]) -> list[str]:
+    """Public names the caller actually sent, including surviving aliases: the plant's fields in field order, then
+    the other keys, such as label, as they were sent."""
+    named = dict.fromkeys(
+        public for key, value in config.items()
+        if _scenario_value_present(value) and (public := _process_config_public_name(str(key))) is not None
+    )
+    in_order = public_process_field_names()
+    return [name for name in in_order if name in named] + [name for name in named if name not in in_order]
 
 
 def silently_defaulted_process_fields(

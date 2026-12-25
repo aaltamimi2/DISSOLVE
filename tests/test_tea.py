@@ -8309,6 +8309,26 @@ def test_a_question_that_cannot_be_answered_says_why(tea_engine, code, mode, arg
     assert tea_engine.sent == []
 
 
+def test_of_several_bad_numbers_the_first_in_field_order_is_named():
+    """Whatever the hash seed of the process and the order the caller sent them in."""
+    plant = _public_from_record(_record_by_label("ldpe-route-c1"))
+    numbers = [names for names in tea._DESIGN_POINT_PUBLIC_FIELDS if names[0] in tea._NUMERIC_FIELDS]
+    for index, (first, _public) in enumerate(numbers):
+        bad = {public: "x" for _internal, public in reversed(numbers[index:])}
+        payload = _data(tea.evaluate_process(mode="evaluate", process_config={**bad, **plant, **bad}))
+        assert (payload["error_code"], payload["error"]) == ("invalid_scenario", f"{first} must be a finite number")
+
+
+def test_field_origin_lists_the_supplied_fields_in_field_order():
+    plant = _public_from_record(_record_by_label("ldpe-route-c1"), irr=0.10)
+    payload = _data(tea.evaluate_process(
+        mode="evaluate", process_config={"label": "mine", **dict(reversed(plant.items()))}))
+    origin = payload["field_origin"]
+    supplied = [name for name, source in origin.items() if source == "supplied"]
+    assert supplied == [*tea._PUBLIC_REQUIRED_FIELDS, "irr", "label"]
+    assert list(origin)[:len(supplied)] == supplied
+
+
 def _break_versions(engine, monkeypatch):
     engine.versions = {**engine.versions, "biosteam": "0.0.1"}
 

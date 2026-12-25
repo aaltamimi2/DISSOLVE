@@ -257,8 +257,7 @@ def _settled(value, name=""):
     if isinstance(value, list):
         return [_settled(item) for item in value]
     if isinstance(value, dict):
-        items = sorted(value.items()) if name == "field_origin" else value.items()  # its order is not settled
-        return {key: _settled(item, key) for key, item in items}
+        return {key: _settled(item, key) for key, item in value.items()}
     return value
 
 

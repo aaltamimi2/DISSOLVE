@@ -77,7 +77,10 @@ _CONFIG_FIELDS = (
     "precipitation_temperature_c", "solvent_price", "solvent_loss_pct",
     "feedstock_distance_km", "dissolution_capacity", "labor_cost",
 )
-_NUMERIC_FIELDS = set(_CONFIG_FIELDS) - {"solvent", "target_plastic", "energy_case"}
+# In field order, because the first bad number is the one a refusal names.
+_NUMERIC_FIELDS = tuple(
+    name for name in _CONFIG_FIELDS if name not in {"solvent", "target_plastic", "energy_case"}
+)
 _DESIGN_POINT_PUBLIC_FIELDS = (
     ("target_plastic", "target_polymer"),
     ("solvent", "solvent"),
