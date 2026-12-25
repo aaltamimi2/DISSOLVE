@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from dissolve import agent, contaminant_removal, contaminants, separation
+from dissolve import agent, contaminant_removal, contaminant_workbook, separation
 from dissolve import thermodynamics as thermo
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session
@@ -51,7 +51,7 @@ def test_pvc_pet_dehp_gets_the_safest_eligible_wash_not_chloroform():
         "Diethylene Glycol", "not_checkable", "no_contaminant_data_for_solvent")
     chosen = removal["wash"]["chosen"]
     assert chosen["solvent"] != "chloroform" and chosen["position"] == 0
-    assert chosen["chem21_band"] in contaminants.WASH_AUTO_BANDS and chosen["boiling_margin_c"] >= 10.0
+    assert chosen["chem21_band"] in contaminant_workbook.WASH_AUTO_BANDS and chosen["boiling_margin_c"] >= 10.0
     assert data["steps"][0]["step_kind"] == "wash" and data["best_sequence"][0] == "wash"
     assert removal["whole_feed_cleanup_validated"] is False
 
@@ -59,19 +59,20 @@ def test_pvc_pet_dehp_gets_the_safest_eligible_wash_not_chloroform():
 def test_wash_conditions_never_assume_a_boiling_point_or_invent_a_temperature(monkeypatch):
     nodes = [25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0]
     monkeypatch.setattr(thermo, "_grid_nodes", lambda: nodes)
-    monkeypatch.setattr(contaminants, "_regime", lambda _s, t: "t_higher" if t is not None and t >= 40 else "rt")
+    monkeypatch.setattr(contaminant_workbook, "_regime",
+                        lambda _s, t: "t_higher" if t is not None and t >= 40 else "rt")
     for missing in (None, float("nan"), float("inf")):
         monkeypatch.setattr(thermo, "get_boiling_point", lambda _s, value=missing: value)
-        assert contaminants.wash_conditions("x", None)["unavailable"] == "boiling_margin_unverifiable"
+        assert contaminant_workbook.wash_conditions("x", None)["unavailable"] == "boiling_margin_unverifiable"
     monkeypatch.setattr(thermo, "get_boiling_point", lambda _s: 60.0)  # cap exactly 50, a node: margin exactly 10
-    exact = contaminants.wash_conditions("x", None)
+    exact = contaminant_workbook.wash_conditions("x", None)
     assert (exact["temperature_c"], exact["boiling_margin_c"], exact["unavailable"]) == (50.0, 10.0, None)
     monkeypatch.setattr(thermo, "get_boiling_point", lambda _s: 59.9)  # cap 49.9: never 50
-    assert contaminants.wash_conditions("x", None)["temperature_c"] == 45.0
+    assert contaminant_workbook.wash_conditions("x", None)["temperature_c"] == 45.0
     monkeypatch.setattr(thermo, "get_boiling_point", lambda _s: 34.0)  # cap 24: no node, no off-grid fallback
-    assert contaminants.wash_conditions("x", None)["unavailable"] == "no_admissible_wash_grid_node"
+    assert contaminant_workbook.wash_conditions("x", None)["unavailable"] == "no_admissible_wash_grid_node"
     monkeypatch.setattr(thermo, "get_boiling_point", lambda _s: 200.0)
-    assert contaminants.wash_conditions("x", 42.0)["temperature_c"] == 40.0  # the requested ceiling still binds
+    assert contaminant_workbook.wash_conditions("x", 42.0)["temperature_c"] == 40.0  # the requested ceiling still binds
 
 
 def test_the_miscibility_regime_is_read_at_the_node_not_the_cap(monkeypatch):
@@ -79,8 +80,9 @@ def test_the_miscibility_regime_is_read_at_the_node_not_the_cap(monkeypatch):
     the node's (audit AB05). The old code kept the cap's regime."""
     monkeypatch.setattr(thermo, "_grid_nodes", lambda: [25.0, 30.0, 35.0, 40.0, 45.0, 50.0])
     monkeypatch.setattr(thermo, "get_boiling_point", lambda _s: 59.5)
-    monkeypatch.setattr(contaminants, "_regime", lambda _s, t: "t_higher" if t is not None and t >= 47.5 else "rt")
-    conditions = contaminants.wash_conditions("x", None)
+    monkeypatch.setattr(contaminant_workbook, "_regime",
+                        lambda _s, t: "t_higher" if t is not None and t >= 47.5 else "rt")
+    conditions = contaminant_workbook.wash_conditions("x", None)
     assert (conditions["temperature_c"], conditions["regime"]) == (45.0, "rt")
 
 
@@ -95,8 +97,8 @@ def test_one_total_wash_order_safety_first_and_independent_of_input_order():
     unscored = row("d", "recommended", None, 40.0, 5.0)
     twin_1, twin_2 = row("e", "problematic", 6, 15.0, 1.0), row("f", "problematic", 6, 15.0, 1.0)
     rows = [hazardous_strong, unknown, twin_2, safe_weak, unscored, twin_1]
-    ordered = [r["solvent"] for r in sorted(rows, key=contaminants.wash_order_key)]
-    assert ordered == [r["solvent"] for r in sorted(reversed(rows), key=contaminants.wash_order_key)]
+    ordered = [r["solvent"] for r in sorted(rows, key=contaminant_workbook.wash_order_key)]
+    assert ordered == [r["solvent"] for r in sorted(reversed(rows), key=contaminant_workbook.wash_order_key)]
     assert ordered == ["a", "d", "e", "f", "b", "c"]  # band first; an unknown sub-score is worst, never zero
 
 
@@ -104,7 +106,7 @@ def test_the_screen_and_the_planner_pick_the_same_wash_for_the_same_polymers():
     """A wash at position 0 sees the whole feed, exactly what the standalone screen sees with the same polymers."""
     with thermo.bind_query_solvent_scope("all"):
         plan = _data(separation.plan_multistage_separation(["PVC", "PET"], contaminants=["DEHP"]))
-        screen = _data(contaminants.screen_contaminant_leaching("PVC", ["DEHP"], other_polymers=["PET"]))
+        screen = _data(contaminant_workbook.screen_contaminant_leaching("PVC", ["DEHP"], other_polymers=["PET"]))
     chosen = plan["contaminant_removal"]["wash"]["chosen"]
     assert chosen["position"] == 0
     assert chosen["solvent"] == screen["auto_eligible_solvents"][0]
@@ -145,9 +147,9 @@ def test_the_agent_sees_contaminant_route_and_the_rule():
 
 
 def test_strap_at_a_stage_reports_absent_evidence_as_not_checkable():
-    unknown_solvent = contaminants.strap_at_stage("LDPE", "no-such-solvent", [], [DEHP], 105.0)
+    unknown_solvent = contaminant_workbook.strap_at_stage("LDPE", "no-such-solvent", [], [DEHP], 105.0)
     assert (unknown_solvent["verdict"], unknown_solvent["reason"]) == ("not_checkable", "no_contaminant_data_for_solvent")
-    cold = contaminants.strap_at_stage("LDPE", "toluene", ["EVOH"], [DEHP], 25.0)
+    cold = contaminant_workbook.strap_at_stage("LDPE", "toluene", ["EVOH"], [DEHP], 25.0)
     assert cold["verdict"] in {"fail", "not_checkable"} and cold["dissolution_c"] == 25.0
     assert not math.isnan(float(cold["dissolution_c"]))
 

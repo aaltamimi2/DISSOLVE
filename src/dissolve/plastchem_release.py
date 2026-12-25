@@ -32,7 +32,7 @@ from typing import Any
 import duckdb
 
 from .contaminant_search import elements_of, in_element_order
-from .contaminants import (
+from .plastchem_store import (
     _LOGP_GRID_C, _MISCIBLE_BASIS, _PLASTCHEM_ASSET, _PLASTCHEM_FAMILIES, _PLASTCHEM_TEMPERATURE_ASSET,
     _SERVED_CONVENTION, _key,
 )

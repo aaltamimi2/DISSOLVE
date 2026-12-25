@@ -6,7 +6,7 @@ import math
 from typing import Any, Literal, Optional, Sequence
 
 from . import contaminant_removal
-from . import contaminants as contaminant_screens
+from . import contaminant_workbook as contaminant_screens
 from . import thermodynamics as thermo
 from .contracts import parse_tool_result, tool_error, tool_success
 from .session import current_tool_session

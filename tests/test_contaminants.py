@@ -24,9 +24,10 @@ from rich.console import Console
 from standin_tea import patch_everywhere
 
 from dissolve import (
-    agent, contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking, thermodynamics,
+    agent, contaminant_removal, contaminant_workbook, contaminants, plastchem_release, plastchem_store, separation, tea,
+    tea_ranking, thermodynamics,
 )
-from dissolve import contaminants as C
+from dissolve import contaminant_workbook as C
 from dissolve import cosmo_logp as cl
 from dissolve.cli import (
     CliApp,
@@ -278,20 +279,20 @@ def _data(raw: str) -> dict:
 
 def test_lookup_is_the_table_and_the_parser_is_gone():
     for row in _rows():
-        assert contaminants._expand([row[0]])[0] == [row[2]]  # every alias of the table, and nothing derived from one:
+        assert contaminant_workbook._expand([row[0]])[0] == [row[2]]  # every alias of the table, and nothing derived from one:
     invented = ["a new phthalate (DEHP)", "(DEHP)", "di-(2-ethylhexyl) phthalate"]
     assert not {_key(name) for name in invented} & {row[0] for row in _rows()}
-    assert contaminants._expand(invented)[:2] == ([], invented)
+    assert contaminant_workbook._expand(invented)[:2] == ([], invented)
     assert not hasattr(contaminants, "_TRAILING_SHORT_NAME")
     assert not hasattr(contaminants, "_name_aliases")
-    supported, unsupported, families, _uncovered = contaminants._expand(
+    supported, unsupported, families, _uncovered = contaminant_workbook._expand(
         ["DEHP", "117-81-7", "2-ethylhexyl", "heptafluoropropoxy", "PFOA"]
     )
     # PFOA resolves through the explicit acronym table (2026-09-24), not a parser: name fragments still do not.
     assert supported == ["di-(2-ethylhexyl) phthalate (DEHP)", "Perfluorooctanoic Acid"]
     assert families == ["PFAS", "Phthalates"]
     assert unsupported == ["2-ethylhexyl", "heptafluoropropoxy"]
-    refuse = _data(contaminants.screen_contaminant_leaching(
+    refuse = _data(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["2-ethylhexyl", "heptafluoropropoxy"],
     ))
     assert refuse["success"] is False
@@ -316,9 +317,9 @@ def test_eight_shorts_and_hfpo_catalog_rows_serve_the_basis():
         "di-n-octyl phthalate (dnop)",
         "diethyl phthalate (dep)",
     )]):
-        supported, unsupported, _families, _uncovered = contaminants._expand([short])
+        supported, unsupported, _families, _uncovered = contaminant_workbook._expand([short])
         assert unsupported == []
-        catalog = contaminants._contaminant_catalog(supported)
+        catalog = contaminant_workbook._contaminant_catalog(supported)
         assert len(catalog) == 1
         row = catalog[0]
         assert row["resolution_basis"] == "cas_verified"
@@ -331,13 +332,13 @@ def test_eight_shorts_and_hfpo_catalog_rows_serve_the_basis():
         "Ammonium 2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoate",
         "ammonium 2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoate",
     ]
-    supported, unsupported, _families, _uncovered = contaminants._expand(names)
+    supported, unsupported, _families, _uncovered = contaminant_workbook._expand(names)
     assert unsupported == []
     assert supported == [
         "2,3,3,3-Tetrafluoro-2-(heptafluoropropoxy)propanoic acid",
         "Ammonium 2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoate",
     ]
-    catalog = contaminants._contaminant_catalog(supported)
+    catalog = contaminant_workbook._contaminant_catalog(supported)
     assert {row["contaminant_key"] for row in catalog} == {
         "2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoic acid",
         "ammonium 2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoate",
@@ -352,9 +353,9 @@ def test_eight_shorts_and_hfpo_catalog_rows_serve_the_basis():
 
 def test_served_catalog_marks_only_cas_verified_as_identity_verified():
     screens = (
-        contaminants.screen_contaminant_leaching,
-        contaminants.screen_contaminant_strap_removal,
-        contaminants.compare_contaminant_removal_modes,
+        contaminant_workbook.screen_contaminant_leaching,
+        contaminant_workbook.screen_contaminant_strap_removal,
+        contaminant_workbook.compare_contaminant_removal_modes,
     )
     for screen in screens:
         pfas = _data(screen("LDPE", ["PFAS"]))
@@ -435,7 +436,7 @@ def test_a_stored_contaminant_mode_changes_nothing():
             return (
                 separation.plan_multistage_separation(["LDPE", "PP"]),
                 separation.plan_multistage_separation(["LDPE", "PET"], contaminants=["DEHP"]),
-                contaminants.screen_contaminant_leaching(
+                contaminant_workbook.screen_contaminant_leaching(
                     "LDPE", ["di-(2-ethylhexyl) phthalate (DEHP)"], solvents=["toluene"],
                 ),
             )
@@ -854,10 +855,10 @@ def test_argument_junk_with_dehp_still_invalid():
 
 
 def test_accept_test_2_unchanged():
-    fail = contaminants.evaluate_contaminant_at_feed_state(
+    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
     )
-    passed = contaminants.evaluate_contaminant_at_feed_state(
+    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
     )
     fail_row = _candidate(fail, "toluene")
@@ -901,7 +902,7 @@ def _empty_screen(*_args, **_kwargs) -> dict:
 
 
 def test_no_passing_wash_inserts_nothing_and_says_why(monkeypatch):
-    monkeypatch.setattr(contaminants, "evaluate_contaminant_at_feed_state", _empty_screen)
+    monkeypatch.setattr(contaminant_workbook, "evaluate_contaminant_at_feed_state", _empty_screen)
     steps, summary = contaminant_removal.assess(
         _ROUTE, feed=["LDPE", "PP"], supported=[_DEHP], request={"supported": [_DEHP]}, requested_route="wash",
         maximum=None, strict_maximum=False, step_c=5.0,
@@ -941,7 +942,7 @@ _PFOA = "Perfluorooctanoic Acid"
 
 
 def _pfoa_unspecified_strap() -> dict:
-    return _data(contaminants.screen_contaminant_strap_removal(
+    return _data(contaminant_workbook.screen_contaminant_strap_removal(
         "LDPE", [_PFOA], other_polymers=["PET"], solvents=["cyclohexanol"],
     ))
 
@@ -956,18 +957,18 @@ def test_pfoa_cyclohexanol_pet_still_refuses_and_names_leaching():
     named = list(payload["leaching_basis_solvents"])
     assert named
     for solvent in named:
-        logd = contaminants._logd(solvent, _PFOA)
-        assert contaminants._logd_passes(logd)
+        logd = contaminant_workbook._logd(solvent, _PFOA)
+        assert contaminant_workbook._logd_passes(logd)
     assert "steps" not in payload
 
 
 def test_constructed_empty_leaching_basis_still_has_both_fields():
-    original = contaminants._logd
-    contaminants._logd = lambda *_args, **_kwargs: None
+    original = contaminant_workbook._logd
+    contaminant_workbook._logd = lambda *_args, **_kwargs: None
     try:
         payload = _pfoa_unspecified_strap()
     finally:
-        contaminants._logd = original
+        contaminant_workbook._logd = original
     assert payload["success"] is False
     assert payload["error_code"] == "unspecified_not_a_strap_basis"
     assert payload["leaching_basis_available"] is False
@@ -976,7 +977,7 @@ def test_constructed_empty_leaching_basis_still_has_both_fields():
 
 
 def test_evaluator_path_carries_the_same_fields():
-    payload = contaminants.evaluate_contaminant_at_feed_state(
+    payload = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["PET"], [_PFOA], solvents=["cyclohexanol"],
     )
     assert payload["success"] is False
@@ -1039,7 +1040,7 @@ def test_no_parallel_planner(monkeypatch):
         monkeypatch.setattr(module, name, call)
 
     recorded(contaminant_removal, "assess")
-    recorded(contaminants, "strap_at_stage")
+    recorded(contaminant_workbook, "strap_at_stage")
     plan = _data(separation.plan_multistage_separation(["LDPE", "PET"], contaminants=["DEHP"]))
     (_steps, summary), = answers["assess"]
     assert json.loads(json.dumps(summary)) == plan["contaminant_removal"]
@@ -1085,8 +1086,8 @@ def test_a_mixed_request_assesses_the_supported_subset_and_says_so():
 def test_strap_is_judged_at_the_stage_temperature_with_the_polymers_present():
     """LDPE in toluene at 105 °C: STRAP passes with EVOH beside it (0.17 wt%) and fails once PET is present too (1.97
     wt%, above the 1 wt% proxy). The screen's own search for a better window may not stand in for the stage (CA01)."""
-    fail = contaminants.strap_at_stage("LDPE", "toluene", ["PET", "EVOH"], [_DEHP], 105.0)
-    ok = contaminants.strap_at_stage("LDPE", "toluene", ["EVOH"], [_DEHP], 105.0)
+    fail = contaminant_workbook.strap_at_stage("LDPE", "toluene", ["PET", "EVOH"], [_DEHP], 105.0)
+    ok = contaminant_workbook.strap_at_stage("LDPE", "toluene", ["EVOH"], [_DEHP], 105.0)
     assert (fail["verdict"], fail["reason"]) == ("fail", "other_polymer_dissolves")
     assert (ok["verdict"], ok["dissolution_c"], ok["precipitation_c"]) == ("pass", 105.0, 60.0)
     plan = _data(separation.plan_multistage_separation(_TRIPLE, contaminants=_DEHP, top_k_routes=5, breadth=1))
@@ -1159,10 +1160,10 @@ def test_unsupported_contaminants_never_cost_the_separation():
 
 
 def test_accept_test_2_on_evaluator_only():
-    fail = contaminants.evaluate_contaminant_at_feed_state(
+    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
     )
-    passed = contaminants.evaluate_contaminant_at_feed_state(
+    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
     )
     fail_row = _candidate_contaminant_planner_embed(fail, "toluene")
@@ -1176,10 +1177,10 @@ def test_accept_test_2_on_evaluator_only():
 
 
 def test_frozen_initial_feed_others_changes_the_toluene_evoh_result():
-    derived_screen = contaminants.evaluate_contaminant_at_feed_state(
+    derived_screen = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
     )
-    frozen_screen = contaminants.evaluate_contaminant_at_feed_state(
+    frozen_screen = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
     )
     assert _candidate_contaminant_planner_embed(derived_screen, "toluene").get("passes") is True
@@ -1230,7 +1231,7 @@ def test_a_clashing_wash_is_excluded_and_never_refuses_the_plan(monkeypatch):
             "chem21_max_subscore": 6, "safety_eligible": True,
         }]}
 
-    monkeypatch.setattr(contaminants, "evaluate_contaminant_at_feed_state", fake_evaluate)
+    monkeypatch.setattr(contaminant_workbook, "evaluate_contaminant_at_feed_state", fake_evaluate)
     route = {"complete": True, "final_residue": "PP", "unresolved_polymers": [], "steps": [dict(dissolution)]}
     steps, summary = contaminant_removal.assess(
         route, feed=["LDPE", "PP"], supported=[_DEHP], request={"supported": [_DEHP]}, requested_route="auto",
@@ -1879,11 +1880,11 @@ def test_tea_separation_contaminants_do_not_import_cosmo_logp():
     """Hold-to 4: no planner/TEA bind of a computed logD. A new interpreter imports the three and runs them."""
     program = """
 import sys
-from dissolve import contaminants, separation, tea
+from dissolve import contaminant_workbook, separation, tea
 from dissolve.contracts import parse_tool_result
 tea._live_tea_blocker = lambda: None
 for raw in (
-    contaminants.screen_contaminant_leaching("LDPE", ["DEP"], solvents=["toluene"]),
+    contaminant_workbook.screen_contaminant_leaching("LDPE", ["DEP"], solvents=["toluene"]),
     separation.plan_multistage_separation(["LDPE", "PET"], contaminants=["DEHP"]),
     tea.lookup_admitted_process_records(target_polymer="LDPE"),
 ):
@@ -1901,7 +1902,7 @@ print("cosmo_logp" in " ".join(sys.modules))
 
 def test_leftover_cl1_banana_still_invalid_and_accept_test_2_unchanged():
     """Ladder SHAs must not reopen leftovers. Same refuse / same accept-test-2 bits."""
-    from dissolve import contaminants, separation
+    from dissolve import separation
     from dissolve.contracts import parse_tool_result
 
     dehp = "di-(2-ethylhexyl) phthalate (DEHP)"
@@ -1911,10 +1912,10 @@ def test_leftover_cl1_banana_still_invalid_and_accept_test_2_unchanged():
     assert junk["success"] is False
     assert junk["error_code"] == "invalid_contaminant_route"
 
-    fail = contaminants.evaluate_contaminant_at_feed_state(
+    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["PET", "EVOH"], [dehp], solvents=["toluene"],
     )
-    passed = contaminants.evaluate_contaminant_at_feed_state(
+    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
         "strap", "LDPE", ["EVOH"], [dehp], solvents=["toluene"],
     )
     fail_row = next(
@@ -2413,7 +2414,7 @@ def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
 
     db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
     before = hashlib.sha256(db.read_bytes()).hexdigest()
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
     ))["data"]
     after = hashlib.sha256(db.read_bytes()).hexdigest()
@@ -2430,7 +2431,6 @@ def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
 
 
 def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulated():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
     db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
@@ -2442,7 +2442,7 @@ def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulate
         "field_origin": cl.FIELD_ORIGIN_TABULATED,
         "inchikey": cl.DEP_INCHIKEY,
     }]
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
         computed_deltas=overlay,
     ))["data"]
@@ -2460,10 +2460,9 @@ def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulate
 
 
 def test_leaching_uses_computed_delta_when_table_logd_is_missing():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
         computed_deltas=[{
             "solvent_key": "xylene",
@@ -2487,10 +2486,9 @@ def test_leaching_uses_computed_delta_when_table_logd_is_missing():
 
 
 def test_leaching_overlay_does_not_inform_a_different_contaminant():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE",
         ["diethyl phthalate (DEP)", "di-n-butyl phthalate (DBP)"],
         solvents=["xylene"],
@@ -2517,10 +2515,9 @@ def test_leaching_overlay_does_not_inform_a_different_contaminant():
 
 
 def test_leaching_family_expansion_does_not_share_one_overlay():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", "phthalates", solvents=["xylene"],
         computed_deltas=[{
             "solvent_key": "xylene",
@@ -2543,10 +2540,9 @@ def test_leaching_family_expansion_does_not_share_one_overlay():
 
 
 def test_leaching_unstamped_overlay_and_bare_map_do_not_inform():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    unstamped = parse_tool_result(contaminants.screen_contaminant_leaching(
+    unstamped = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
         computed_deltas=[{
             "solvent_key": "xylene",
@@ -2559,7 +2555,7 @@ def test_leaching_unstamped_overlay_and_bare_map_do_not_inform():
     assert contaminant["logd"] is None
     assert contaminant["field_origin"] is None
 
-    bare = parse_tool_result(contaminants.screen_contaminant_leaching(
+    bare = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
         computed_deltas={"xylene": 1.25},
     ))["data"]
@@ -2570,10 +2566,9 @@ def test_leaching_unstamped_overlay_and_bare_map_do_not_inform():
 
 
 def test_leaching_tabulated_stamp_does_not_fill_a_missing_table_cell():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
         computed_deltas=[{
             "solvent_key": "xylene",
@@ -2592,10 +2587,9 @@ def test_leaching_tabulated_stamp_does_not_fill_a_missing_table_cell():
 
 
 def test_leaching_overlay_without_identity_does_not_inform():
-    from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    payload = parse_tool_result(contaminants.screen_contaminant_leaching(
+    payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["xylene"],
         computed_deltas=[{
             "solvent_key": "xylene",
@@ -4411,7 +4405,7 @@ def test_plastchem_screen_serves_one_polymer_one_solvent(tmp_path, monkeypatch):
     missing = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane"))
     assert missing["error_code"] == "plastchem_data_unavailable"
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     every = _data(contaminants.screen_contaminant_partitioning("PE", "dodecane"))  # PE means LDPE
     assert every["polymer"] == "LDPE" and every["polymer_model"].startswith("pe oligomer ensemble (31")
     assert every["miscibility_regime"] == "rt" and every["polymer_state"]["status"] != "dissolving"
@@ -4444,7 +4438,7 @@ def test_plastchem_screen_states_the_partition_size_and_bounds_extremes(tmp_path
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     extremes = {"AAAA-A": 19.45, "BBBB-B": -0.15, "CCCC-C": -24.0, "DDDD-D": 0.004}
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path, logp=extremes), asset)
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane"))
     rows = {row["contaminant"]: row for row in out["rows"]}
     assert rows["Betaamide"]["leaching_verdict"] == "stays in polymer"
@@ -4471,7 +4465,7 @@ def test_plastchem_contaminants_are_found_by_common_abbreviation(tmp_path, monke
     _reseal(rel)
     info = plastchem_release.promote_opencosmo_release(rel, asset)
     assert info["abbreviations"] == "1"  # only DEHP's CAS is in this release
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.screen_contaminant_partitioning("LDPE", "dodecane", ["DEHP", "dehp", "BPA"]))
     assert [row["contaminant"] for row in out["rows"]] == ["Alphaester"]  # DEHP twice is still one contaminant
     assert out["unsupported_contaminants"] == ["BPA"] and "built from C, H, N and O," in out["coverage"]
@@ -4557,7 +4551,7 @@ def test_plastchem_screen_reads_logp_at_the_requested_temperature_and_25_c_from_
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(tmp_path / "absent.parquet"))
     plastchem_release.promote_opencosmo_release(_plastchem_release(tmp_path), asset)
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     screen, lookup = contaminants.screen_contaminant_partitioning, contaminants.lookup_plastchem_contaminants
     before = (screen("LDPE", "toluene"), screen("PP", None, ["Alphaester", "Gammaol"]), lookup(["Alphaester"], "toluene"))
     assert _data(screen("LDPE", "toluene", temperature_c=60))["error_code"] == "logp_temperature_unavailable"
@@ -4584,7 +4578,7 @@ def test_plastchem_screen_reads_logp_at_the_requested_temperature_and_25_c_from_
     other.mkdir()
     plastchem_release.promote_opencosmo_release(_plastchem_release(other, logp={"AAAA-A": 1.0}), other / "asset.duckdb")
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(other / "asset.duckdb"))
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     assert _data(screen("LDPE", "toluene", temperature_c=60))["error_code"] == "logp_temperature_release_mismatch"
 
 
@@ -4600,7 +4594,7 @@ def test_a_contaminant_the_temperature_extension_lacks_is_named_and_a_boiling_so
     packed = tmp_path / "temperature.parquet"
     plastchem_release.promote_temperature_release(_temperature_cut(tmp_path, asset, skip={"DDDD-D"}), packed, served=asset)
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(packed))
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     screen, lookup = contaminants.screen_contaminant_partitioning, contaminants.lookup_plastchem_contaminants
     refused = _data(screen("LDPE", "toluene", temperature_c=120))
     assert refused["error_code"] == "solvent_boils_below_temperature"
@@ -4678,7 +4672,7 @@ def test_a_final_temperature_cut_holds_every_contaminant_the_served_asset_comput
     final = plastchem_release.promote_temperature_release(_temperature_cut(tmp_path, asset, final=True), packed, served=asset)
     assert [(info["status"], info["contaminants"]) for info in (partial, final)] == [("partial", 3), ("final", 4)]
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_TEMPERATURE_ASSET", str(packed))
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     ranked = json.loads(contaminants.screen_contaminant_partitioning("LDPE", None, ["Alphaester", "Deltaone"],
                                                                      temperature_c=60))
     assert ranked["data"]["logp_temperature_release"]["status"] == "final"
@@ -4727,27 +4721,28 @@ def test_the_shipped_temperature_extension_belongs_to_the_served_release():
     """The packed extension names the served asset it was cut against; a new served release needs a new cut packed
     with it (the screens refuse a mismatch). Its 25 °C values agree with the served table to the stored 0.01."""
     meta = {k.decode(): v.decode() for k, v in duckdb.connect().execute(
-        "SELECT key, value FROM parquet_kv_metadata(?)", [str(contaminants._PLASTCHEM_TEMPERATURE_ASSET)]).fetchall()}
-    assert meta["served_db_sha256"] == hashlib.sha256(contaminants._PLASTCHEM_ASSET.read_bytes()).hexdigest()
+        "SELECT key, value FROM parquet_kv_metadata(?)",
+        [str(plastchem_store._PLASTCHEM_TEMPERATURE_ASSET)]).fetchall()}
+    assert meta["served_db_sha256"] == hashlib.sha256(plastchem_store._PLASTCHEM_ASSET.read_bytes()).hexdigest()
     assert json.loads(meta["logp_grid_c"]) == list(contaminants._LOGP_GRID_C)
     con = duckdb.connect()
-    con.execute(f"ATTACH '{contaminants._PLASTCHEM_ASSET}' AS s (READ_ONLY)")
+    con.execute(f"ATTACH '{plastchem_store._PLASTCHEM_ASSET}' AS s (READ_ONLY)")
     worst, cells = con.execute(
         """SELECT max(abs(t.logp_x100 / 100.0 - p.logp)), count(*) FROM read_parquet(?) t
            JOIN s.partition p ON p.id = t.id AND p.polymer = t.polymer AND p.solvent = t.solvent
-           WHERE t.temperature_c = 25""", [str(contaminants._PLASTCHEM_TEMPERATURE_ASSET)]).fetchone()
+           WHERE t.temperature_c = 25""", [str(plastchem_store._PLASTCHEM_TEMPERATURE_ASSET)]).fetchone()
     assert cells == int(meta["contaminants"]) * 320 and worst < 0.0051
 
 
 def test_every_contaminant_the_served_asset_computed_ships_with_logp_at_25_to_160_c():
     """Owner, 2026-10-24: "every contaminant released should have 25-160C". The shipped extension is a final cut that
     holds each contaminant the served asset computed, and no other, at every temperature, solvent and polymer."""
-    path = str(contaminants._PLASTCHEM_TEMPERATURE_ASSET)
+    path = str(plastchem_store._PLASTCHEM_TEMPERATURE_ASSET)
     con = duckdb.connect()
     meta = {k.decode(): v.decode() for k, v in con.execute(
         "SELECT key, value FROM parquet_kv_metadata(?)", [path]).fetchall()}
     assert meta["status"] == "final" and json.loads(meta["served_not_in_run"]) == []
-    con.execute(f"ATTACH '{contaminants._PLASTCHEM_ASSET}' AS s (READ_ONLY)")
+    con.execute(f"ATTACH '{plastchem_store._PLASTCHEM_ASSET}' AS s (READ_ONLY)")
     computed = {i for (i,) in con.execute("SELECT id FROM s.contaminants WHERE computed").fetchall()}
     shipped = {i for (i,) in con.execute("SELECT DISTINCT id FROM read_parquet(?)", [path]).fetchall()}
     rows = con.execute("SELECT count(*) FROM read_parquet(?)", [path]).fetchone()[0]
@@ -4765,7 +4760,7 @@ def test_plastchem_extension_release_adds_solvents_for_the_same_contaminants(tmp
     info = plastchem_release.promote_opencosmo_release(base, asset, extensions=[ext])
     assert (info["solvents"], info["partition"], info["computed"]) == (3, 24, 4)
     assert [(r["release"], r["solvents"]) for r in json.loads(info["releases"])] == [("release", 2), ("ext39", 1)]
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     added = _data(contaminants.screen_contaminant_partitioning("LDPE", "anisole"))
     assert added["solvent"] == "anisole" and added["evaluated"] == 4
     missing = _data(contaminants.screen_contaminant_partitioning("LDPE", "benzene"))
@@ -4788,18 +4783,18 @@ def test_plastchem_extension_release_adds_solvents_for_the_same_contaminants(tmp
 def test_pfas_acronyms_reach_the_workbook_screens():
     """"Which wash solvents remove PFOA from LDPE" came back unsupported: the workbook names its 26 PFAS in full
     (2026-09-24). Standard acronyms now resolve to the workbook's own entries."""
-    lookup = contaminants._contaminant_lookup()
-    assert all(contaminants._key(acronym) in lookup for acronym in contaminants._PFAS_ACRONYMS)
+    lookup = contaminant_workbook._contaminant_lookup()
+    assert all(contaminants._key(acronym) in lookup for acronym in contaminant_workbook._PFAS_ACRONYMS)
     assert lookup[contaminants._key("PFOA")].name == "Perfluorooctanoic Acid"
     assert lookup[contaminants._key("F-53B")].family == "PFAS"
-    data = _data(contaminants.screen_contaminant_leaching("LDPE", ["PFOA", "PFOS"]))
+    data = _data(contaminant_workbook.screen_contaminant_leaching("LDPE", ["PFOA", "PFOS"]))
     assert data["supported_contaminants"] == ["Perfluorooctanoic Acid", "Perfluorooctanesulfonic acid"]
 
 
 def test_a_workbook_refusal_points_to_the_plastchem_screen():
     """"For HDPE containing bisphenol A, compare removal by washing with removal by dissolution" stopped at the
     workbook's refusal, though the PlastChem screen computes BPA (2026-09-24). The refusal now names what it covers."""
-    data = _data(contaminants.compare_contaminant_removal_modes("HDPE", ["bisphenol A", "unobtainium"]))
+    data = _data(contaminant_workbook.compare_contaminant_removal_modes("HDPE", ["bisphenol A", "unobtainium"]))
     assert data["error_code"] == "unsupported_contaminants"
     assert data["plastchem_partitioning_covers"] == ["bisphenol A"]
     assert "screen_contaminant_partitioning covers bisphenol A" in data["error"]
@@ -4808,7 +4803,7 @@ def test_a_workbook_refusal_points_to_the_plastchem_screen():
 def _plastchem_family_rows(family: str) -> dict[str, str]:
     """name -> inchikey of a family's computed members in the served release."""
     con = contaminants._plastchem()
-    members = contaminants._plastchem_family(family)["members"]
+    members = plastchem_store._plastchem_family(family)["members"]
     return dict(con.execute("SELECT name, inchikey FROM contaminants WHERE computed AND inchikey IN (SELECT unnest(?))",
                             [members]).fetchall())
 
@@ -4891,7 +4886,7 @@ def test_family_members_are_what_their_plain_names_say():
 
 
 def test_a_workbook_refusal_points_to_a_plastchem_family():
-    data = _data(contaminants.compare_contaminant_removal_modes("HDPE", ["bisphenols"]))
+    data = _data(contaminant_workbook.compare_contaminant_removal_modes("HDPE", ["bisphenols"]))
     assert data["error_code"] == "unsupported_contaminants"
     assert data["plastchem_partitioning_covers"] == ["bisphenols"]
 
@@ -5057,7 +5052,7 @@ def test_a_joined_cas_field_answers_to_each_number_and_tbbpa_finds_it(tmp_path, 
     _reseal(rel)
     info = plastchem_release.promote_opencosmo_release(rel, asset)
     assert info["abbreviations"] == "1"  # TBBPA: the other abbreviations' numbers are not in this release
-    contaminants._LOCAL.__dict__.pop("plastchem", None)
+    plastchem_store._LOCAL.__dict__.pop("plastchem", None)
     out = _data(contaminants.lookup_plastchem_contaminants(["79-94-7", "25639-54-7", "25639-54-7;79-94-7", "TBBPA"]))
     assert [row["contaminant"] for row in out["rows"]] == ["Alphaester"] and out["unsupported_contaminants"] == []
     shared = tmp_path / "shared"
@@ -5283,7 +5278,7 @@ def test_a_contaminant_in_one_solvent_needs_no_polymer():
 def test_a_hot_wash_runs_at_a_grid_node_10_c_below_the_boiling_point():
     """Ethanol boils at 78.2 °C. A wash first failed at the 1 °C cap (not a grid node: review finding A06-R1), then ran at
     75 °C, 3 °C from boiling. It now runs at the hottest stored node at least 10 °C below boiling (owner D1)."""
-    from dissolve import contaminants as screens
+    from dissolve import contaminant_workbook as screens
     from dissolve.contracts import parse_tool_result as parse
     data = parse(screens.screen_contaminant_leaching(
         target_polymer="LDPE", contaminants=["PFOA"], solvents=["ethanol"]))["data"]

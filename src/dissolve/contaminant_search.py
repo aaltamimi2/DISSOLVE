@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
-from . import contaminants as screens
+from . import plastchem_store as store
 from .contracts import tool_error, tool_success
 
 # name: (SMARTS, what it means). Matched with RDKit substructure search on the release's SMILES.
@@ -62,9 +62,9 @@ _SPELLINGS = {"sulphur": "S", "sulfur": "S", "aluminium": "Al", "aluminum": "Al"
 
 def _asset_key() -> Optional[str]:
     """The promoted release's path and modification time: features are recomputed when the file changes."""
-    if screens._plastchem() is None:
+    if store._plastchem() is None:
         return None
-    path = getattr(screens._LOCAL, "plastchem", (None,))[0]
+    path = getattr(store._LOCAL, "plastchem", (None,))[0]
     return f"{path}@{Path(path).stat().st_mtime_ns}"
 
 
@@ -108,7 +108,7 @@ def structure_of(smiles: Optional[str]) -> Optional[tuple[frozenset[str], frozen
 def _features(asset: str) -> dict[int, tuple[frozenset[str], frozenset[str], Optional[float], bool]]:
     """id -> (elements, functional groups, molecular weight, computed), for every compound in the release."""
     out: dict[int, tuple[frozenset[str], frozenset[str], Optional[float], bool]] = {}
-    for cid, smiles, weight, computed in screens._plastchem().execute(
+    for cid, smiles, weight, computed in store._plastchem().execute(
         "SELECT id, smiles, molecular_weight, computed FROM contaminants"
     ).fetchall():
         elements, groups = structure_of(smiles) or (frozenset(), frozenset())
@@ -119,7 +119,7 @@ def _features(asset: str) -> dict[int, tuple[frozenset[str], frozenset[str], Opt
 @lru_cache(maxsize=2)
 def _tiers(asset: str) -> dict[int, str]:
     """id -> the campaign tier that computed it (main, tier2, halogen, publication, coverage)."""
-    return {int(cid): str(tier) for cid, tier in screens._plastchem().execute("SELECT id, tier FROM contaminants").fetchall()}
+    return {int(cid): str(tier) for cid, tier in store._plastchem().execute("SELECT id, tier FROM contaminants").fetchall()}
 
 
 _PAPER_SETS = "the PFAS, brominated flame retardants and phthalates of Zhou et al., Green Chem. 2026"
@@ -329,9 +329,9 @@ def find_plastchem_contaminants(
 ) -> str:
     """Find PlastChem contaminants by structure: elements they contain (Cl, N, 'halogen'...) or lack, functional groups (ester, phenol, amine, phthalate ester...), and a molecular-weight range in g/mol, optionally within named contaminants or families."""
     tool = "find_plastchem_contaminants"
-    con = screens._plastchem()
+    con = store._plastchem()
     if con is None:
-        return screens._not_promoted(tool)
+        return store._not_promoted(tool)
     filters, refusal = structure_filters(elements, exclude_elements, functional_groups, mw_min_g_mol, mw_max_g_mol)
     if refusal is not None:
         return tool_error(tool, refusal.get("detail") or refusal["error_code"].replace("_", " "), **refusal)
@@ -339,10 +339,10 @@ def find_plastchem_contaminants(
         return tool_error(tool, "Give at least one element, functional group or molecular-weight bound.",
                           error_code="no_structure_filter", functional_groups=sorted(FUNCTIONAL_GROUPS))
     chosen = select(filters, computed_only=False)
-    named = screens._requested(contaminants)
+    named = store._requested(contaminants)
     unknown: list[str] = []
     if named:
-        ids, _families, unknown, _ambiguous = screens._resolve_plastchem(con, named)
+        ids, _families, unknown, _ambiguous = store._resolve_plastchem(con, named)
         chosen &= set(ids)
     features = _features(_asset_key())
     rows = []

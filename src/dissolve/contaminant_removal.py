@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional, Sequence
 
-from . import contaminants as screens
+from . import contaminant_workbook as screens
+from . import plastchem_store as store
 from . import thermodynamics as thermo
 
 RULE_ID = "contaminant-removal/1"
@@ -33,11 +34,11 @@ _LIST_CAP = 8
 def _plastchem_state(name: str) -> str:
     """Whether the PlastChem release can answer for a name the curated removal data lacks: available, not_computed,
     not_found, ambiguous, or unavailable (no release). A match is not partition data until the release computed it."""
-    con = screens._plastchem()
+    con = store._plastchem()
     if con is None:
         return "unavailable"
     try:
-        chosen, families, unknown, ambiguous = screens._resolve_plastchem(con, [name])
+        chosen, families, unknown, ambiguous = store._resolve_plastchem(con, [name])
     except Exception:  # noqa: BLE001 - a lookup failure must not cost the separation plan
         return "unavailable"
     if ambiguous:

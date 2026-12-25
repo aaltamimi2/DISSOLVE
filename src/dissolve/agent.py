@@ -53,6 +53,7 @@ from . import (
     analysis,
     calculate as calculation,
     contaminant_search,
+    contaminant_workbook,
     contaminants,
     research,
     safety,
@@ -132,9 +133,9 @@ REGISTRY: tuple[Tool, ...] = tuple([
     _t(analysis.analyze_numeric_samples, "analysis"),
     _t(calculation.calculate, "analysis"),  # differences, ratios, counts and extremes of tool values
     # --- contaminant removal ---
-    _t(contaminants.screen_contaminant_leaching, "contaminants"),
-    _t(contaminants.screen_contaminant_strap_removal, "contaminants"),
-    _t(contaminants.compare_contaminant_removal_modes, "contaminants"),
+    _t(contaminant_workbook.screen_contaminant_leaching, "contaminants"),
+    _t(contaminant_workbook.screen_contaminant_strap_removal, "contaminants"),
+    _t(contaminant_workbook.compare_contaminant_removal_modes, "contaminants"),
     _t(contaminants.screen_contaminant_partitioning, "contaminants"),
     _t(contaminants.lookup_plastchem_contaminants, "contaminants"),
     _t(contaminant_search.find_plastchem_contaminants, "contaminants"),

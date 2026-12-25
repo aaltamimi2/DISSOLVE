@@ -10,9 +10,9 @@ import pytest
 from rdkit import Chem
 
 from dissolve import contaminant_search, plastchem_release
-from dissolve import contaminants as screens
-from dissolve.contaminants import _key
+from dissolve import plastchem_store as screens
 from dissolve.contracts import parse_tool_result
+from dissolve.plastchem_store import _key
 
 #: label -> (alias the release offers or None, InChIKey served). Salts are their parent acids, as the paper modelled them.
 PAPER = {

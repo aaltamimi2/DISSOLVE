@@ -21,7 +21,7 @@ import standin_tea
 from rich.console import Console
 from standin_tea import patch_everywhere
 
-from dissolve import agent, cli, contaminants, research, tea
+from dissolve import agent, cli, contaminant_workbook, contaminants, research, tea
 from dissolve import session as sess
 from dissolve.agent import (
     LITERATURE_AGENT_TOOLS,
@@ -1028,7 +1028,7 @@ def test_a_family_screen_shows_the_model_what_the_family_lacks():
 def test_the_model_sees_a_log_ratio_past_six_as_its_bound_and_engines_keep_the_number():
     """DEHP into water is logD -8.21 in the workbook. Past ±6 a substance is effectively all in one phase, so the model
     gets "< -6" (owner, 2026-09-24). The separation planner compares logD by calling the tool directly: it keeps -8.21."""
-    direct = _data(contaminants.screen_contaminant_leaching("LDPE", ["DEHP"]))
+    direct = _data(contaminant_workbook.screen_contaminant_leaching("LDPE", ["DEHP"]))
     water = next(row for row in direct["candidate_solvents"] if row["solvent"] == "water")
     assert water["contaminants"][0]["logd"] == water["contaminant_logd_min"] == -8.21
     with _bound() as rec:

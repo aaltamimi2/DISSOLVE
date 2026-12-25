@@ -22,7 +22,7 @@ from rich.console import Console
 from dissolve import (
     agent,
     contaminant_removal,
-    contaminants,
+    contaminant_workbook,
     tea,
     tea_handles,
     tea_live,
@@ -7572,7 +7572,7 @@ def _strap_applied(monkeypatch, composition: dict, route: dict) -> dict:
         return {"verdict": "pass", "reason": None, "dissolution_c": dissolution_c, "precipitation_c": 25.0}
 
     with monkeypatch.context() as patch:
-        patch.setattr(contaminants, "strap_at_stage", every_stage_passes)
+        patch.setattr(contaminant_workbook, "strap_at_stage", every_stage_passes)
         steps, summary = contaminant_removal.assess(
             route, feed=list(composition), supported=[_DEHP], request={"supported": [_DEHP]},
             requested_route="strap", maximum=None, strict_maximum=False, step_c=5.0,
