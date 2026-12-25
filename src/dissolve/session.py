@@ -1,11 +1,6 @@
 """The session record: a dict, a binder, and a handle table.
 
-The record stays a dict. Handles are the durable store. `last_candidates`
-is a per-call bind from a handle, then gone. `candidate_evidence` and
-`resolve_candidate_argument` are unchanged.
-
-WHAT WAS DELIBERATELY NOT PORTED: the candidate *shape-code* machinery.
-`candidate_evidence` returns the stored source dict unchanged.
+Handles are the durable store. `last_candidates` is bound from a handle for one call, then gone.
 """
 
 from __future__ import annotations
@@ -41,32 +36,11 @@ _HANDLE_ANIMALS = (
     "lynx", "mole", "moth", "newt", "owl", "pike", "puma", "wren",
 )
 
-# First matching non-empty list[dict] wins. Not longest: payloads can carry
-# a `resolution_issues` (or similar sidecar) longer than the result page,
-# and longest-wins would silently make the error list the answer.
-#
-# `joined_rows` before `rows`: screen_hansen_compatibility with a temperature
-# publishes both; the displayed answer is the joined page. Empty joined_rows
-# are skipped, so the no-temperature branch still selects `rows`.
-#
-# This tuple is not a complete catalog of registered list[dict] keys.
-# `sensitivity_rows` is included because evaluate_process mode=sensitivity
-# (and the analyze_tea_sensitivity engine) publishes that page. Nested
-# pages (compare_contaminant_removal_modes) are not
-# selected here — dispatch must still attempt a handle when either
-# threshold is crossed and primary_row_key is None.
-# `candidate_substitutions` before `comparison_rows`: route-substitution
-# displays the full condition objects (temperature, selectivity, G-score
-# change). `comparison_rows` on that tool is the reduced safety card and
-# would drop temperatures the safety consumer reads as `temperature_c`.
-# Safety comparison still selects `comparison_rows` because it has no
-# `candidate_substitutions` page.
-# Sidecars that are list[dict] but are not the answer —
-# `resolution_issues`, `record_assumptions`, `source_records`,
-# `family_summaries`, `family_red_summaries`, `screened_directions`,
-# `ranked_path_index` — are not in this tuple.
-# `top_k_sequences` is last: a plan's winner `steps` stays the primary
-# page when both lists are non-empty.
+# The first non-empty list of records wins, not the longest: a result can carry a side list, such as
+# `resolution_issues`, longer than its answer. So side lists are not named here, and a result may have no primary list.
+# Where the order matters: `joined_rows` before `rows`, because screen_hansen_compatibility with a temperature publishes
+# both and shows the joined one; `candidate_substitutions` before `comparison_rows`, which drops the temperatures a
+# safety comparison reads; `top_k_sequences` last, so a plan's winning `steps` stay its primary list.
 _PRIMARY_KEYS = (
     "ranked_candidates",
     "ranked_pairs",
@@ -92,12 +66,7 @@ _PRIMARY_KEYS = (
 
 
 class SessionRecord(dict):
-    """A dict that does not AttributeError on `state.last_contaminant`.
-
-    Present keys are readable as attributes so `getattr(state, "last_tea")`
-    sees the store. Missing names return None. This is not SessionState:
-    it writes nothing. Keys are the store. Do not set attributes.
-    """
+    """A dict whose keys also read as attributes; a missing one reads as None. Attributes cannot be set."""
 
     def __getattr__(self, name: str) -> Any:
         return self.get(name)
@@ -251,7 +220,7 @@ def record_tool_call(
 
 
 def load_turn_record(record: dict[str, Any], turn_id: str) -> list | None:
-    """Validator/test read. The loop must not call this."""
+    """One turn's calls, for tests: nothing in the loop reads the archive back."""
     record = _bound_record(record)
     rows = (record.get("turn_records") or {}).get(turn_id)
     return rows if isinstance(rows, list) else None
@@ -266,14 +235,14 @@ _TEMP_FROM_SIG: frozenset[str] | None = None
 
 
 class CompactionBudgetError(RuntimeError):
-    """§7 template plus the protected current group cannot fit in window-reserve.
+    """The summary and the current question's messages do not fit in the window less the reserve.
 
-    Not a license to omit reported numbers or to call the provider over budget.
+    Raised instead of leaving out reported numbers or sending the provider more than its window.
     """
 
 
 def append_reported(record: dict[str, Any], payload: dict[str, Any]) -> None:
-    """Book-keeping for §7. Row-field numbers only, not shown/total/counts."""
+    """Keep the numbers in a result's rows for the compaction summary; not shown, total or other counts."""
     record = _bound_record(record)
     basis, handle = payload.get("source_basis"), payload.get("handle")
     rows: list[dict[str, Any]] = []
@@ -323,7 +292,7 @@ def _subject_arg_names() -> tuple[frozenset[str], frozenset[str]]:
 
 
 def note_in_play(record: dict[str, Any], args: dict[str, Any]) -> None:
-    """Polymers/temperatures from tool args. Not the validator archive."""
+    """Keep the polymers and temperatures a call named for the compaction summary."""
     record = _bound_record(record)
     polys = record.setdefault("polymers_in_play", [])
     temps = record.setdefault("temperatures_in_play", [])
@@ -353,11 +322,8 @@ def estimated_tokens(messages: list) -> int:
     return sum(len(json.dumps(m, default=str)) for m in messages) // 4
 
 
-# Working windows well inside the provider's limit: Muse Spark 1.2 and 1.3 take 1,048,576 tokens
-# (dev.meta.ai/docs/models), and so does Gemini 3.8 Flash through OpenRouter. 256k is the owner's stopgap
-# until a single query needs fewer tokens. GPT-6 Luna (1,050,000) and Claude Haiku 5.5 (1,000,000) through
-# OpenRouter joined on 2026-10-13: at the 128k fallback an eight-tool question (45 tool calls, an estimated
-# 160k tokens) ended in a compaction error instead of an answer.
+# Working windows, well inside these models' limits of about a million tokens. A question that needs eight tools can
+# take 160k tokens, more than the 128k fallback allows.
 _FAMILY_WINDOWS = {"muse_spark": 256_000, "google/gemini": 256_000, "openai/gpt_6_luna": 256_000,
                    "anthropic/claude_haiku_5.5": 256_000}
 
@@ -406,7 +372,8 @@ def compact_messages(
     messages: list, record: dict[str, Any],
     *, window: int = 128_000, reserve: int = 8_000,
 ) -> None:
-    """Trigger/cut/template. No model call. Does not consult the validator feed."""
+    """Once the chat outgrows the window less the reserve, put a summary of the record first and drop the oldest
+    questions until it fits. No model call."""
     target = window - reserve
     if estimated_tokens(messages) <= target:
         return
@@ -484,9 +451,9 @@ def load_handle(record: dict[str, Any], handle: str) -> dict[str, Any] | None:
 def engine_kwargs_for_handle(kwargs: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
     """Split `handle` from engine kwargs. Handle present => candidates is None.
 
-    `resolve_candidate_argument` is unchanged and still lets an explicit
-    list win. The wrapper must call this so a copied list cannot win over
-    a handle. Without a handle, the explicit list is left intact (new question).
+    `resolve_candidate_argument` lets an explicit list win, so without this
+    a copied list would win over the handle. Without a handle, the explicit
+    list is left intact (new question).
     """
     out = dict(kwargs)
     handle = out.pop("handle", None)
@@ -551,10 +518,8 @@ def resolve_candidate_argument(
 ) -> tuple[list[Any], bool]:
     """Inherit stored candidates only when the caller omitted an explicit set.
 
-    Ported verbatim from v11 — it was already pure. Note the distinction the
-    v11 canonicalization bug turned on: an explicit empty list is an explicit
-    override and must NOT fall through to inherited values. `explicit is not
-    None` is load-bearing; `if explicit:` would be wrong.
+    An explicit empty list is an explicit override and must not fall through
+    to inherited values, hence `explicit is not None` and not `if explicit:`.
     """
     if explicit is not None:
         return list(explicit), False

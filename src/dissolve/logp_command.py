@@ -6,7 +6,7 @@ from typing import Any, Sequence
 
 from rich.console import Console
 
-# There is no contaminant setting (owner, 2026-10-05): naming a contaminant in a separation question has it assessed.
+# There is no contaminant setting: naming a contaminant in a separation question has it assessed.
 _CONTAMINANT_NOTE = (
     "Contaminant removal has no setting: name the contaminant in your question, for example "
     "\"Plan a PVC/PET separation that also removes DEHP\". /contaminant logp still computes a partition coefficient."

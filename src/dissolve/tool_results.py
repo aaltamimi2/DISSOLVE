@@ -1,4 +1,4 @@
-"""What the model sees of a tool result: whole when small, else a handle with a first page that result_read continues."""
+"""What the model sees of a tool result: whole when small, else a handle and a first page that result_read continues."""
 
 from __future__ import annotations
 
@@ -16,13 +16,13 @@ _ALWAYS_HANDLE_TOOLS = _PROCESS_ECONOMICS_HANDLE_TOOLS | frozenset({
     "plan_multistage_separation",
     "calculate",  # a column of results is always addressable, so the next calculation can take it by handle
 })
-# Record lists a paged result keeps in the model's view; every other one waits for result_read. A family screen's
-# coverage (how many members it screened, how many the release lacks and why) went missing from the answer, and so
-# did a safety ranking's order, ties and missing scores once the comparison grew past one page.
+# Record lists a paged result keeps in the model's view; every other one waits for result_read. The answer has to state
+# what these hold, such as how many members of a family were screened, or a safety ranking's order, ties and missing
+# scores.
 _COMPACT_KEEP_LISTS = frozenset({"ranked_path_index", "stage1_shortlists", "family_coverage", "ranking"})
 _PAGE, _BYTE, _LIM = 20, 8192, 50
-# The most one page of rows may put in the model's context. A contaminant class screened in every solvent
-# nests 26 records in each row, which made a 20-row first page 250 KB and ended the turn at compaction.
+# The most one page of rows may put in the model's context. Rows can nest long lists: a contaminant class screened in
+# every solvent holds 26 records in each row, 250 KB for 20 rows.
 _PAGE_BYTES = 24576
 
 
@@ -45,7 +45,7 @@ def _rows_that_fit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 # Log10 partition fields as the model sees them. Past ±6 a substance is effectively all in one phase, so the model
-# gets the bound, not the number (owner, 2026-09-24). Engines that compare logD call the tools directly and keep it.
+# gets the bound, not the number. Engines that compare logD call the tools directly and keep it.
 _BOUNDED_LOG_KEYS = frozenset({
     "logd", "tabulated_logd", "computed_delta_logd", "contaminant_logd_min", "logp_solvent_over_polymer",
 })
@@ -127,8 +127,8 @@ def to_contract(raw: dict[str, Any], source_basis: str | None) -> dict[str, Any]
     return out
 
 
-# One stored campaign row carries its plant's whole provenance, about 20 KB, so a single stored selling price cost the
-# model 5,400 tokens and the 60 PVC plants 240,000. The model sees one line per row; result_read returns a row whole.
+# One stored campaign row carries its plant's whole provenance, about 20 KB or 5,400 tokens. The model sees one line per
+# row; result_read returns a row whole.
 _CAMPAIGN_BASIS = "campaign_process_rows"
 _CAMPAIGN_LINE_FIELDS = (
     "rank", "is_frontier", "dissolution_temperature_c", "msp_usd_per_kg", "gwp_kg_co2e_per_kg",

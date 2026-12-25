@@ -520,7 +520,7 @@ def _hsp_red_rows(
 
 @lru_cache(maxsize=1)
 def _hsp_ml_assets() -> tuple[Any, Any, dict[str, Any]]:
-    """Load the checksummed v10 Hansen Random Forest and its exact scaler."""
+    """Load the checksummed Hansen Random Forest and its exact scaler."""
     import joblib
 
     data_dir = Path(__file__).with_name("data")
@@ -781,7 +781,7 @@ def screen_hansen_compatibility(
     """Compute RED, optionally joined to thermodynamics at one temperature. Omit solvent_names to screen DISSOLVE's
     curated Hansen solvents, which answers which solvents fall inside a polymer's sphere."""
     tool = "screen_hansen_compatibility"
-    # "Which solvents fall inside PVDF's sphere" names none; the agent assembled 69 names, half unlinked (2026-09-24).
+    # "Which solvents fall inside PVDF's sphere" names none: screen the curated ones, not names the model puts together.
     solvent_set = "requested"
     if solvent_names is None:
         solvent_names = [entry["display_name"] for entry in asset_payload()["hsp"]["curated_solvents"]]
@@ -824,8 +824,7 @@ def screen_hansen_compatibility(
             tool, "At least one unambiguous polymer and solvent are required.",
             error_code="hsp_resolution_failed", resolution_issues=issues,
         )
-    # H8: this bounded pair contract replaces the pre-bridge entries[:20]
-    # lookup slice at analysis.py:336; no resolved source record is silently lost.
+    # Too many pairs are refused, not cut to a first few: no resolved source record is silently lost.
     requested_pairs = len(polymers) * len(solvents)
     if requested_pairs > _MAX_HSP_PAIRS:
         return tool_error(
@@ -1152,7 +1151,7 @@ def _tg_search_texts() -> tuple[tuple[tuple[str, ...], ...], ...]:
 
 def _word_search(query: str) -> Callable[[tuple[str, ...]], bool]:
     """Whether a query of at least three characters is a whole word of one of the texts ("HDPE" in "High-density
-    polyethylene (HDPE)"), never a part of one: "PE" used to match PEO, poly(pentadecalactone) and perfluoroalkoxy
+    polyethylene (HDPE)"), never a part of one: "PE" is not PEO, poly(pentadecalactone) or perfluoroalkoxy
     resin. Query and texts are casefolded."""
     if len(query) < 3:
         return lambda texts: False
@@ -1303,8 +1302,7 @@ def estimate_thermal_properties(
     tm_k = delta_hf / delta_sf if delta_hf is not None and delta_sf else None
     reliable = parsed["coverage"] >= 0.7 and not any(missing.values()) and tm_k is not None
     result = {
-        # No invented identity: an unsupplied name stays None instead of
-        # the fabricated "Unknown" polymer label.
+        # No invented identity: an unsupplied name stays None.
         "polymer_name": (
             str(polymer_name).strip() if polymer_name is not None else None
         ),

@@ -16,17 +16,15 @@ class ModelSpec:
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# The default since 2026-11-10: in the 97-question agent benchmark DeepSeek V4.1 Flash passed 187 of 194 runs (Claude
-# Haiku 5.5 188, Gemini 3.8 Flash 186) at $0.54-0.56 per 100 questions (Haiku $1.7-1.8, Gemini $8.1-8.3). It keeps the
-# 128k fallback window it was benchmarked at.
+# The default model answered the agent benchmark as well as Claude Haiku 5.5 and Gemini 3.8 Flash at a third of the cost
+# or less. It keeps the 128k fallback window it was benchmarked at.
 MODELS = {
     "openrouter-deepseek-flash": ModelSpec(
         "DeepSeek V4.1 Flash · OpenRouter", "openai:deepseek/deepseek-v4.1-flash", "OPENROUTER_API_KEY",
         "Default · via OpenRouter", OPENROUTER_BASE_URL,
     ),
-    # The site's only model since 2026-11-10 (owner): GPT-6 Luna passed 180 of 194 benchmark runs at $0.55-0.62 per 100
-    # questions, DeepSeek's cost, and in two runs of the CBE 562 design question it kept to the chat's common-solvent
-    # list where DeepSeek had widened to all solvents on its own. Same id, key and base URL as the benchmark arm.
+    # The hosted site's only model: it costs what DeepSeek does, and it kept to the chat's common-solvent list where
+    # DeepSeek widened to all solvents on its own. Same id, key and base URL as in the benchmark.
     "openrouter-gpt-luna": ModelSpec(
         "GPT-6 Luna · OpenRouter", "openai:openai/gpt-6-luna", "OPENROUTER_API_KEY",
         "Via OpenRouter", OPENROUTER_BASE_URL,

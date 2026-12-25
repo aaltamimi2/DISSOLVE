@@ -20,9 +20,9 @@ def _separator_like(line: str) -> bool:
 
 def _complete_tables(text: str) -> str:
     """Give a pipe table its missing header separator, drop a repeated one, and end it with a blank line. Without the
-    |---| row, the CLI's Markdown and the web renderer both show the rows as one paragraph; a second separator (the
-    model once wrote one with stray text in a cell) renders as a junk data row; and a line of text right under a
-    table is drawn as one more row. Code blocks are left alone."""
+    |---| row, the CLI's Markdown and the web renderer both show the rows as one paragraph; a second separator, even
+    one with stray text in a cell, renders as a junk data row; and a line of text right under a table is drawn as one
+    more row. Code blocks are left alone."""
     lines, out, fenced, separated = text.split("\n"), [], False, False
     for i, line in enumerate(lines):
         if line.lstrip().startswith("```"):
@@ -44,10 +44,10 @@ def _complete_tables(text: str) -> str:
     return "\n".join(out)
 
 
-# Neither the CLI's Markdown nor the web renderer typesets math, so TeX in an answer shows as raw markup (a literature
-# answer wrote "$P_{\text{vap}}$" and "$R^2$", 2026-10-08). _plain_math writes it as Unicode text. Symbol names resolve
-# through the HTML5 entity table, which shares TeX's names for Greek letters, operators, relations, arrows and sets;
-# _TEX_NAME_FIXES holds only the names it lacks or means differently (its cdot is ċ, its circ is ˆ).
+# Neither the CLI's Markdown nor the web renderer typesets math, so TeX in an answer, such as "$P_{\text{vap}}$", shows as
+# raw markup. _plain_math writes it as Unicode text. Symbol names resolve through the HTML5 entity table, which shares
+# TeX's names for Greek letters, operators, relations, arrows and sets; _TEX_NAME_FIXES holds only the names it lacks or
+# means differently (its cdot is ċ, its circ is ˆ).
 _TEX_NAME_FIXES = {"cdot": "·", "circ": "∘", "infty": "∞", "partial": "∂", "neq": "≠", "to": "→", "dots": "…",
                    "ldots": "…", "cdots": "⋯", "degree": "°", "exists": "∃", "hat": "ˆ", "bar": "¯"}
 _TEX_SPACING = {",": " ", ":": " ", ";": " ", ">": " ", " ": " ", "!": "", "quad": " ", "qquad": " "}

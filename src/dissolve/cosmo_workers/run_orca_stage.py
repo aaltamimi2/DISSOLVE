@@ -16,7 +16,7 @@ from pathlib import Path
 
 # Load cosmo_logp WITHOUT importing the dissolve package.
 # `from dissolve import cosmo_logp` executes dissolve/__init__.py, which pulls in
-# the registry, tools and langchain_core. The COSMO work runs in an isolated venv
+# the registry, its tools and their libraries. The COSMO work runs in an isolated venv
 # that deliberately does NOT have those -- its numpy/RDKit pins conflict with the
 # main environment. Loading the single module by path keeps both true: the module
 # is a normal member of the package, and these scripts run without the package.

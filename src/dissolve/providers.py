@@ -50,8 +50,7 @@ class MissingProviderKey(Exception): pass
 
 
 # A reply the provider ended for any other reason than a finished turn (a token limit, a safety or recitation filter,
-# an error) arrives as a fragment, which the loop took for the answer: Gemini's safety filter ended 3 of 14 answers about
-# removing flame retardants after two or three words, each reported as an ordinary answer (2026-10-08).
+# an error) is a fragment, sometimes only two or three words, and must not pass for the answer.
 _FINISHED = {"stop", "end_turn", "stop_sequence", "tool_calls", "tool_use", "function_call", "finish_reason_unspecified"}
 _LENGTH_REASONS = {"length", "max_tokens"}
 
@@ -96,9 +95,8 @@ _PROVIDER_RETRIES = 5
 _EXTRA_BODY_BY_HOST = {"openrouter.ai": {"provider": {"data_collection": "deny"}}}
 
 # A rate-limited request (429) waits until the provider says it may go again, for up to this long per model call.
-# OpenRouter allows this account 20 requests a minute and resets on the minute; the SDK's backoff (about 15 s over its
-# five tries) kept landing inside the used-up minute, and 12 of 20 chained questions asked 6 and 10 at a time ended
-# as provider errors (stress test on the hosted site, 2026-09-29).
+# OpenRouter resets its limit on the minute, and the SDK's own backoff (about 15 s over its five tries) ends inside the
+# used-up minute.
 _RATE_LIMIT_WAIT_S = 150.0
 
 

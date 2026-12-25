@@ -1,10 +1,5 @@
 """Arithmetic on values the tools returned: one deterministic tool, so no number in an answer is worked out by the
-model itself.
-
-Until 2026-10-13 the agent had no way to subtract or divide two tool values and was told not to try. Asked for a gap
-or a ratio it gave the two numbers and declined, which cost 8 of 100 evaluation questions their one missing value,
-and where it did its own arithmetic over a temperature range it sampled the range and miscounted. The tool takes
-numbers or whole columns of a stored result, so a curve is never retyped.
+model itself. The tool takes numbers or whole columns of a stored result, so a curve is never retyped.
 """
 from __future__ import annotations
 

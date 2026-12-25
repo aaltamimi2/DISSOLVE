@@ -61,26 +61,8 @@ from . import (
     waste_pathway,
 )
 
-# --- registry: The flat tool registry. Every tool, one list, no routing.
-#
-# v11 put these behind ten specialists, each with its own prompt, policy, context
-# projector, plan validator and completion requirements — so reaching a tool meant
-# a routing decision, and a routing decision is a second thing that can be wrong.
-# Here they are flat. The model sees all of them and picks.
-#
-# Nothing in this file decides anything. It imports functions and lists them. If
-# you find yourself adding a condition here, that is routing coming back.
-#
-# PROVENANCE: every tool returns the v11 envelope from `contracts.py` —
-# `{"display": str, "data": {...}}` on success, with `success: false` and an
-# `error_code` on refusal. The `basis` hook the flat harness will want is not
-# uniformly present yet: some tools state their source inside `data`
-# (`source_table`, `cache_match_status`, `provenance`, `evidence_class`) and some
-# do not. That is deliberate for now — the tools are ported raw and unedited
-# beyond decoupling, so what they claim about their own sources is exactly what
-# v11 claimed. Normalising that into one declared `basis` enum is a later pass,
-# and doing it now would mean inventing provenance for tools that never stated it.
-
+# The tool registry: one flat list, and the model picks. Nothing here decides anything; a condition added to it would be
+# routing, and a routing decision is one more thing that can be wrong.
 
 
 class Tool(NamedTuple):
@@ -154,7 +136,7 @@ def call(name: str, /, **kwargs: Any) -> str:
     return BY_NAME[name].fn(**kwargs)
 
 
-# --- agent_tools: One generic wrapper, result_read, source_basis, handle issue, system prompt.
+# The one wrapper every tool call goes through: which tools are offered, their schemas, and what a call returns.
 
 
 PUBCHEM = frozenset({
@@ -163,8 +145,7 @@ PUBCHEM = frozenset({
 })
 CONSUMERS = frozenset({"compare_solvent_safety_at_conditions"})
 _OMIT = frozenset({"temperature_step_c", "save_to_corpus", "strict_question", "strict_verifier"})
-# Closed keep-out. Not a /literature mode. Retrieval-then-ingest is a later
-# spec with an owner decision and a floor re-derive; it does not widen scholarly.
+# No /literature mode offers this one: it writes to the corpus.
 LITERATURE_INGEST_TOOLS = frozenset({
     "ingest_literature_documents",
 })
@@ -176,7 +157,6 @@ LITERATURE_NETWORK_TOOLS = frozenset({
     "search_scholarly_literature",
     "search_patent_literature",
 })
-# Named scholarly surface: corpus plus network. Ingest is not a member.
 LITERATURE_SCHOLARLY_TOOLS = LITERATURE_CORPUS_TOOLS | LITERATURE_NETWORK_TOOLS
 LITERATURE_MODE_SURFACE = {
     "off": frozenset(),
@@ -480,10 +460,8 @@ _ARGUMENT_ERROR = re.compile(
 
 
 def _argument_refusal(name: str, error: TypeError) -> dict[str, Any] | None:
-    """A call whose arguments do not fit the tool's own signature, said in words the model can act on. A Python
-    TypeError ("screen_contaminant_partitioning() missing 1 required positional argument: 'solvent'") cost the
-    bisphenol A question a round and told the model nothing it could fix (2026-10-05). Errors raised deeper inside a
-    tool name another function and stay tool_exception."""
+    """A call whose arguments do not fit the tool's own signature, said in words the model can act on, which
+    Python's own TypeError is not. Errors raised deeper inside a tool name another function and stay tool_exception."""
     fn, hit = BY_NAME[name].fn, _ARGUMENT_ERROR.match(str(error))
     if hit is None or hit.group(1) != fn.__name__:
         return None
@@ -521,9 +499,9 @@ def _emit(name, kwargs, out, exact, handle=None, display=None, source_basis=None
 def _without_empty_optionals(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     """The call without optional arguments sent empty ('', [], {}): an empty optional argument means "not given".
 
-    Some models fill in every argument of a call and write the ones they do not use as "" or [] (2026-10-13: 159 of
-    184 calculate calls of one model were refused for b=[] or a_from=""). Required arguments are left as sent, so a
-    tool still refuses an empty required one in its own words; so are 0 and false, which are values."""
+    Some models fill in every argument of a call and write the ones they do not use as "" or []. Required
+    arguments are left as sent, so a tool still refuses an empty required one in its own words; so are 0 and false,
+    which are values."""
     params = inspect.signature(BY_NAME[name].fn).parameters.values()
     optional = {p.name for p in params if p.default is not inspect.Parameter.empty}
     return {key: value for key, value in kwargs.items()
@@ -538,9 +516,9 @@ def _guarded_calls(calls: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], s
     """The tool calls of one reply that are run, and a note on the ones that are not.
 
     A call identical to an earlier one in the same reply (same tool, same arguments) is not run again, and no more
-    than _MAX_CALLS_PER_REPLY distinct calls run per reply; the rest can be sent in the next reply. 2026-10-14: one
-    model's reply repeated one call 2,791 times; all ran, the chat grew past any window and the turn ended in a
-    compaction error. The note goes with the first result so the model knows what was not run."""
+    than _MAX_CALLS_PER_REPLY distinct calls run per reply; the rest can be sent in the next reply. A model
+    can repeat one call thousands of times in a reply, and the results would outgrow any context window. The note goes
+    with the first result so the model knows what was not run."""
     kept, seen, repeats = [], set(), 0
     for call in calls:
         key = (call.get("name"), json.dumps(call.get("args"), sort_keys=True, default=str))
@@ -574,11 +552,10 @@ def _with_json_text_decoded(name: str, kwargs: dict[str, Any]) -> dict[str, Any]
     """The call with a non-text argument that arrived as its JSON text decoded: '["PVC"]' becomes ["PVC"], '100'
     becomes 100, and 'true' or 'True' becomes True.
 
-    Some models write structured and scalar arguments as strings holding their JSON (2026-10-14: one model sent every
-    list, and some numbers and booleans, this way and was refused until the reply cap). Only an argument whose schema
-    does not take a string is decoded, and only when the text parses to a kind of value the schema takes (a list, an
-    object, an integer, a number or a boolean; a boolean in any letter case, as 'False' sent as text would otherwise
-    read as on); anything else is left as sent, so the tool still refuses it in its own words."""
+    Some models write structured and scalar arguments as strings holding their JSON. Only an argument whose schema does
+    not take a string is decoded, and only when the text parses to a kind of value the schema takes (a list, an object,
+    an integer, a number or a boolean; a boolean in any letter case, as 'False' sent as text would otherwise read as
+    on); anything else is left as sent, so the tool still refuses it in its own words."""
     accepted = _argument_kinds(BY_NAME[name])
     out = dict(kwargs)
     for key, value in kwargs.items():
@@ -695,7 +672,7 @@ def dispatch(name: str, **kwargs: Any) -> dict[str, Any]:
     return _emit(name, kwargs, payload, parsed, source_basis=basis)
 
 
-# --- agent_harness: The turn loop: one user turn runs tool calls until the model answers; `python -m dissolve.agent "question"` runs one.
+# The turn loop: one user turn runs tool calls until the model answers; `python -m dissolve.agent "question"` runs one.
 
 
 @dataclass(frozen=True)
@@ -741,11 +718,8 @@ def _fold_usage(acc):
     return {key: sum(item[key] for item in acc if key in item) for key in keys}
 
 
-# The tool-round limit per question, and what happens at it. "Which solvents can be used to separate bisphenol A from
-# EVOH?" spent all 30 rounds on one-solvent lookups and ended with no answer, although its results already held one
-# (2026-10-05). At the limit the model now writes once more, without tools, from the results it has. Raised from 30
-# to 40 on 2026-10-13: a seven-tool question took one model 62 tool calls over all 30 rounds, and a case-study
-# question had needed 33.
+# The tool-round limit per question; long questions have needed more than 30. At the limit the model writes once more,
+# without tools, because the results it has often hold the answer already.
 _TOOL_ROUNDS = 40
 _CLOSING_NOTE = ("You have used all {rounds} tool rounds for this question and cannot call tools again. Answer now from "
                  "the tool results above only: give what they establish, say plainly what you could not check, and "

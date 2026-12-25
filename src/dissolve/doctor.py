@@ -17,8 +17,8 @@ from dissolve import agent, analysis, contaminants, safety, tea, thermodynamics
 from dissolve.models import DEFAULT_MODEL, MODELS, resolve_model
 from dissolve.session_store import _home_dir
 
-# Frozen served disclosure of HAZARD_METHODS.v1.json (sha256 8540e6fe…).
-# Format-only. Do not open the safety asset or call a score helper to fill this.
+# The counts HAZARD_METHODS.v1.json publishes, written out here so /safety only prints: it opens no asset and calls no
+# score helper.
 PUBLISHED_HAZARD_METHODS_COPY = MappingProxyType({
     "published_sha": "5ec2521",
     "measured_on_builder_sha": "1d97a737c231357f87041e42f43ec18de99db869",

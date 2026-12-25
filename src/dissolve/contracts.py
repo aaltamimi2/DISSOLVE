@@ -62,7 +62,7 @@ def tool_result(
     display: str = "",
     **data: Any,
 ) -> str:
-    """Serialize the stable v11 tool envelope without NaN or Infinity."""
+    """Serialize the tool envelope without NaN or Infinity."""
     payload = {"tool_name": tool, "success": success, **data}
     return indented_json({"display": display, "data": payload})
 
