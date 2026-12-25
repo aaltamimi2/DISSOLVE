@@ -767,7 +767,8 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
         f"/contaminant logp --smiles {cl.DEP_SMILES} --literature-logp 0.0"
     ) is False
     ok = buf2.getvalue()
-    assert "computed=0.0 residual=0.0" in " ".join(ok.split())
+    volumes = math.log10(cl._VOLUMES_CM3["water"] / cl._VOLUMES_CM3["1-octanol"])
+    assert f"computed={volumes} residual={volumes} " in " ".join(ok.split())
     assert "role=sanity_check" in ok
     assert "gate=no" in ok
     assert "validated_ok=no" in ok
@@ -2075,6 +2076,30 @@ def _dummy_p3_dirs(root: Path) -> tuple[Path, Path]:
     ):
         _touch(solvents / name)
     return artifacts, solvents
+
+
+def test_a_delta_says_whether_it_is_a_ratio_of_concentrations_or_of_mole_fractions(tmp_path):
+    pytest.importorskip("rdkit")
+    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+    rows = cl.compute_delta_logd(
+        cl.DEP_SMILES, ["dichloromethane", "1-octanol", "toluene"],
+        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
+    )["results"]
+    assert [row["basis"] for row in rows] == ["concentration", "concentration", "mole_fraction"]
+    for row in rows:
+        volume = cl._VOLUMES_CM3.get(row["solvent_key"])
+        expected = 0.0 if volume is None else math.log10(cl._VOLUMES_CM3["water"] / volume)
+        assert row["delta_logd"] == row["volume_correction"] == pytest.approx(expected)
+
+
+def test_the_molar_volumes_agree_with_the_packages_density_table():
+    con = duckdb.connect(str(contaminants._ASSET.with_name("density_validated.duckdb")), read_only=True)
+    held = {name: 1000.0 * mass / density for name, mass, density in con.execute(
+        "SELECT interp_key, molar_mass, rho_25c_kg_m3 FROM density_validated "
+        "WHERE molar_mass IS NOT NULL AND rho_25c_kg_m3 IS NOT NULL").fetchall()}
+    assert {"methanol", "hexane", "cyclohexanol", "1-octanol"} == cl._VOLUMES_CM3.keys() & held.keys()
+    for name in cl._VOLUMES_CM3.keys() & held.keys():
+        assert cl._VOLUMES_CM3[name] == pytest.approx(held[name], rel=0.005), name
 
 
 def _solvent_key_from_path(path) -> str:
@@ -3484,8 +3509,9 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
         solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
     )
     assert zero["success"] is True
-    assert zero["computed_logp"] == 0.0
-    assert zero["residual"] == 0.0
+    assert zero["basis"] == "concentration"  # as a literature logP is: equal activity coefficients are not a logP of 0
+    assert zero["computed_logp"] == pytest.approx(math.log10(18.07 / 157.7)) == pytest.approx(-0.941, abs=1e-3)
+    assert zero["residual"] == zero["computed_logp"]
     assert zero["route"] == cl.ORCA_ROUTE
     assert zero["parameterisation"] == cl.ORCA_PARAMETERISATION
     assert zero["is_gate"] is False

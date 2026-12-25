@@ -118,6 +118,9 @@ MOLAR_VOLUMES_CM3 = {
     "dichloromethane": 64.0, "water": 18.07, "methanol": 40.7,
     "hexane": 131.6, "cyclohexanol": 106.0,
 }
+#: The same with 1-octanol, from the package's density table (a test compares the others with it too). Kept apart because
+#: campaigns/polymer-cosmo reads the table above and takes 1-octanol's volume from its COSMO cavity.
+_VOLUMES_CM3 = {**MOLAR_VOLUMES_CM3, "1-octanol": 157.7}
 
 #: Anchor pairs and the values OUR table gives for DEP. At least one pair must
 #: be WATER-FREE: water's sigma-profile is both the best-validated and the most
@@ -1149,11 +1152,12 @@ def _delta_from_files(
     ln_reference = ln_gamma(files["solute"], files["reference"], temperature=temperature)
     solvent_key = files.get("solvent_key")
     reference_key = files.get("reference_key")
-    volume_a = MOLAR_VOLUMES_CM3.get(solvent_key) if solvent_key else None
-    volume_b = MOLAR_VOLUMES_CM3.get(reference_key) if reference_key else None
+    volume_a = _VOLUMES_CM3.get(solvent_key) if solvent_key else None
+    volume_b = _VOLUMES_CM3.get(reference_key) if reference_key else None
     if volume_a is None or volume_b is None:
         volume_a = volume_b = None
         volume_correction = 0.0
+        basis = "mole_fraction"
         delta = delta_log_d(ln_solvent, ln_reference)
     else:
         mole_frac = delta_log_d(ln_solvent, ln_reference)
@@ -1161,11 +1165,13 @@ def _delta_from_files(
             ln_solvent, ln_reference, volume_a=volume_a, volume_b=volume_b,
         )
         volume_correction = delta - mole_frac
+        basis = "concentration"
     return {
         "delta_logd": delta,
         "ln_gamma_solvent": ln_solvent,
         "ln_gamma_reference": ln_reference,
         "volume_correction": volume_correction,
+        "basis": basis,
         "temperature": temperature,
         "n_conformers": 1,
         "solute_file": str(files["solute"]),
@@ -2141,7 +2147,8 @@ def octanol_water_sanity(
     """Octanol/water Δ vs a caller-supplied literature logP.
 
     A sanity check, never a gate, never ``validated``. Does not start DFT.
-    COSMObase 2002 1-octanol is not an ORCA 24a Kow.
+    COSMObase 2002 1-octanol is not an ORCA 24a Kow. Both numbers are ratios of
+    concentrations; the computed one is for the two pure solvents.
     """
     payload: dict[str, Any] = {
         "success": False,
@@ -2158,6 +2165,7 @@ def octanol_water_sanity(
         "error": None,
         "route": None,
         "parameterisation": None,
+        "basis": None,
     }
     try:
         lit = float(literature_logp)
@@ -2244,6 +2252,7 @@ def octanol_water_sanity(
         "residual": computed_logp - lit,
         "route": row.get("route"),
         "parameterisation": row.get("parameterisation"),
+        "basis": row.get("basis"),
         "engine": row.get("engine"),
         "inchikey": computed.get("inchikey") or row.get("inchikey"),
         "kow_validation_status": computed.get("validation_status"),

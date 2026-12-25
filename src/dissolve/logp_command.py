@@ -91,6 +91,7 @@ def _print_delta_rows(
             f"route={row['route']}  "
             f"param={row['parameterisation']}  "
             f"engine={row.get('engine') or 'orca'}  "
+            f"basis={row.get('basis')}  "
             f"{theory}"
             f"n_conformers={row['n_conformers']}  "
             f"{temperature}"
