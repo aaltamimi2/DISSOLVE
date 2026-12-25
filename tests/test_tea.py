@@ -396,6 +396,20 @@ def test_an_energy_case_filters_the_records_of_a_sensitivity_axis():
     assert [row["label"] for row in named["comparison_rows"]] == ["ldpe-route-c2"]
 
 
+@pytest.mark.parametrize("selector", [None, "low_high"])
+def test_each_polymer_of_a_sensitivity_lookup_gets_its_own_base_record(selector):
+    prices = {"sensitivity_axes": ["solvent_price"], "sensitivity_level_selector": selector}
+    payload = _looked_up(target_polymer=["LDPE", "EVOH"], **prices)
+    rows = {row["label"]: row for row in payload["comparison_rows"]}
+    kinds = ("route-c1", "price-low", "price-high")
+    assert set(rows) == {f"{name}-{kind}" for name in ("ldpe", "evoh") for kind in kinds}
+    assert {label for label, row in rows.items() if row["is_baseline"]} == {"ldpe-route-c1", "evoh-route-c1"}
+    assert payload["sensitivity_record_count"] == 4
+    for polymer in ("LDPE", "EVOH"):
+        alone = _looked_up(target_polymer=polymer, **prices)["comparison_rows"]
+        assert [row for row in payload["comparison_rows"] if row["target_polymer"] == polymer] == alone
+
+
 def test_a_level_selector_without_an_axis_is_refused():
     refused = _looked_up(target_polymer="LDPE", sensitivity_level_selector="low_high")
     assert (refused["error_code"], refused["mode"]) == ("not_applicable_in_mode", "lookup")

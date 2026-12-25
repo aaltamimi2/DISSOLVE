@@ -490,21 +490,22 @@ def _select_admitted_records(query: _AdmittedQuery) -> list[dict[str, Any]]:
     return selected
 
 
+def _is_base_record(label: Any) -> bool:
+    """Whether the label is that of a polymer's C1 route record, which its sensitivity records are changed from."""
+    return str(label or "").casefold().endswith("-route-c1")
+
+
 def _sensitivity_records(query: _AdmittedQuery, pair_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The records of the axes and labels asked for, with the C1 route record they are changed from. Energy cases
-    filter all of them."""
+    """The records of the axes and labels asked for, with the base record of each polymer. Energy cases filter all of
+    them."""
     if query.energy_cases:
         pair_records = [record for record in pair_records if record["config"]["energy_case"] in query.energy_cases]
     selected = [
         record for record in pair_records
-        if str(record.get("label") or "") in query.labels
+        if _is_base_record(record.get("label"))
+        or str(record.get("label") or "") in query.labels
         or _sensitivity_axis_for_record(str(record.get("label") or "")) in query.axes
     ]
-    baseline = next((
-        record for record in pair_records if str(record.get("label") or "").casefold().endswith("-route-c1")
-    ), None)
-    if baseline is not None and baseline not in selected:
-        selected.insert(0, baseline)
     levels = _LEVELS_BY_SELECTOR.get(query.level_selector, ())
     return _axis_endpoints(selected, levels) if levels else selected
 
@@ -572,18 +573,13 @@ def _admitted_records_answer(tool: str, query: _AdmittedQuery, selected: list[di
     comparison_rows = [
         _admitted_record_summary(record) for record in normalized_records
     ]
-    baseline = next((
-        row for row in normalized_records
-        if str(row["record_id"]).casefold().endswith("-route-c1")
-    ), None)
+    baseline = next((row for row in normalized_records if _is_base_record(row["record_id"])), None)
     sensitivity_extra: dict[str, Any] = {}
     if query.sensitivity_requested:
-        # The C1 route record is each axis's base level (price 4.08 between 2.04 and 6.12). It comes back with the
-        # swept records, flagged, so a sweep is never read as having one more level than it has.
+        # A polymer's C1 route record is the base level of each of its axes (price 4.08 between 2.04 and 6.12). It comes
+        # back with the swept records, flagged, so a sweep is never read as having one more level than it has.
         for row, summary in zip(normalized_records, comparison_rows):
-            is_base = baseline is not None and row is baseline
-            row["is_baseline"] = is_base
-            summary["is_baseline"] = is_base
+            row["is_baseline"] = summary["is_baseline"] = _is_base_record(row["record_id"])
         sensitivity_extra["sensitivity_record_count"] = sum(
             1 for row in normalized_records if not row.get("is_baseline")
         )
