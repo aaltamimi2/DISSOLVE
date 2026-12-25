@@ -625,65 +625,47 @@ def _ln_gamma_via_subprocess(
 ) -> float:
     """Run ln(γ^∞) in the isolated COSMO interpreter."""
     python = _cosmo_python()
-    worker = LN_GAMMA_WORKER
+
+    def unavailable(reason: str) -> CosmoDependencyError:
+        return CosmoDependencyError(
+            f"opencosmorspy is required for ln(γ^∞) and is not importable in this interpreter ({import_error}). {reason}"
+        )
+
     if not python.is_file():
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Configured COSMO interpreter "
-            f"{python} is missing. Set {COSMO_PYTHON_ENV} to an interpreter "
-            "that can import opencosmorspy, or install from "
-            "https://github.com/TUHH-TVT/opencosmorspy"
+        raise unavailable(
+            f"Configured COSMO interpreter {python} is missing. Set {COSMO_PYTHON_ENV} to an interpreter "
+            "that can import opencosmorspy, or install from https://github.com/TUHH-TVT/opencosmorspy"
         ) from import_error
-    if not worker.is_file():
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Worker {worker} is missing."
-        ) from import_error
-    request = {
-        "solute": str(Path(solute_orcacosmo).resolve()),
-        "solvent": str(Path(solvent_orcacosmo).resolve()),
-        "temperature": float(temperature),
-        "solute_fraction": float(solute_fraction),
-        "parameterization": str(parameterization),
-    }
+    if not LN_GAMMA_WORKER.is_file():
+        raise unavailable(f"Worker {LN_GAMMA_WORKER} is missing.") from import_error
     try:
-        completed = _run_ln_gamma_worker(request)
+        completed = _run_ln_gamma_worker({
+            "solute": str(Path(solute_orcacosmo).resolve()),
+            "solvent": str(Path(solvent_orcacosmo).resolve()),
+            "temperature": float(temperature),
+            "solute_fraction": float(solute_fraction),
+            "parameterization": str(parameterization),
+        })
     except subprocess.TimeoutExpired as exc:
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Isolated COSMO interpreter "
-            f"{python} timed out after {_cosmo_timeout_s()} s."
-        ) from exc
-    payload = _parse_worker_payload(completed.stdout or "")
-    if completed.returncode != 0 or not isinstance(payload, dict):
-        reason = ""
-        if isinstance(payload, dict) and payload.get("error"):
+        raise unavailable(f"Isolated COSMO interpreter {python} timed out after {_cosmo_timeout_s()} s.") from exc
+    payload = _parse_worker_payload(completed.stdout)
+    if completed.returncode != 0 or payload is None:
+        stdout, stderr = completed.stdout.strip(), completed.stderr.strip()
+        if payload and payload.get("error"):
             reason = str(payload["error"])
-        elif (completed.stderr or "").strip():
-            reason = completed.stderr.strip().splitlines()[-1]
-        elif (completed.stdout or "").strip():
-            reason = (completed.stdout.strip().splitlines()[-1])[:400]
+        elif stderr:
+            reason = stderr.splitlines()[-1]
+        elif stdout:
+            reason = stdout.splitlines()[-1][:400]
         else:
             reason = f"exit {completed.returncode}"
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Isolated COSMO interpreter "
-            f"{python} failed ({reason})."
-        ) from import_error
+        raise unavailable(f"Isolated COSMO interpreter {python} failed ({reason}).") from import_error
     if not payload.get("ok"):
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Isolated COSMO interpreter "
-            f"{python} refused: {payload.get('error')}."
-        ) from import_error
+        raise unavailable(f"Isolated COSMO interpreter {python} refused: {payload.get('error')}.") from import_error
     try:
         return float(payload["ln_gamma"])
     except (KeyError, TypeError, ValueError) as exc:
-        raise CosmoDependencyError(
-            "opencosmorspy is required for ln(γ^∞) and is not importable in "
-            f"this interpreter ({import_error}). Isolated COSMO interpreter "
-            f"{python} returned unparseable ln_gamma."
-        ) from exc
+        raise unavailable(f"Isolated COSMO interpreter {python} returned unparseable ln_gamma.") from exc
 
 
 def ln_gamma_infinite_dilution(
