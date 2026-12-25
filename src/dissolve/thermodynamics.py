@@ -9,10 +9,10 @@ import threading
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache, partial, wraps
+from functools import lru_cache, wraps
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Optional, Sequence
+from typing import Any, Callable, Iterator, Literal, NamedTuple, Optional, Sequence
 
 import duckdb
 
@@ -943,19 +943,16 @@ def _with_solvent_scope(fn: Callable[..., str]) -> Callable[..., str]:
     return wrapped
 
 
-def _refuse_solvents_out_of_scope(tool: str, resolved: Sequence[str]) -> str | None:
+def _require_solvents_in_scope(resolved: Sequence[str]) -> None:
     outside = solvents_outside_active_scope(list(resolved))
-    if not outside:
-        return None
-    return tool_error(
-        tool,
-        "Solvent(s) not in the active solvent scope: " + ", ".join(outside),
-        error_code="solvent_not_in_scope",
-        solvents=outside,
-        remedy=("These are outside the default screening set, not unknown. When the user named them, repeat this "
-                "call with solvent_scope='all'."),
-        **solvent_scope_stamp(),
-    )
+    if outside:
+        raise _InputError(
+            "solvent_not_in_scope", "Solvent(s) not in the active solvent scope: " + ", ".join(outside),
+            solvents=outside,
+            remedy=("These are outside the default screening set, not unknown. When the user named them, repeat this "
+                    "call with solvent_scope='all'."),
+            **solvent_scope_stamp(),
+        )
 
 
 _HANSEN_ASSET = Path(str(files("dissolve").joinpath("data/hansen.duckdb")))
@@ -1045,18 +1042,15 @@ def _solvent_resolution_detail(solvent_name: str) -> dict[str, Any]:
     }
 
 
-def _solvent_resolution_errors(tool: str, solvent_names: Sequence[str]) -> str:
-    """Return per-name identity evidence for a plural unresolved request."""
+def _unknown_solvents(solvent_names: Sequence[str]) -> _InputError:
+    """The refusal for names that resolve to no catalog solvent, with what is known about each."""
     unsupported = list(dict.fromkeys(str(item) for item in solvent_names))
     details = [_solvent_resolution_detail(item) for item in unsupported]
-    single = details[0] if len(details) == 1 else {}
-    return tool_error(
-        tool,
-        "Unsupported solvent(s): " + ", ".join(unsupported),
-        error_code="unknown_solvents",
+    return _InputError(
+        "unknown_solvents", "Unsupported solvent(s): " + ", ".join(unsupported),
         unsupported_solvents=unsupported,
         unsupported_solvent_details=details,
-        **single,
+        **(details[0] if len(details) == 1 else {}),
         available_count=len(_available_solvents()),
     )
 
@@ -1501,22 +1495,13 @@ def solubility_query(
             available_count=len(_available_solvents()),
         )
         if not all_solvents:
-            scoped = _refuse_solvents_out_of_scope(_TOOL, selected_solvents)
-            if scoped is not None:
-                return scoped
+            _require_solvents_in_scope(selected_solvents)
         selected_temperatures, all_temperatures, duplicate_temperatures = (
             _temperature_axis(temperatures, temperature_universe)
         )
     except _InputError as error:
-        return tool_error(
-            _TOOL,
-            str(error),
-            error_code=error.code,
-            total=0,
-            offset=offset,
-            returned=0,
-            **error.detail,
-        )
+        no_rows = {} if error.code == "solvent_not_in_scope" else {"total": 0, "offset": offset, "returned": 0}
+        return tool_error(_TOOL, str(error), error_code=error.code, **no_rows, **error.detail)
 
     grid_rows = _fetch_grid_rows(
         selected_polymers, selected_solvents, selected_temperatures,
@@ -1920,24 +1905,33 @@ def normalize_feed_composition(
     if supplied is None:
         return None
     if not isinstance(supplied, dict) or not supplied:
-        raise ValueError("feed_mass_fractions must map every feed polymer to a fraction or percent")
+        raise _InputError(
+            "invalid_feed_composition", "feed_mass_fractions must map every feed polymer to a fraction or percent",
+        )
     resolved: dict[str, float] = {}
     for name, raw in supplied.items():
         supplied_polymer = str(name).strip()
         _require_point_polymer(supplied_polymer, "feed_mass_fractions")
         members = expand_polymer_identity(supplied_polymer)
         polymer = members[0] if members else resolve_polymer(supplied_polymer)
-        value = float(raw)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as error:
+            raise _InputError("invalid_feed_composition", str(error)) from None
         if polymer is None or not math.isfinite(value) or value <= 0:
-            raise ValueError("feed_mass_fractions contains an unknown polymer or invalid value")
+            raise _InputError(
+                "invalid_feed_composition", "feed_mass_fractions contains an unknown polymer or invalid value",
+            )
         resolved[polymer] = resolved.get(polymer, 0.0) + value
     if set(resolved) != set(polymers):
-        raise ValueError("feed_mass_fractions must cover exactly the screened feed polymers")
+        raise _InputError(
+            "invalid_feed_composition", "feed_mass_fractions must cover exactly the screened feed polymers",
+        )
     total = sum(resolved.values())
     if abs(total - 100.0) <= 0.01:
         resolved = {key: value / 100.0 for key, value in resolved.items()}
     elif abs(total - 1.0) > 0.0001:
-        raise ValueError("feed_mass_fractions must sum to 1 or 100")
+        raise _InputError("invalid_feed_composition", "feed_mass_fractions must sum to 1 or 100")
     return resolved
 
 
@@ -2034,67 +2028,6 @@ def pressure_basis(require_atmospheric: Optional[bool]) -> str:
             "require_atmospheric false.")
 
 
-def _screen_candidate(
-    solvent: str,
-    temperature: float,
-    target_value: float,
-    off_targets: dict[str, float],
-    score: float,
-    ranking_mode: str,
-    solubility_threshold_pct: float,
-    max_retained_pct: Optional[float],
-) -> dict[str, Any]:
-    """The published row of one solvent at one temperature."""
-    absolute = ranking_mode == "absolute_solubility"
-    boiling_point = get_boiling_point(solvent)
-    highest = max(off_targets.values(), default=0.0)
-    if ranking_mode == "separation_gap":
-        limiting = min(off_targets, key=lambda polymer: (abs(target_value - off_targets[polymer]), polymer))
-    else:
-        limiting = max(off_targets, key=off_targets.get) if off_targets else None
-    candidate = {
-        "solvent": canonical_solvent_name(solvent),
-        "temperature_c": temperature,
-        "ranking_score": score,
-        "selectivity_pct": None if absolute else score,
-        "target_solubility_pct": target_value,
-        "max_off_target_solubility_pct": None if absolute else highest,
-        "limiting_off_target_polymer": limiting,
-        "off_target_solubilities_pct": off_targets,
-        "boiling_point_c": boiling_point,
-        "boiling_point_margin_c": None if boiling_point is None else boiling_point - temperature,
-        "atmospheric_feasible": None if boiling_point is None else temperature < boiling_point,
-        "meets_selectivity_threshold": None if absolute else score >= 5.0,
-        "meets_solubility_threshold": target_value >= solubility_threshold_pct,
-        "is_clipped": target_value >= 100.0,
-        "clip_limit_wt_percent": 100.0,
-        # Whether every retained polymer stays at or below the intact limit (the requested one, else the
-        # engine's 1 wt%); with max_retained_pct it is the qualifying test together with the target level.
-        "retained_intact": (
-            None if not off_targets
-            else highest <= (_INTACT_LIMIT_PCT if max_retained_pct is None else max_retained_pct)
-        ),
-        **get_solvent_hazard_framing(solvent),
-    }
-    if max_retained_pct is not None and ranking_mode == "target_dissolution" and off_targets:
-        candidate["meets_intact_limits"] = candidate["meets_solubility_threshold"] and candidate["retained_intact"]
-    if ranking_mode == "separation_gap":
-        deltas = [target_value - value for value in off_targets.values()]
-        candidate.update({
-            "minimum_target_off_target_gap_pct": score,
-            "signed_target_minus_limiting_off_target_pct": target_value - off_targets[limiting],
-            "closest_off_target_solubility_pct": off_targets[limiting],
-            "target_solubility_direction": (
-                "target_lower_than_all_off_targets" if all(delta < 0 for delta in deltas)
-                else "target_higher_than_all_off_targets" if all(delta > 0 for delta in deltas)
-                else "mixed"
-            ),
-        })
-    if not absolute and solvent.casefold() != candidate["solvent"].casefold():
-        candidate["source_solvent"] = solvent
-    return candidate
-
-
 def _first_best_column(allowed: Any, *keys: Any) -> Any:
     """For each row, the first allowed column with the highest first key, ties going to the next key."""
     import numpy as np
@@ -2105,92 +2038,151 @@ def _first_best_column(allowed: Any, *keys: Any) -> Any:
     return allowed.argmax(axis=1)
 
 
-def _screen_direction(
-    target: str,
-    retained: list[str],
-    temperatures: list[float],
-    require_atmospheric: Optional[bool],
-    limit: int,
-    candidate_solvents: Optional[set[str]] = None,
-    ranking_mode: Literal[
-        "target_dissolution", "separation_gap", "absolute_solubility",
-    ] = "target_dissolution",
-    solubility_threshold_pct: float = 5.0,
-    common_temperature_counts: Optional[dict[float, dict[str, int]]] = None,
-    common_temperature_candidates: Optional[dict[float, Callable[[], list[dict]]]] = None,
-    max_retained_pct: Optional[float] = None,
-    default_shortlist: bool = False,
-) -> tuple[list[dict], int, dict[str, int], list[dict]]:
-    """Screen every solvent (or the candidate_solvents) at every temperature, all of them stored grid nodes, and keep
-    each solvent's best temperature. Only the rows that are kept are built; common_temperature_candidates gets, per
-    temperature, a function that builds every solvent's row there."""
-    import numpy as np
+class _DirectionGrid:
+    """One polymer to dissolve against the polymers that must stay, for every solvent at every temperature.
 
-    absolute = ranking_mode == "absolute_solubility"
-    solvents = sorted(get_available_solvents())
-    if candidate_solvents is not None:
-        # An absolute screen matches a solvent by its published name, and a few of those do not resolve back to it.
-        solvents = [
-            solvent for solvent in solvents
-            if (resolve_solvent(canonical_solvent_name(solvent)) if absolute else solvent) in candidate_solvents
+    The temperatures are stored grid nodes. The comparison is done in arrays (a row per solvent, a column per
+    temperature); the published row of a solvent is built only when it is asked for.
+    """
+
+    def __init__(
+        self,
+        target: str,
+        retained: list[str],
+        temperatures: list[float],
+        require_atmospheric: Optional[bool],
+        ranking_mode: str = "target_dissolution",
+        solubility_threshold_pct: float = 5.0,
+        max_retained_pct: Optional[float] = None,
+        candidate_solvents: Optional[set[str]] = None,
+    ) -> None:
+        import numpy as np
+
+        self.temperatures = temperatures
+        self.ranking_mode = ranking_mode
+        self.solubility_threshold_pct = solubility_threshold_pct
+        self.max_retained_pct = max_retained_pct
+        self.absolute = absolute = ranking_mode == "absolute_solubility"
+        self.others = [] if absolute else retained
+        solvents = sorted(get_available_solvents())
+        if candidate_solvents is not None:
+            # An absolute screen matches a solvent by its published name, and a few of those do not resolve back to it.
+            solvents = [
+                solvent for solvent in solvents
+                if (resolve_solvent(canonical_solvent_name(solvent)) if absolute else solvent) in candidate_solvents
+            ]
+        self.solvents = solvents
+        self.target_values = target_values = _solubility_values(target, solvents, temperatures)
+        self.off_target_values = [_solubility_values(polymer, solvents, temperatures) for polymer in self.others]
+
+        stored = target_values > 0  # False for NaN: no usable value there
+        for values in self.off_target_values:
+            stored = stored & ~np.isnan(values)
+        self.screened_conditions = int(stored.sum())
+        boiling_points = np.array([[math.nan if (value := get_boiling_point(solvent)) is None else value]
+                                   for solvent in solvents]).reshape(-1, 1)
+        self.exclusions = _atmospheric_exclusion_counts()
+        allowed = stored
+        for reason, excluded in (
+            ("excluded_for_missing_boiling_point", np.isnan(boiling_points)),
+            ("excluded_for_boiling_point", np.array(temperatures) >= boiling_points),
+        ):
+            if _atmospheric_exclusion_applies(reason, require_atmospheric):
+                self.exclusions[reason] += int((stored & excluded).sum())
+                allowed = allowed & ~excluded
+        self.allowed = allowed
+
+        meets_limits = True  # without a retained limit the threshold is on the score itself, so the best score decides
+        if absolute:
+            self.scores = target_values
+        elif ranking_mode == "separation_gap":
+            self.scores = np.min([abs(target_values - values) for values in self.off_target_values], axis=0)
+        else:
+            highest = np.max(self.off_target_values, axis=0) if self.off_target_values else 0.0
+            self.scores = target_values - highest
+            if max_retained_pct is not None and self.off_target_values:
+                meets_limits = (target_values >= solubility_threshold_pct) & (highest <= max_retained_pct)
+        # A solvent's best temperature is one that meets the screen's rule if any does: under a retained limit
+        # the widest gap can be at a temperature where a retained polymer dissolves past it.
+        self.best_column = _first_best_column(allowed, meets_limits, self.scores, target_values).tolist()
+        self.best = {
+            index: self.row(index, self.best_column[index]) for index in np.flatnonzero(allowed.any(axis=1)).tolist()
+        }
+
+    def row(self, index: int, column: int) -> dict[str, Any]:
+        """The published row of one solvent at one temperature."""
+        solvent, temperature = self.solvents[index], self.temperatures[column]
+        target_value, score = float(self.target_values[index, column]), float(self.scores[index, column])
+        off_targets = {
+            polymer: float(values[index, column]) for polymer, values in zip(self.others, self.off_target_values)
+        }
+        absolute, max_retained_pct = self.absolute, self.max_retained_pct
+        by_gap = self.ranking_mode == "separation_gap"
+        boiling_point = get_boiling_point(solvent)
+        highest = max(off_targets.values(), default=0.0)
+        if by_gap:
+            limiting = min(off_targets, key=lambda polymer: (abs(target_value - off_targets[polymer]), polymer))
+        else:
+            limiting = max(off_targets, key=off_targets.get) if off_targets else None
+        candidate = {
+            "solvent": canonical_solvent_name(solvent),
+            "temperature_c": temperature,
+            "ranking_score": score,
+            "selectivity_pct": None if absolute else score,
+            "target_solubility_pct": target_value,
+            "max_off_target_solubility_pct": None if absolute else highest,
+            "limiting_off_target_polymer": limiting,
+            "off_target_solubilities_pct": off_targets,
+            "boiling_point_c": boiling_point,
+            "boiling_point_margin_c": None if boiling_point is None else boiling_point - temperature,
+            "atmospheric_feasible": None if boiling_point is None else temperature < boiling_point,
+            "meets_selectivity_threshold": None if absolute else score >= 5.0,
+            "meets_solubility_threshold": target_value >= self.solubility_threshold_pct,
+            "is_clipped": target_value >= 100.0,
+            "clip_limit_wt_percent": 100.0,
+            # Whether every retained polymer stays at or below the intact limit (the requested one, else the
+            # engine's 1 wt%); with max_retained_pct it is the qualifying test together with the target level.
+            "retained_intact": (
+                None if not off_targets
+                else highest <= (_INTACT_LIMIT_PCT if max_retained_pct is None else max_retained_pct)
+            ),
+            **get_solvent_hazard_framing(solvent),
+        }
+        if max_retained_pct is not None and self.ranking_mode == "target_dissolution" and off_targets:
+            candidate["meets_intact_limits"] = candidate["meets_solubility_threshold"] and candidate["retained_intact"]
+        if by_gap:
+            deltas = [target_value - value for value in off_targets.values()]
+            candidate.update({
+                "minimum_target_off_target_gap_pct": score,
+                "signed_target_minus_limiting_off_target_pct": target_value - off_targets[limiting],
+                "closest_off_target_solubility_pct": off_targets[limiting],
+                "target_solubility_direction": (
+                    "target_lower_than_all_off_targets" if all(delta < 0 for delta in deltas)
+                    else "target_higher_than_all_off_targets" if all(delta > 0 for delta in deltas)
+                    else "mixed"
+                ),
+            })
+        if not absolute and solvent.casefold() != candidate["solvent"].casefold():
+            candidate["source_solvent"] = solvent
+        return candidate
+
+    def best_rows(self) -> list[dict[str, Any]]:
+        """Each allowed solvent at its best temperature."""
+        return list(self.best.values())
+
+    def rows_at(self, column: int) -> list[dict[str, Any]]:
+        """Every allowed solvent's row at one temperature; a solvent whose best temperature it is keeps its best row."""
+        return [
+            self.best[index] if self.best_column[index] == column else self.row(index, column)
+            for index in self.allowed[:, column].nonzero()[0].tolist()
         ]
-    target_values = _solubility_values(target, solvents, temperatures)
-    others = [] if absolute else retained
-    off_target_values = [_solubility_values(polymer, solvents, temperatures) for polymer in others]
 
-    stored = target_values > 0  # False for NaN: no usable value there
-    for values in off_target_values:
-        stored = stored & ~np.isnan(values)
-    boiling_points = np.array([[math.nan if (value := get_boiling_point(solvent)) is None else value]
-                               for solvent in solvents]).reshape(-1, 1)
-    atmospheric_exclusions = _atmospheric_exclusion_counts()
-    allowed = stored
-    for reason, excluded in (
-        ("excluded_for_missing_boiling_point", np.isnan(boiling_points)),
-        ("excluded_for_boiling_point", np.array(temperatures) >= boiling_points),
-    ):
-        if _atmospheric_exclusion_applies(reason, require_atmospheric):
-            atmospheric_exclusions[reason] += int((stored & excluded).sum())
-            allowed = allowed & ~excluded
-
-    qualifying = target_values >= solubility_threshold_pct
-    meets_limits = True  # without a retained limit the threshold is on the score itself, so the best score decides
-    if absolute:
-        scores = target_values
-    elif ranking_mode == "separation_gap":
-        scores = np.min([abs(target_values - values) for values in off_target_values], axis=0)
-    else:
-        highest = np.max(off_target_values, axis=0) if off_target_values else 0.0
-        scores = target_values - highest
-        if max_retained_pct is not None and off_target_values:
-            meets_limits = qualifying & (highest <= max_retained_pct)
-
-    def candidate(row: int, column: int) -> dict[str, Any]:
-        return _screen_candidate(
-            solvents[row], temperatures[column], float(target_values[row, column]),
-            {polymer: float(values[row, column]) for polymer, values in zip(others, off_target_values)},
-            float(scores[row, column]), ranking_mode, solubility_threshold_pct, max_retained_pct,
+    def counts_by_temperature(self) -> tuple[list[int], list[int]]:
+        """How many allowed solvents reach the threshold at each temperature, and how many the 100 wt% ceiling."""
+        return tuple(
+            (self.allowed & (self.target_values >= level)).sum(axis=0).tolist()
+            for level in (self.solubility_threshold_pct, 100.0)
         )
-
-    # A solvent's best temperature is one that meets the screen's rule if any does: under a retained limit
-    # the widest gap can be at a temperature where a retained polymer dissolves past it.
-    best_column = _first_best_column(allowed, meets_limits, scores, target_values).tolist()
-    best = {row: candidate(row, best_column[row]) for row in np.flatnonzero(allowed.any(axis=1)).tolist()}
-    if common_temperature_counts is not None:
-        for name, counted in (("clipped", allowed & (target_values >= 100.0)), ("qualifying", allowed & qualifying)):
-            for temperature, count in zip(temperatures, counted.sum(axis=0).tolist()):
-                common_temperature_counts[temperature][name] += count
-    if common_temperature_candidates is not None:
-        def candidates_at(column: int) -> list[dict]:
-            return [best[row] if best_column[row] == column else candidate(row, column)
-                    for row in np.flatnonzero(allowed[:, column]).tolist()]
-
-        for column, temperature in enumerate(temperatures):
-            common_temperature_candidates[temperature] = partial(candidates_at, column)
-    ranked, ranked_all = _rank_screen_candidates(
-        list(best.values()), limit, ranking_mode, default_shortlist=default_shortlist,
-    )
-    return ranked, int(stored.sum()), atmospheric_exclusions, ranked_all
 
 
 def _meets_screen(item: dict) -> bool:
@@ -2242,7 +2234,458 @@ def _rank_screen_candidates(
     return ranked, ranked_all
 
 
+class _ScreenKind(NamedTuple):
+    """How the answer names and measures one kind of screen."""
+
+    analysis_type: str
+    screen_mode: str
+    ranking_metric: str
+    selectivity_definition: Optional[str] = None
+    selectivity_unit: Optional[str] = None
+    selectivity_is_absolute: Optional[bool] = None
+    selectivity_threshold_pct: Optional[float] = None
+    strong_overlap_ratio_threshold: Optional[float] = None
+    strong_overlap_definition: Optional[str] = None
+
+
+_ABSOLUTE = _ScreenKind(
+    analysis_type="polymer_dissolution_screen", screen_mode="absolute_dissolution",
+    ranking_metric="target_solubility_pct",
+)
+_SELECTIVITY = _ScreenKind(
+    analysis_type="polymer_separation_screen", screen_mode="selectivity", ranking_metric="selectivity_pct",
+    selectivity_definition="dissolved_polymer_solubility_pct - retained_polymer_solubility_pct",
+    selectivity_unit="percentage_points", selectivity_is_absolute=False, selectivity_threshold_pct=5.0,
+    strong_overlap_ratio_threshold=_STRONG_OVERLAP_RATIO,
+    strong_overlap_definition="max_off_target_solubility_pct / target_solubility_pct at least threshold",
+)
+_GAP = _ScreenKind(
+    analysis_type="polymer_separation_screen", screen_mode="separation_gap",
+    ranking_metric="minimum_absolute_target_off_target_gap_pct",
+    selectivity_definition="minimum absolute target/off-target modeled solution-concentration difference",
+    selectivity_unit="percentage_points", selectivity_is_absolute=True, selectivity_threshold_pct=5.0,
+)
+
+
+class _ScreenRequest(NamedTuple):
+    """What a screen was asked, checked and with its defaults filled in."""
+
+    names: list[str]
+    targets: list[str]
+    ranking_mode: str
+    composition: Optional[dict[str, float]]
+    temperature_min_c: float
+    temperature_max_c: float
+    bounds_supplied: tuple[bool, bool]
+    strict_maximum: bool
+    temperature_step_c: float
+    temperatures: list[float]
+    require_atmospheric: Optional[bool]
+    solvents: Optional[list[str]]
+    solubility_threshold: float
+    max_retained_pct: Optional[float]
+    qualifying_count: Optional[int]
+    shortlist_requested: Optional[int]
+
+    @property
+    def kind(self) -> _ScreenKind:
+        """One polymer has no gap to another, so it is screened on its own solubility whatever ranks it."""
+        if len(self.names) == 1 or self.ranking_mode == "absolute_solubility":
+            return _ABSOLUTE
+        return _GAP if self.ranking_mode == "separation_gap" else _SELECTIVITY
+
+    @property
+    def retained_limit(self) -> Optional[float]:
+        """max_retained_pct where it decides which solvents qualify."""
+        return self.max_retained_pct if self.kind is _SELECTIVITY else None
+
+    @property
+    def shortlist_limit(self) -> int:
+        if self.shortlist_requested is not None:
+            return self.shortlist_requested
+        return 5 if len(self.names) == 1 else 3
+
+    @property
+    def qualifying_field(self) -> str:
+        """The field of a row that says whether it qualifies."""
+        if self.kind is _ABSOLUTE:
+            return "meets_solubility_threshold"
+        return "meets_selectivity_threshold" if self.retained_limit is None else "meets_intact_limits"
+
+
+def _screen_targets(target_polymers: object, names: list[str]) -> list[str]:
+    """The feed polymers to dissolve: the ones named, a family standing for its members, or all of them."""
+    if target_polymers is None:
+        return list(names)
+    if not isinstance(target_polymers, (list, tuple)):
+        raise _InputError("invalid_target_polymers", "target_polymers must be a list.")
+    targets: dict[str, None] = {}
+    for label in _unique_names(target_polymers):
+        members = expand_polymer_identity(label)
+        if not members or any(member not in names for member in members):
+            raise _InputError(
+                "target_not_in_feed", "Every target must be in feed_polymers.", unknown_target_polymers=[label],
+            )
+        targets.update(dict.fromkeys(members))
+    if not targets:
+        raise _InputError("missing_target_polymers", "target_polymers cannot be empty.")
+    return list(targets)
+
+
+def _screen_solvents(solvents: object) -> Optional[list[str]]:
+    """The solvents the screen is limited to; None screens the whole catalog."""
+    if solvents is None:
+        return None
+    if not isinstance(solvents, (list, tuple)) or not solvents:
+        raise _InputError("invalid_solvents", "solvents must contain at least one name when supplied.")
+    resolved, unsupported = _grid_solvents(_unique_names(solvents))
+    if unsupported:
+        raise _unknown_solvents(unsupported)
+    _require_solvents_in_scope(resolved)
+    return resolved
+
+
+def _qualifying_count(value: object, names: list[str]) -> Optional[int]:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value))
+        or float(value) < 1 or not float(value).is_integer()
+    ):
+        raise _InputError(
+            "invalid_qualifying_solvent_count", "minimum_qualifying_solvent_count must be a positive integer.",
+        )
+    if len(names) > 1:
+        raise _InputError(
+            "threshold_count_requires_single_polymer",
+            "A common-temperature solvent count requires exactly one feed polymer.",
+        )
+    return int(value)
+
+
+def read_screen_request(
+    feed_polymers: list[str],
+    temperature_min_c: Optional[float] = None,
+    temperature_max_c: Optional[float] = None,
+    target_polymers: Optional[list[str]] = None,
+    solvents: Optional[list[str]] = None,
+    ranking_mode: str = "target_dissolution",
+    strict_maximum: bool = False,
+    temperature_step_c: float = 5.0,
+    require_atmospheric: Optional[bool] = None,
+    feed_mass_fractions: Optional[dict[str, float]] = None,
+    top_k: Optional[int] = None,
+    min_solubility_pct: float = 5.0,
+    minimum_qualifying_solvent_count: Optional[int] = None,
+    max_retained_pct: Optional[float] = None,
+) -> _ScreenRequest:
+    """Check the arguments of screen_polymer_separation; raises _InputError for the first one it refuses."""
+    if not isinstance(feed_polymers, (list, tuple)) or not (requested := _unique_names(feed_polymers)):
+        raise _InputError("invalid_feed_polymers", "feed_polymers must contain at least one name.")
+    names, unsupported = _grid_polymers(requested)
+    if unsupported:
+        raise _InputError(
+            "unknown_polymer", "Unsupported feed polymer(s): " + ", ".join(unsupported),
+            unsupported_polymers=unsupported, available_polymers=sorted(get_available_polymers()),
+        )
+    if ranking_mode not in {"target_dissolution", "separation_gap", "absolute_solubility"}:
+        raise _InputError(
+            "invalid_ranking_mode",
+            "ranking_mode must be target_dissolution, separation_gap, or absolute_solubility.",
+        )
+    if ranking_mode == "separation_gap" and len(names) < 2:
+        raise _InputError(
+            "separation_gap_requires_multiple_polymers", "separation_gap requires at least two feed polymers.",
+        )
+    composition = normalize_feed_composition(feed_mass_fractions, names)
+    start = FITTED_TEMP_MIN_C if temperature_min_c is None else float(temperature_min_c)
+    end = FITTED_TEMP_MAX_C if temperature_max_c is None else float(temperature_max_c)
+    try:
+        step = float(temperature_step_c)
+    except (TypeError, ValueError):
+        step = 0.0
+    if not all(math.isfinite(value) for value in (start, end, step)) or step <= 0 or end < start:
+        raise _InputError("invalid_temperature_range", "Invalid finite temperature range or step.")
+    targets = _screen_targets(target_polymers, names)
+    constrained_solvents = _screen_solvents(solvents)
+    retained_limit = _retained_limit(max_retained_pct)
+    temperatures = _temperature_grid(start, end, step, bool(strict_maximum))
+    if not temperatures:
+        raise _InputError("empty_temperature_grid", "No temperatures remain after applying bounds.")
+    try:
+        solubility_threshold = max(0.0, float(min_solubility_pct))
+    except (TypeError, ValueError):
+        solubility_threshold = math.nan
+    if not math.isfinite(solubility_threshold):
+        raise _InputError("invalid_solubility_threshold", "min_solubility_pct must be finite.")
+    qualifying_count = _qualifying_count(minimum_qualifying_solvent_count, names)
+    return _ScreenRequest(
+        names=names, targets=targets,
+        # Counting the solvents that reach a level is a question about solubility alone, whatever ranks the others.
+        ranking_mode=ranking_mode if qualifying_count is None else "absolute_solubility",
+        composition=composition,
+        temperature_min_c=start, temperature_max_c=end,
+        bounds_supplied=(temperature_min_c is not None, temperature_max_c is not None),
+        strict_maximum=bool(strict_maximum), temperature_step_c=step, temperatures=temperatures,
+        require_atmospheric=require_atmospheric, solvents=constrained_solvents,
+        solubility_threshold=solubility_threshold, max_retained_pct=retained_limit,
+        qualifying_count=qualifying_count, shortlist_requested=None if top_k is None else _top_k(top_k),
+    )
+
+
+class _TargetScreen(NamedTuple):
+    """The screen of one polymer to dissolve."""
+
+    target: str
+    retained: list[str]
+    shortlist: list[dict[str, Any]]
+    every_solvent: list[dict[str, Any]]
+    screened_conditions: int
+    exclusions: dict[str, int]
+    common_temperature: dict[str, Any]
+
+    @property
+    def best(self) -> Optional[dict[str, Any]]:
+        return self.shortlist[0] if self.shortlist else None
+
+
+def _common_temperature_shortlist(
+    grid: _DirectionGrid, request: _ScreenRequest,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """The solvents that qualify at the lowest temperature where enough of them do, ranked, with the counts at every
+    temperature."""
+    qualifying, clipped = grid.counts_by_temperature()
+    column = next((column for column, count in enumerate(qualifying) if count >= request.qualifying_count), None)
+    shortlist, population = [], []
+    if column is not None:
+        population = [row for row in grid.rows_at(column) if row["meets_solubility_threshold"]]
+        shortlist, population = _rank_screen_candidates(
+            population,
+            min(len(population), 50) if request.shortlist_requested is None else request.shortlist_requested,
+            request.ranking_mode, default_shortlist=request.shortlist_requested is None,
+        )
+    return shortlist, population, {
+        "minimum_qualifying_solvent_count": request.qualifying_count,
+        "common_temperature_threshold_counts": {
+            f"{temperature:g}": count for temperature, count in zip(request.temperatures, qualifying)
+        },
+        "common_temperature_clipped_counts": {
+            f"{temperature:g}": count for temperature, count in zip(request.temperatures, clipped) if count
+        },
+        "common_temperature_extrapolated_threshold_counts": {},  # only stored grid nodes are screened
+        "threshold_count_candidate_scope": "all_eligible_candidates_before_top_k_at_each_temperature",
+        "threshold_count_excludes_clipped": False,
+        "threshold_count_excludes_extrapolated": True,
+        "ranked_candidate_population": (
+            "none_meet_common_temperature_threshold" if column is None
+            else "qualifying_stored_grid_candidates_at_lowest_common_temperature"
+        ),
+        "ranked_candidate_temperature_c": None if column is None else request.temperatures[column],
+        "ranked_candidate_population_count": None if column is None else len(population),
+        "ranked_candidate_population_complete": None if column is None else len(shortlist) == len(population),
+        "lowest_common_temperature_meeting_threshold_c": None if column is None else request.temperatures[column],
+        "qualifying_solvent_count_at_lowest_common_temperature": None if column is None else qualifying[column],
+    }
+
+
+def screen_target(request: _ScreenRequest, target: str) -> _TargetScreen:
+    """Rank the solvents that dissolve one of the request's targets."""
+    from .safety import attach_lower_hazard_disclosure
+
+    absolute = request.ranking_mode == "absolute_solubility"
+    retained = [] if absolute else [polymer for polymer in request.names if polymer != target]
+    grid = _DirectionGrid(
+        target, retained, request.temperatures, request.require_atmospheric, request.ranking_mode,
+        request.solubility_threshold, request.retained_limit,
+        None if request.solvents is None else set(request.solvents),
+    )
+    shortlist, every_solvent = _rank_screen_candidates(
+        grid.best_rows(), request.shortlist_limit, request.ranking_mode,
+        default_shortlist=request.shortlist_requested is None,
+    )
+    common_temperature: dict[str, Any] = {}
+    if request.qualifying_count is not None:
+        shortlist, every_solvent, common_temperature = _common_temperature_shortlist(grid, request)
+    for candidate in shortlist:
+        candidate["dissolved_polymer"] = target
+        candidate["retained_polymers"] = retained
+    if shortlist:
+        value_key = (
+            "target_solubility_pct" if absolute
+            else "minimum_target_off_target_gap_pct" if request.ranking_mode == "separation_gap"
+            else "selectivity_pct"
+        )
+        attach_lower_hazard_disclosure(
+            shortlist[0], every_solvent, top_k=request.shortlist_limit,
+            decision_metric=value_key, decision_value_key=value_key,
+            decision_unit="wt_pct_solution_concentration" if absolute else "percentage_points",
+        )
+    return _TargetScreen(
+        target, retained, shortlist, every_solvent, grid.screened_conditions, grid.exclusions, common_temperature,
+    )
+
+
+def _target_recommendation(request: _ScreenRequest, screen: _TargetScreen) -> Optional[dict[str, Any]]:
+    """The best solvent for one target, and whether it is predicted to work."""
+    best = screen.best
+    if best is None:
+        return None
+    viable = bool(best[request.qualifying_field])
+    return {
+        "predicted_viable": viable,
+        "strong_off_target_overlap": bool(
+            request.kind is _SELECTIVITY and viable and best["target_solubility_pct"] > 0
+            and best["max_off_target_solubility_pct"] / best["target_solubility_pct"] >= _STRONG_OVERLAP_RATIO
+        ),
+        **{key: best.get(key) for key in (
+            "solvent", "temperature_c", "target_solubility_pct",
+            "max_off_target_solubility_pct", "limiting_off_target_polymer",
+            "selectivity_pct", "minimum_target_off_target_gap_pct",
+            "signed_target_minus_limiting_off_target_pct",
+            "closest_off_target_solubility_pct", "target_solubility_direction",
+            "meets_solubility_threshold",
+            "boiling_point_margin_c",
+            "ghs_signal_word", "typed_safety_evidence",
+            "lower_hazard_search_scope", "lower_hazard_alternative_count",
+            "lower_hazard_alternatives",
+            "lower_hazard_alternatives_truncated", "ghs_danger_unavoidable",
+        )},
+    }
+
+
+def _screened_direction(request: _ScreenRequest, screen: _TargetScreen) -> dict[str, Any]:
+    """One target's part of the answer."""
+    field = request.qualifying_field
+    viable = bool(screen.best and screen.best[field])
+    qualifying = [row for row in screen.every_solvent if row[field]]
+    gap_directions = {}
+    if request.kind is _GAP:
+        # This screen ranks the gap whatever its sign, so its total mixes solvents that dissolve the target more than
+        # the others with solvents that dissolve another polymer more; read alone it is taken for the first kind.
+        count = Counter(row["target_solubility_direction"] for row in qualifying)
+        gap_directions = {"qualifying_by_gap_direction": {
+            "target_more_soluble_than_all_others": count["target_higher_than_all_off_targets"],
+            "target_less_soluble_than_all_others": count["target_lower_than_all_off_targets"],
+            "mixed": count["mixed"],
+        }}
+    return {
+        "dissolved_polymer": screen.target,
+        "retained_polymers": screen.retained,
+        "predicted_viable": viable,
+        "qualifying_total": len(qualifying),
+        **gap_directions,
+        "shortlist_size": len(screen.shortlist),
+        "best_candidate": screen.best,
+        "failure_reason": None if viable else {
+            "meets_solubility_threshold": "no_candidate_met_solubility_threshold",
+            "meets_intact_limits": "no_candidate_met_intact_limits",
+            "meets_selectivity_threshold": "no_candidate_met_selectivity_threshold",
+        }[field],
+    }
+
+
+def _screen_warnings(
+    request: _ScreenRequest, directions: list[dict[str, Any]], rows: list[dict[str, Any]],
+) -> list[str]:
+    warnings = []
+    if request.qualifying_count is not None:
+        warnings.append(
+            "Common-temperature threshold counts use all eligible candidates "
+            "at each shared grid setpoint and include saturated 100 wt% values. "
+            "The shortlist contains only qualifying "
+            "stored-grid candidates at the reported shared temperature.",
+        )
+    elif request.kind is _ABSOLUTE:
+        warnings.append(
+            "Each solvent is reported at its own best modeled temperature; this is not a common-temperature ranking.",
+        )
+    for direction in directions if request.kind is _GAP else ():
+        target, counts = direction["dissolved_polymer"], direction["qualifying_by_gap_direction"]
+        others = counts["target_less_soluble_than_all_others"] + counts["mixed"]
+        if others:
+            warnings.append(
+                f"separation_gap counts a gap in either direction: of the {direction['qualifying_total']} qualifying "
+                f"solvents for {target}, {counts['target_more_soluble_than_all_others']} dissolve "
+                f"{target} more than every other polymer and {others} do not. To dissolve {target} away "
+                "from the others, rank with target_dissolution (its selectivity is signed).")
+    warnings.append("Predicted solubility is modeled wt% solution concentration, not feed recovery.")
+    if request.kind is not _ABSOLUTE:
+        warnings.append("A low off-target prediction does not prove complete retention or residue purity.")
+    warnings += [
+        "Normal-boiling-point margin addresses phase-state operability only.",
+        "Candidates are model-screened and require experimental validation.",
+    ]
+    if request.kind is _GAP:
+        warnings += [
+            "Separation gap is the minimum absolute target/off-target modeled-solubility difference; read its direction separately.",
+            "A separation gap does not by itself establish which phase to recover, a precipitation cut, or feed recovery.",
+        ]
+    elif request.kind is _SELECTIVITY:
+        warnings.append("Selectivity is a signed percentage-point difference, not a percent or absolute value.")
+    if any(row["is_clipped"] for row in rows):
+        warnings.append(
+            "A 100 wt% value marks the stored saturation ceiling; tied values "
+            "are not ordered beyond that ceiling."
+        )
+    if not request.require_atmospheric and any(row["atmospheric_feasible"] is False for row in rows):
+        warnings.append(
+            "Candidates at or above their normal boiling point remain in this thermodynamic "
+            "ranking but are not atmospheric liquid-phase conditions."
+        )
+    if not request.require_atmospheric and any(row["atmospheric_feasible"] is None for row in rows):
+        warnings.append(
+            "Candidates without a recorded normal boiling point remain in this "
+            "thermodynamic ranking; their atmospheric feasibility is unknown."
+        )
+    return warnings
+
+
+def _screen_table(request: _ScreenRequest, rows: list[dict[str, Any]]) -> str:
+    if request.ranking_mode == "separation_gap":
+        column = "Gap, target minus closest other"
+        values = [f"{row['signed_target_minus_limiting_off_target_pct']:+.6g}" for row in rows]
+    elif request.ranking_mode == "absolute_solubility":
+        column = f"Meets {request.solubility_threshold:g} wt%"
+        values = ["yes" if row["meets_solubility_threshold"] else "no" for row in rows]
+    else:
+        column = "Selectivity"
+        values = [f"{row['selectivity_pct']:.6g}" for row in rows]
+    return _table(("Rank", "Target", "Solvent", "T (C)", "Target wt%", column), [
+        (
+            row["overall_rank"], row["dissolved_polymer"], row["solvent"],
+            row["temperature_c"], f"{row['target_solubility_pct']:.6g}", value,
+        )
+        for row, value in zip(rows, values)
+    ])
+
+
+def _screen_temperature_basis(request: _ScreenRequest) -> str:
+    """Which temperature each row stands at. With no temperature in the question every solvent is at its own best grid
+    point, so a question placed nowhere can come back as a 140 °C recipe; the answer must say so."""
+    if len(request.temperatures) == 1:
+        return f"stated: {request.temperature_min_c:g} °C"
+    return (
+        ("range" if any(request.bounds_supplied) else "not stated")
+        + f": each solvent at its own best grid temperature between {min(request.temperatures):g} and "
+        f"{max(request.temperatures):g} °C"
+    )
+
+
+def _qualifying_rule(request: _ScreenRequest) -> str:
+    if request.kind is _ABSOLUTE:
+        return f"target >= {request.solubility_threshold:g} wt%"
+    if request.kind is _GAP:
+        return "minimum gap >= 5 points in either direction (see qualifying_by_gap_direction_by_target)"
+    if request.max_retained_pct is None:
+        return "selectivity >= 5 points (retained polymers may still dissolve; see retained_intact_total_by_target)"
+    return (
+        f"target >= {request.solubility_threshold:g} wt% and every retained polymer <= "
+        f"{request.max_retained_pct:g} wt%"
+    )
+
+
 @_with_solvent_scope
+@_answers_refusals
 def screen_polymer_separation(
     feed_polymers: list[str],
     temperature_min_c: Optional[float] = None,
@@ -2295,553 +2738,99 @@ def screen_polymer_separation(
     boiling-point data but excludes conditions at or above a recorded boiling
     point; ``True`` excludes both causes; ``False`` excludes neither.
     """
-    tool = "screen_polymer_separation"
-    if not isinstance(feed_polymers, (list, tuple)) or not (requested := _unique_names(feed_polymers)):
-        return tool_error(tool, "feed_polymers must contain at least one name.", error_code="invalid_feed_polymers")
-    names, unsupported = _grid_polymers(requested)
-    if unsupported:
-        return tool_error(
-            tool,
-            "Unsupported feed polymer(s): " + ", ".join(unsupported),
-            error_code="unknown_polymer",
-            unsupported_polymers=unsupported,
-            available_polymers=sorted(get_available_polymers()),
-        )
-    if ranking_mode not in {
-        "target_dissolution", "separation_gap", "absolute_solubility",
-    }:
-        return tool_error(
-            tool,
-            "ranking_mode must be target_dissolution, separation_gap, or absolute_solubility.",
-            error_code="invalid_ranking_mode",
-        )
-    if ranking_mode == "separation_gap" and len(names) < 2:
-        return tool_error(
-            tool,
-            "separation_gap requires at least two feed polymers.",
-            error_code="separation_gap_requires_multiple_polymers",
-        )
-    try:
-        composition = normalize_feed_composition(feed_mass_fractions, names)
-    except _InputError as error:
-        return tool_error(
-            tool, str(error), error_code=error.code, **error.detail,
-        )
-    except (TypeError, ValueError) as error:
-        return tool_error(tool, str(error), error_code="invalid_feed_composition")
-    start = FITTED_TEMP_MIN_C if temperature_min_c is None else float(temperature_min_c)
-    end = FITTED_TEMP_MAX_C if temperature_max_c is None else float(temperature_max_c)
-    try:
-        step = float(temperature_step_c)
-    except (TypeError, ValueError):
-        step = 0.0
-    if not all(math.isfinite(value) for value in (start, end, step)) or step <= 0 or end < start:
-        return tool_error(tool, "Invalid finite temperature range or step.", error_code="invalid_temperature_range")
-    if target_polymers is None:
-        targets = list(names)
-    elif not isinstance(target_polymers, (list, tuple)):
-        return tool_error(tool, "target_polymers must be a list.", error_code="invalid_target_polymers")
-    else:
-        targets = []
-        for target in _unique_names(target_polymers):
-            members = expand_polymer_identity(target)
-            if not members or any(member not in names for member in members):
-                return tool_error(
-                    tool,
-                    "Every target must be in feed_polymers.",
-                    error_code="target_not_in_feed",
-                    unknown_target_polymers=[target],
-                )
-            for member in members:
-                if member not in targets:
-                    targets.append(member)
-        if not targets:
-            return tool_error(tool, "target_polymers cannot be empty.", error_code="missing_target_polymers")
-    constrained_solvents: Optional[list[str]] = None
-    if solvents is not None:
-        if not isinstance(solvents, (list, tuple)) or not solvents:
-            return tool_error(
-                tool, "solvents must contain at least one name when supplied.",
-                error_code="invalid_solvents",
-            )
-        constrained_solvents, unsupported_solvents = _grid_solvents(_unique_names(solvents))
-        if unsupported_solvents:
-            return _solvent_resolution_errors(tool, unsupported_solvents)
-        scoped = _refuse_solvents_out_of_scope(tool, constrained_solvents)
-        if scoped is not None:
-            return scoped
-    try:
-        max_retained_pct = _retained_limit(max_retained_pct)
-    except _InputError as error:
-        return tool_error(tool, str(error), error_code=error.code)
-    temperatures = _temperature_grid(start, end, step, bool(strict_maximum))
-    if not temperatures:
-        return tool_error(tool, "No temperatures remain after applying bounds.", error_code="empty_temperature_grid")
-    catalog_provenance = _screen_catalog_provenance(names, max(temperatures))
-    atmospheric_filter_policy = _atmospheric_filter_policy_name(
-        require_atmospheric,
+    request = read_screen_request(
+        feed_polymers, temperature_min_c, temperature_max_c, target_polymers, solvents, ranking_mode, strict_maximum,
+        temperature_step_c, require_atmospheric, feed_mass_fractions, top_k, min_solubility_pct,
+        minimum_qualifying_solvent_count, max_retained_pct,
     )
-    single = len(names) == 1
-    try:
-        solubility_threshold = max(0.0, float(min_solubility_pct))
-    except (TypeError, ValueError):
-        solubility_threshold = math.nan
-    if not math.isfinite(solubility_threshold):
-        return tool_error(
-            tool,
-            "min_solubility_pct must be finite.",
-            error_code="invalid_solubility_threshold",
-        )
-    qualifying_count: Optional[int] = None
-    if minimum_qualifying_solvent_count is not None:
-        if (
-            isinstance(minimum_qualifying_solvent_count, bool)
-            or not isinstance(minimum_qualifying_solvent_count, (int, float))
-            or not math.isfinite(float(minimum_qualifying_solvent_count))
-            or float(minimum_qualifying_solvent_count) < 1
-            or not float(minimum_qualifying_solvent_count).is_integer()
-        ):
-            return tool_error(
-                tool,
-                "minimum_qualifying_solvent_count must be a positive integer.",
-                error_code="invalid_qualifying_solvent_count",
-            )
-        if not single:
-            return tool_error(
-                tool,
-                "A common-temperature solvent count requires exactly one feed polymer.",
-                error_code="threshold_count_requires_single_polymer",
-            )
-        qualifying_count = int(minimum_qualifying_solvent_count)
-        # A same-setpoint solvent-count question is an absolute dissolution
-        # screen even when the caller leaves the historical default in place.
-        # Normalize the mode before candidates are evaluated so that no
-        # target/off-target field can accidentally stand in for the requested
-        # solubility threshold.
-        ranking_mode = "absolute_solubility"
-    extra: dict[str, Any] = {}
-    if top_k is not None:
-        candidate_limit = _top_k(top_k)
-        extra["shortlist_requested"] = candidate_limit
-    else:
-        candidate_limit = 5 if single else 3
-    directions, combined, recommendations = [], [], {}
-    qualifying_totals: dict[str, int] = {}
-    intact_totals: dict[str, int] = {}
-    gap_warnings: list[str] = []
-    gap_direction_totals: dict[str, dict[str, int]] = {}
-    screened_conditions = 0
-    atmospheric_exclusions = _atmospheric_exclusion_counts()
-    common_temperature_counts = (
-        {
-            temperature: {"qualifying": 0, "clipped": 0}
-            for temperature in temperatures
-        }
-        if qualifying_count is not None else None
-    )
-    common_temperature_candidates = {} if qualifying_count is not None else None
-    first_qualifying: Optional[tuple[float, int]] = None
-    ranked_candidate_population: Optional[str] = None
-    ranked_candidate_temperature: Optional[float] = None
-    ranked_candidate_population_count: Optional[int] = None
-    ranked_candidate_population_complete: Optional[bool] = None
-    for target in targets:
-        retained = (
-            [] if ranking_mode == "absolute_solubility"
-            else [polymer for polymer in names if polymer != target]
-        )
-        candidates, screened, exclusions, complete_candidates = _screen_direction(
-            target, retained, temperatures, require_atmospheric, candidate_limit,
-            None if constrained_solvents is None else set(constrained_solvents),
-            ranking_mode,
-            solubility_threshold,
-            common_temperature_counts,
-            common_temperature_candidates,
-            max_retained_pct if not single and ranking_mode == "target_dissolution" else None,
-            default_shortlist=top_k is None,
-        )
-        if (
-            common_temperature_counts is not None
-            and common_temperature_candidates is not None
-        ):
-            first_qualifying = next((
-                (temperature, counts["qualifying"])
-                for temperature, counts in common_temperature_counts.items()
-                if counts["qualifying"] >= qualifying_count
-            ), None)
-            if first_qualifying is None:
-                candidates, complete_candidates = [], []
-                ranked_candidate_population = (
-                    "none_meet_common_temperature_threshold"
-                )
-            else:
-                ranked_candidate_temperature = first_qualifying[0]
-                shared_population = [
-                    candidate
-                    for candidate in common_temperature_candidates[ranked_candidate_temperature]()
-                    if candidate["meets_solubility_threshold"]
-                ]
-                shared_limit = (
-                    candidate_limit if top_k is not None
-                    else min(len(shared_population), 50)
-                )
-                candidates, complete_candidates = _rank_screen_candidates(
-                    shared_population, shared_limit, ranking_mode, default_shortlist=top_k is None,
-                )
-                ranked_candidate_population = (
-                    "qualifying_stored_grid_candidates_at_lowest_common_temperature"
-                )
-                ranked_candidate_population_count = len(shared_population)
-                ranked_candidate_population_complete = (
-                    len(candidates) == len(shared_population)
-                )
-        screened_conditions += screened
-        for reason, count in exclusions.items():
-            atmospheric_exclusions[reason] += count
-        for candidate in candidates:
-            candidate["dissolved_polymer"] = target
-            candidate["retained_polymers"] = retained
-            combined.append(candidate)
-        best = candidates[0] if candidates else None
-        if best:
-            from .safety import attach_lower_hazard_disclosure
+    kind = request.kind
+    screens = [screen_target(request, target) for target in request.targets]
+    recommendations = {screen.target: _target_recommendation(request, screen) for screen in screens}
+    directions = [_screened_direction(request, screen) for screen in screens]
+    exclusions = _atmospheric_exclusion_counts()
+    for screen in screens:
+        for reason, count in screen.exclusions.items():
+            exclusions[reason] += count
 
-            decision_value_key = (
-                "target_solubility_pct"
-                if ranking_mode == "absolute_solubility"
-                else "minimum_target_off_target_gap_pct"
-                if ranking_mode == "separation_gap"
-                else "selectivity_pct"
-            )
-            attach_lower_hazard_disclosure(
-                best,
-                complete_candidates,
-                top_k=candidate_limit,
-                decision_metric=decision_value_key,
-                decision_value_key=decision_value_key,
-                decision_unit=(
-                    "wt_pct_solution_concentration"
-                    if ranking_mode == "absolute_solubility"
-                    else "percentage_points"
-                ),
-            )
-        threshold_field = (
-            "meets_solubility_threshold"
-            if single or ranking_mode == "absolute_solubility"
-            else "meets_intact_limits" if max_retained_pct is not None and ranking_mode == "target_dissolution"
-            else "meets_selectivity_threshold"
-        )
-        if not single and ranking_mode == "target_dissolution":
-            intact_totals[target] = sum(1 for item in complete_candidates
-                                        if item.get("meets_solubility_threshold") and item.get("retained_intact"))
-        predicted_viable = bool(best and best[threshold_field])
-        strong_overlap = bool(
-            ranking_mode == "target_dissolution"
-            and predicted_viable
-            and float(best["target_solubility_pct"]) > 0
-            and float(best["max_off_target_solubility_pct"])
-            / float(best["target_solubility_pct"]) >= _STRONG_OVERLAP_RATIO
-        )
-        recommendations[target] = ({
-            "predicted_viable": predicted_viable,
-            "strong_off_target_overlap": strong_overlap,
-            **{key: best.get(key) for key in (
-                "solvent", "temperature_c", "target_solubility_pct",
-                "max_off_target_solubility_pct", "limiting_off_target_polymer",
-                "selectivity_pct", "minimum_target_off_target_gap_pct",
-                "signed_target_minus_limiting_off_target_pct",
-                "closest_off_target_solubility_pct", "target_solubility_direction",
-                "meets_solubility_threshold",
-                "boiling_point_margin_c",
-                "ghs_signal_word", "typed_safety_evidence",
-                "lower_hazard_search_scope", "lower_hazard_alternative_count",
-                "lower_hazard_alternatives",
-                "lower_hazard_alternatives_truncated", "ghs_danger_unavoidable",
-            )},
-        } if best else None)
-        qualifying_totals[target] = sum(1 for item in complete_candidates if item.get(threshold_field))
-        # separation_gap ranks the gap whatever its sign, so its qualifying total mixes solvents that dissolve the
-        # target more than the others with solvents that dissolve another polymer more. Agents read that total as
-        # 'solvents that dissolve the target away' (2026-10-15 benchmark: the most common first cause of failure on
-        # one question, and it recurred elsewhere), so the split is reported and named in a warning.
-        gap_directions = None
-        if ranking_mode == "separation_gap":
-            qualifying = [item for item in complete_candidates if item.get(threshold_field)]
-            gap_directions = {
-                "target_more_soluble_than_all_others": sum(
-                    1 for item in qualifying
-                    if item.get("target_solubility_direction") == "target_higher_than_all_off_targets"),
-                "target_less_soluble_than_all_others": sum(
-                    1 for item in qualifying
-                    if item.get("target_solubility_direction") == "target_lower_than_all_off_targets"),
-                "mixed": sum(1 for item in qualifying if item.get("target_solubility_direction") == "mixed"),
-            }
-            gap_direction_totals[target] = gap_directions
-            unsigned_note = gap_directions["target_less_soluble_than_all_others"] + gap_directions["mixed"]
-            if unsigned_note:
-                gap_warnings.append(
-                    f"separation_gap counts a gap in either direction: of the {qualifying_totals[target]} qualifying "
-                    f"solvents for {target}, {gap_directions['target_more_soluble_than_all_others']} dissolve "
-                    f"{target} more than every other polymer and {unsigned_note} do not. To dissolve {target} away "
-                    "from the others, rank with target_dissolution (its selectivity is signed).")
-        directions.append({
-            "dissolved_polymer": target,
-            "retained_polymers": retained,
-            "predicted_viable": predicted_viable,
-            "qualifying_total": qualifying_totals[target],
-            **({} if gap_directions is None else {"qualifying_by_gap_direction": gap_directions}),
-            "shortlist_size": len(candidates),
-            "best_candidate": best,
-            "failure_reason": (
-                None if predicted_viable
-                else "no_candidate_met_solubility_threshold"
-                if single or ranking_mode == "absolute_solubility"
-                else "no_candidate_met_intact_limits" if threshold_field == "meets_intact_limits"
-                else "no_candidate_met_selectivity_threshold"
-            ),
-        })
-    combined.sort(key=_screen_order)
-    if single or ranking_mode == "absolute_solubility":
-        _assign_clipped_ceiling_ranks(
-            combined, rank_key="overall_rank",
-        )
+    ranked = sorted((row for screen in screens for row in screen.shortlist), key=_screen_order)
+    if kind is _ABSOLUTE:
+        _assign_clipped_ceiling_ranks(ranked, rank_key="overall_rank")
     else:
-        for rank, candidate in enumerate(combined, 1):
-            candidate["overall_rank"] = rank
-    for candidate in combined:
-        candidate.pop("ranking_score", None)
-    recommended = combined[0] if combined else None
-    weak = not recommended or not recommended["meets_solubility_threshold"] or (
-        not single and ranking_mode != "absolute_solubility"
-        and recommended["selectivity_pct"] < 5.0
-    )
+        for rank, row in enumerate(ranked, 1):
+            row["overall_rank"] = rank
+    for row in ranked:
+        row.pop("ranking_score", None)
+    recommended = ranked[0] if ranked else None
     threshold_margin = (
-        None if single or ranking_mode == "absolute_solubility" or recommended is None
-        else float(recommended["selectivity_pct"]) - 5.0
+        None if kind is _ABSOLUTE or recommended is None else float(recommended["selectivity_pct"]) - 5.0
     )
-    marginal = bool(
-        not weak and threshold_margin is not None and 0.0 <= threshold_margin < 0.01
+    weak = (
+        recommended is None or not recommended["meets_solubility_threshold"]
+        or (kind is not _ABSOLUTE and recommended["selectivity_pct"] < 5.0)
     )
-    scope = _temperature_scope(temperature_min_c is not None, temperature_max_c is not None)
-    warnings = (
-        [
-            "Predicted solubility is modeled wt% solution concentration, not feed recovery.",
-            "Normal-boiling-point margin addresses phase-state operability only.",
-            "Candidates are model-screened and require experimental validation.",
-        ]
-        if qualifying_count is not None else
-        [
-            "Each solvent is reported at its own best modeled temperature; this is not a common-temperature ranking.",
-            "Predicted solubility is modeled wt% solution concentration, not feed recovery.",
-            "Normal-boiling-point margin addresses phase-state operability only.",
-            "Candidates are model-screened and require experimental validation.",
-        ]
-        if single or ranking_mode == "absolute_solubility" else [
-            "Predicted solubility is modeled wt% solution concentration, not feed recovery.",
-            "A low off-target prediction does not prove complete retention or residue purity.",
-            "Normal-boiling-point margin addresses phase-state operability only.",
-            "Candidates are model-screened and require experimental validation.",
-            *(
-                [
-                    "Separation gap is the minimum absolute target/off-target modeled-solubility difference; read its direction separately.",
-                    "A separation gap does not by itself establish which phase to recover, a precipitation cut, or feed recovery.",
-                ]
-                if ranking_mode == "separation_gap" else
-                ["Selectivity is a signed percentage-point difference, not a percent or absolute value."]
-            ),
-        ]
-    )
-    warnings[:0] = gap_warnings
-    if any(bool(candidate.get("is_clipped")) for candidate in combined):
-        warnings.append(
-            "A 100 wt% value marks the stored saturation ceiling; tied values "
-            "are not ordered beyond that ceiling."
-        )
-    if common_temperature_counts is not None:
-        threshold_counts = {
-            f"{temperature:g}": counts["qualifying"]
-            for temperature, counts in common_temperature_counts.items()
-        }
-        clipped_counts = {
-            f"{temperature:g}": counts["clipped"]
-            for temperature, counts in common_temperature_counts.items()
-            if counts["clipped"]
-        }
-        extra.update({
-            "minimum_qualifying_solvent_count": qualifying_count,
-            "common_temperature_threshold_counts": threshold_counts,
-            "common_temperature_clipped_counts": clipped_counts,
-            "common_temperature_extrapolated_threshold_counts": {},  # only stored grid nodes are screened
-            "threshold_count_candidate_scope": (
-                "all_eligible_candidates_before_top_k_at_each_temperature"
-            ),
-            "threshold_count_excludes_clipped": False,
-            "threshold_count_excludes_extrapolated": True,
-            "ranked_candidate_population": ranked_candidate_population,
-            "ranked_candidate_temperature_c": ranked_candidate_temperature,
-            "ranked_candidate_population_count": (
-                ranked_candidate_population_count
-            ),
-            "ranked_candidate_population_complete": (
-                ranked_candidate_population_complete
-            ),
-            "lowest_common_temperature_meeting_threshold_c": (
-                None if first_qualifying is None else first_qualifying[0]
-            ),
-            "qualifying_solvent_count_at_lowest_common_temperature": (
-                None if first_qualifying is None else first_qualifying[1]
-            ),
-        })
-        warnings.insert(
-            0,
-            "Common-temperature threshold counts use all eligible candidates "
-            "at each shared grid setpoint and include saturated 100 wt% values. "
-            "The shortlist contains only qualifying "
-            "stored-grid candidates at the reported shared temperature.",
-        )
-    if not require_atmospheric and any(
-        candidate.get("atmospheric_feasible") is False for candidate in combined
-    ):
-        warnings.append(
-            "Candidates at or above their normal boiling point remain in this thermodynamic "
-            "ranking but are not atmospheric liquid-phase conditions."
-        )
-    if not require_atmospheric and any(
-        candidate.get("atmospheric_feasible") is None for candidate in combined
-    ):
-        warnings.append(
-            "Candidates without a recorded normal boiling point remain in this "
-            "thermodynamic ranking; their atmospheric feasibility is unknown."
-        )
     return tool_success(
-        tool,
-        display=_table(
-            (
-                "Rank", "Target", "Solvent", "T (C)", "Target wt%",
-                "Gap, target minus closest other" if ranking_mode == "separation_gap" else
-                f"Meets {solubility_threshold:g} wt%"
-                if ranking_mode == "absolute_solubility" else
-                "Selectivity",
-            ),
-            tuple((
-                row["overall_rank"], row["dissolved_polymer"], row["solvent"],
-                row["temperature_c"], f"{row['target_solubility_pct']:.6g}",
-                ("yes" if row["meets_solubility_threshold"] else "no")
-                if ranking_mode == "absolute_solubility"
-                else f"{row['signed_target_minus_limiting_off_target_pct']:+.6g}"
-                if ranking_mode == "separation_gap"
-                else f"{row['selectivity_pct']:.6g}",
-            ) for row in combined),
-        ),
-        analysis_type=(
-            "polymer_dissolution_screen"
-            if single or ranking_mode == "absolute_solubility"
-            else "polymer_separation_screen"
-        ),
-        screen_mode=(
-            "absolute_dissolution" if single or ranking_mode == "absolute_solubility" else
-            "separation_gap" if ranking_mode == "separation_gap" else "selectivity"
-        ),
-        ranking_mode=ranking_mode,
-        ranking_metric=(
-            "target_solubility_pct" if single or ranking_mode == "absolute_solubility" else
-            "minimum_absolute_target_off_target_gap_pct"
-            if ranking_mode == "separation_gap" else "selectivity_pct"
-        ),
-        polymers=names,
-        target_polymers=targets,
-        solvents=(
-            [canonical_solvent_name(item) for item in constrained_solvents]
-            if constrained_solvents is not None else []
-        ),
-        candidate_scope=(
-            "requested_solvents" if constrained_solvents is not None
-            else "all_supported_solvents"
-        ),
-        temperature_min_c=start,
-        temperature_max_c=end,
-        strict_maximum=bool(strict_maximum),
-        temperature_step_c=step,
-        temperature_scope=scope,
+        "screen_polymer_separation",
+        display=_screen_table(request, ranked),
+        analysis_type=kind.analysis_type,
+        screen_mode=kind.screen_mode,
+        ranking_mode=request.ranking_mode,
+        ranking_metric=kind.ranking_metric,
+        polymers=request.names,
+        target_polymers=request.targets,
+        solvents=[canonical_solvent_name(solvent) for solvent in request.solvents or ()],
+        candidate_scope="all_supported_solvents" if request.solvents is None else "requested_solvents",
+        temperature_min_c=request.temperature_min_c,
+        temperature_max_c=request.temperature_max_c,
+        strict_maximum=request.strict_maximum,
+        temperature_step_c=request.temperature_step_c,
+        temperature_scope=_temperature_scope(*request.bounds_supplied),
         require_atmospheric=require_atmospheric,
-        atmospheric_filter_policy=atmospheric_filter_policy,
+        atmospheric_filter_policy=_atmospheric_filter_policy_name(require_atmospheric),
         pressure_basis=pressure_basis(require_atmospheric),
-        selectivity_definition=(
-            None if single or ranking_mode == "absolute_solubility" else
-            "minimum absolute target/off-target modeled solution-concentration difference"
-            if ranking_mode == "separation_gap" else
-            "dissolved_polymer_solubility_pct - retained_polymer_solubility_pct"
-        ),
-        selectivity_unit=(
-            None if single or ranking_mode == "absolute_solubility"
-            else "percentage_points"
-        ),
-        selectivity_is_absolute=(
-            None if single or ranking_mode == "absolute_solubility"
-            else ranking_mode == "separation_gap"
-        ),
-        selectivity_threshold_pct=(
-            None if single or ranking_mode == "absolute_solubility" else 5.0
-        ),
-        solubility_threshold_pct=(
-            solubility_threshold
-            if single or ranking_mode == "absolute_solubility" else None
-        ),
-        strong_overlap_ratio_threshold=(
-            _STRONG_OVERLAP_RATIO
-            if not single and ranking_mode == "target_dissolution" else None
-        ),
-        strong_overlap_definition=(
-            None if single or ranking_mode in {"separation_gap", "absolute_solubility"} else
-            "max_off_target_solubility_pct / target_solubility_pct at least threshold"
-        ),
+        selectivity_definition=kind.selectivity_definition,
+        selectivity_unit=kind.selectivity_unit,
+        selectivity_is_absolute=kind.selectivity_is_absolute,
+        selectivity_threshold_pct=kind.selectivity_threshold_pct,
+        solubility_threshold_pct=request.solubility_threshold if kind is _ABSOLUTE else None,
+        strong_overlap_ratio_threshold=kind.strong_overlap_ratio_threshold,
+        strong_overlap_definition=kind.strong_overlap_definition,
         solubility_unit="wt_pct_solution_concentration",
         target_recommendations=recommendations,
         screened_directions=directions,
-        # A shortlist is not the screen: how many solvents met the threshold for each target, against how many
-        # ranked_candidates shows (the default keeps 5 for one polymer, 3 per target otherwise).
-        # Which temperature each row stands at. With no temperature in the question every solvent is at its own
-        # best grid point on 25-160 °C, so a question placed nowhere can come back as a 140 °C recipe; the answer
-        # must say so (review findings A03-R1, A04-R2).
-        temperature_basis=(
-            f"stated: {start:g} °C" if len(temperatures) == 1
-            else f"not stated: each solvent at its own best grid temperature between {min(temperatures):g} and "
-                 f"{max(temperatures):g} °C"
-            if temperature_min_c is None and temperature_max_c is None
-            else f"range: each solvent at its own best grid temperature between {min(temperatures):g} and "
-                 f"{max(temperatures):g} °C"
-        ),
-        qualifying_total_by_target=qualifying_totals,
-        # The split sits beside the total: screened_directions is not in the compact view a large result is shown
-        # in, so a split kept only there never reached the agent (team 2, fix8 regrade, 2026-10-15).
-        **({"qualifying_by_gap_direction_by_target": gap_direction_totals} if gap_direction_totals else {}),
+        temperature_basis=_screen_temperature_basis(request),
+        # A shortlist is not the screen: how many solvents qualified for each target, against how many
+        # ranked_candidates shows. The large-result view leaves screened_directions out, so the totals and the split
+        # by direction are repeated here.
+        qualifying_total_by_target={item["dissolved_polymer"]: item["qualifying_total"] for item in directions},
+        **({
+            "qualifying_by_gap_direction_by_target": {
+                item["dissolved_polymer"]: item["qualifying_by_gap_direction"] for item in directions
+            },
+        } if kind is _GAP else {}),
         # How many of the screened solvents reach the target level and keep every retained polymer intact (at or
         # below max_retained_pct, else 1 wt%); qualifying_total_by_target counts the screen's own rule.
-        retained_intact_total_by_target=intact_totals or None,
-        max_retained_pct=max_retained_pct,
-        qualifying_rule=(
-            f"target >= {solubility_threshold:g} wt% and every retained polymer <= {max_retained_pct:g} wt%"
-            if max_retained_pct is not None and not single and ranking_mode == "target_dissolution"
-            else "selectivity >= 5 points (retained polymers may still dissolve; see retained_intact_total_by_target)"
-            if not single and ranking_mode == "target_dissolution"
-            else "minimum gap >= 5 points in either direction (see qualifying_by_gap_direction_by_target)"
-            if ranking_mode == "separation_gap"
-            else f"target >= {solubility_threshold:g} wt%"
-        ),
-        shortlist_per_target=candidate_limit,
+        retained_intact_total_by_target={
+            screen.target: sum(
+                1 for row in screen.every_solvent if row["meets_solubility_threshold"] and row["retained_intact"]
+            ) for screen in screens
+        } if kind is _SELECTIVITY else None,
+        max_retained_pct=request.max_retained_pct,
+        qualifying_rule=_qualifying_rule(request),
+        shortlist_per_target=request.shortlist_limit,
         shortlist_is_default=top_k is None,
-        ranked_candidates=combined,
+        ranked_candidates=ranked,
         recommended_condition=recommended,
         best_result_is_weak=weak,
-        best_result_is_marginal=marginal,
+        best_result_is_marginal=not weak and threshold_margin is not None and 0.0 <= threshold_margin < 0.01,
         threshold_margin_pct=threshold_margin,
-        screened_conditions=screened_conditions,
-        **atmospheric_exclusions,
-        solvent_catalog_provenance=catalog_provenance,
-        warnings=warnings,
+        screened_conditions=sum(screen.screened_conditions for screen in screens),
+        **exclusions,
+        solvent_catalog_provenance=_screen_catalog_provenance(request.names, max(request.temperatures)),
+        warnings=_screen_warnings(request, directions, ranked),
         model_basis=SOLUBILITY_MODEL_BASIS,
-        feed_mass_fractions=composition,
-        **extra,
+        feed_mass_fractions=request.composition,
+        **({} if request.shortlist_requested is None else {"shortlist_requested": request.shortlist_requested}),
+        **(screens[0].common_temperature),
         **solvent_scope_stamp(),
     )
 

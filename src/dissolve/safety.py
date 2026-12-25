@@ -32,12 +32,14 @@ from .session import (
     resolve_candidate_argument,
 )
 from .thermodynamics import (
+    _DirectionGrid,
     _answers_refusals,
     _atmospheric_exclusion_counts,
     _excluded_at_every_temperature,
     _grid_polymers,
     _InputError,
     _lowest_qualifying,
+    _rank_screen_candidates,
     _require_point_polymer,
     _retained_limit,
     _temperature_grid,
@@ -2996,8 +2998,6 @@ def screen_route_solvent_substitutions(
         raise _InputError("invalid_numeric_input", "Bounds and retention fraction must be finite and ordered.")
     rule = _GScoreRule() if metric_token == "g_score" else _Chem21Rule(metric_token, ceiling)
 
-    from .thermodynamics import _screen_direction, _temperature_grid
-
     temperatures = _temperature_grid(lower, upper, 5.0, bool(strict_maximum))
     if not temperatures:
         raise _InputError("empty_temperature_grid", "No temperatures remain inside the requested bound.")
@@ -3010,10 +3010,11 @@ def screen_route_solvent_substitutions(
             remaining.remove(stages[-1]["dissolved_polymer"])
         stages = rule.scored(stages)
         worst = rule.worst(stages)
-        candidates, screened, atmospheric_exclusions, _ = _screen_direction(
-            worst["dissolved_polymer"], worst["retained_polymers"], temperatures,
-            require_atmospheric, 12, max_retained_pct=max_retained_pct,
+        grid = _DirectionGrid(
+            worst["dissolved_polymer"], worst["retained_polymers"], temperatures, require_atmospheric,
+            max_retained_pct=max_retained_pct,
         )
+        candidates, _ = _rank_screen_candidates(grid.best_rows(), 12, "target_dissolution")
         minimum_selectivity = float(worst["selectivity_pct"]) * retention
         for candidate in candidates:
             solvent = str(candidate["solvent"])
@@ -3061,7 +3062,7 @@ def screen_route_solvent_substitutions(
             {"solvent_name": row["solvent"], "operating_temp_c": row["temperature_c"]}
             for row in [worst, *substitutions]
         ],
-        screened_conditions=screened, **atmospheric_exclusions,
+        screened_conditions=grid.screened_conditions, **grid.exclusions,
         selection_basis=(
             f"{rule.aim} among {atmospheric_candidate_scope} "
             f"candidates retaining at least {retention:.0%} of the current "

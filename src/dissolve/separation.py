@@ -20,12 +20,12 @@ from .thermodynamics import (
     _InputError,
     _lowest_qualifying,
     _polymer_ambiguity_error,
-    _refuse_solvents_out_of_scope,
     _require_point_polymer,
+    _require_solvents_in_scope,
     _screen_catalog_provenance,
-    _solvent_resolution_errors,
     _temperature_grid,
     _temperature_scope,
+    _unknown_solvents,
     _with_solvent_scope,
     normalize_feed_composition,
     screen_polymer_separation,
@@ -904,6 +904,7 @@ def screen_cool_then_reheat_getter(
 
 
 @_with_solvent_scope
+@_answers_refusals
 def screen_precipitation_order(
     feed_polymers: list[str],
     first_polymer: str,
@@ -1010,10 +1011,8 @@ def screen_precipitation_order(
     available_solvents = thermo.get_available_solvents()
     requested_solvents, unknown_solvents = _grid_solvents([str(item) for item in solvents or sorted(available_solvents)])
     if unknown_solvents:
-        return _solvent_resolution_errors(tool, unknown_solvents[:1])
-    scoped = _refuse_solvents_out_of_scope(tool, requested_solvents)
-    if scoped is not None:
-        return scoped
+        raise _unknown_solvents(unknown_solvents[:1])
+    _require_solvents_in_scope(requested_solvents)
     solvent_universe = {
         "kind": "stored_grid_thermodynamic_catalog",
         "modelable_solvent_count": len(available_solvents),
@@ -1890,8 +1889,6 @@ def plan_multistage_separation(
         return tool_error(
             tool, str(error), error_code=error.code, **error.detail,
         )
-    except (TypeError, ValueError) as error:
-        return tool_error(tool, str(error), error_code="invalid_feed_composition")
     numeric: dict[str, Any] = {
         "temperature_step_c": temperature_step_c,
         "min_target_solubility_pct": min_target_solubility_pct,
