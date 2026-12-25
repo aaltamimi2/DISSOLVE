@@ -2152,20 +2152,20 @@ def _refuse_wash_not_derived(
     )
 
 
-def _plan_exact_from_shortlist_handle(handle: Any) -> dict[str, Any] | None:
+def _stored_handle(handle: Any) -> tuple[str, dict[str, Any]]:
+    """The handle's name and the result this session stored under it."""
     token = handle.strip() if isinstance(handle, str) else ""
-    if not token:
-        return None
     record = current_tool_session()
-    stored = load_handle(record, token) if record is not None else None
-    if record is not None and stored is None:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=token,
-        )
-    if not isinstance(stored, dict):
+    stored = load_handle(record, token) if token and record is not None else None
+    if stored is None:
+        raise _ScenarioInputError("unknown handle", error_code="unknown_handle", handle=token or handle)
+    return token, stored
+
+
+def _plan_exact_from_shortlist_handle(handle: Any) -> dict[str, Any] | None:
+    if not (isinstance(handle, str) and handle.strip()) or current_tool_session() is None:
         return None
+    _token, stored = _stored_handle(handle)
     exact = stored.get("exact")
     if (
         stored.get("tool") != "plan_multistage_separation"
@@ -2549,21 +2549,7 @@ def _economics_handle_rows(stored: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _load_economics_inherit(handle: Any, row_id: Any) -> dict[str, Any]:
     """Copy executed twelve from a prior economics handle. Not a screen."""
-    token = handle.strip() if isinstance(handle, str) else ""
-    if not isinstance(handle, str) or not token:
-        raise _ScenarioInputError(
-            "handle is required to inherit omitted process fields",
-            error_code="unknown_handle",
-            handle=handle,
-        )
-    record = current_tool_session()
-    stored = load_handle(record, token) if record is not None else None
-    if stored is None:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=token,
-        )
+    token, stored = _stored_handle(handle)
     try:
         rows = _economics_handle_rows(stored)
     except (ValueError, KeyError, TypeError):
@@ -5389,23 +5375,9 @@ def _load_stored_route_from_handle(
     row_id: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Route identity from handle + row_id. Never last_route."""
-    token = handle.strip() if isinstance(handle, str) else ""
-    if not isinstance(handle, str) or not token:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=handle,
-        )
-    record = current_tool_session()
-    stored = load_handle(record, token) if record is not None else None
-    if stored is None:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=token,
-        )
-    exact = stored.get("exact") if isinstance(stored, dict) else None
-    source_tool = stored.get("tool") if isinstance(stored, dict) else None
+    token, stored = _stored_handle(handle)
+    exact = stored.get("exact")
+    source_tool = stored.get("tool")
     if not isinstance(exact, dict):
         raise _ScenarioInputError(
             "handle is not a stored separation route",
@@ -5788,21 +5760,7 @@ def _load_process_rows_handle(
     handle: Any,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Load tool-1 rows already in a handle. Rank does not consume JSONL here."""
-    token = handle.strip() if isinstance(handle, str) else ""
-    if not isinstance(handle, str) or not token:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=handle,
-        )
-    record = current_tool_session()
-    stored = load_handle(record, token) if record is not None else None
-    if stored is None:
-        raise _ScenarioInputError(
-            "unknown handle",
-            error_code="unknown_handle",
-            handle=token,
-        )
+    token, stored = _stored_handle(handle)
     source_tool = str(stored.get("tool") or "")
     if source_tool not in _TOOL1_PROCESS_ROWS_TOOLS:
         raise _ScenarioInputError(
