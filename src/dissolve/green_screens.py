@@ -254,10 +254,9 @@ def _green_candidate(
     gscore = _grid_gscore(solvent_key)
     g_score = _number(gscore.get("g_score"))
     chem21 = {} if request.metric == "g_score" else score_chem21_she(solvent)
-    contains_chlorine = "Cl" in str(gscore.get("smiles") or "")
+    # The structure comes with the G-score. Every solvent without one that contains chlorine says so in its name.
+    contains_chlorine = "Cl" in str(gscore.get("smiles") or "") or "chlor" in solvent.casefold()
     exclusion = _score_exclusion(request, g_score, chem21, contains_chlorine)
-    if g_score is None and exclusion != "missing_chem21":
-        left_out["missing_g_score"].add(solvent)  # a CHEM21 screen counts this solvent but does not drop it
     if exclusion is not None:
         left_out[exclusion].add(solvent)
         return None
@@ -311,9 +310,11 @@ def _green_candidate(
     }
 
 
-def _green_display(headline: str, score_column: str, score_texts: list[str], ranked: list[dict[str, Any]]) -> str:
+def _green_display(
+    request: _GreenRequest, headline: str, score_column: str, score_texts: list[str], ranked: list[dict[str, Any]],
+) -> str:
     return _box("DISSOLVE GREEN-FIRST SOLVENT SCREEN", [
-        f"Green-first filter: non-chlorinated; {headline}.",
+        f"Green-first filter: {'non-chlorinated; ' if request.exclude_chlorinated else ''}{headline}.",
         f"{'Rank':<5} {'Solvent':<22} {score_column:>6} {'T C':>7} {'Target wt%':>10} {'Gap pts':>9}",
         "─" * 64,
         *(
@@ -410,7 +411,7 @@ def screen_green_solvent_candidates(
     g_floor = request.g_floor
     if by_g_score:
         display = _green_display(
-            f"G-score >= {g_floor:g}", "G", [f"{row['g_score']:.3f}" for row in ranked], ranked,
+            request, f"G-score >= {g_floor:g}", "G", [f"{row['g_score']:.3f}" for row in ranked], ranked,
         )
         order = "G-score descending"
         warnings = [
@@ -426,7 +427,7 @@ def screen_green_solvent_candidates(
     else:
         label = _CHEM21_LABELS[request.metric]
         display = _green_display(
-            f"{label} (lower is better)", "C21", [f"{row[score_field]:.0f}" for row in ranked], ranked,
+            request, f"{label} (lower is better)", "C21", [f"{row[score_field]:.0f}" for row in ranked], ranked,
         )
         order = f"{label} ascending"
         warnings = [

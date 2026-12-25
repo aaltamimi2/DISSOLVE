@@ -22,6 +22,7 @@ from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
+from dissolve import thermodynamics as thermo
 from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import CliApp
@@ -2076,3 +2077,25 @@ def test_a_substitution_leaves_out_every_solvent_past_the_retained_limit(metric)
     loose = parse_tool_result(green_screens.screen_route_solvent_substitutions(max_retained_pct=20, **query))["data"]
     assert loose["candidate_substitutions"]
     assert all(row["max_off_target_solubility_pct"] <= 20 for row in loose["candidate_substitutions"])
+
+
+def test_a_green_screen_leaves_out_chlorinated_solvents_that_have_no_g_score():
+    def screen(**request):
+        answer = parse_tool_result(green_screens.screen_green_solvent_candidates(
+            feed_polymers=["NYLON66"], limit=10, metric="chem21", **request))
+        return answer["data"], answer["display"]
+
+    # The structure comes with the G-score, and these four solvents have none.
+    without = {"1,4-dichloro-2-butyne", "chloroiodomethane", "Chloromethacetate", "1,2-Dichloroethylene (Cis)"}
+    data, display = screen()
+    assert without <= set(data["excluded_chlorinated"]) and "non-chlorinated" in display
+    assert not any(row["contains_chlorine"] for row in data["ranked_candidates"])
+    assert data["excluded_missing_g_score_count"] == 0  # a CHEM21 screen asks for no G-score
+    data, display = screen(exclude_chlorinated=False)
+    assert {row["solvent"]: row["contains_chlorine"] for row in data["ranked_candidates"]}["1,4-dichloro-2-butyne"]
+    assert data["excluded_chlorinated"] == [] and "non-chlorinated" not in display
+    # The name is asked when there is no structure. Where there is one, no name says chlorine without it.
+    for solvent in thermo.get_available_solvents():
+        structure = safety._grid_gscore(solvent).get("smiles")
+        if structure and "chlor" in thermo.canonical_solvent_name(solvent).casefold():
+            assert "Cl" in structure, solvent
