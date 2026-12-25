@@ -569,7 +569,7 @@ def _dense_vectors(texts: list[str], model_name: str | None = None) -> tuple[str
         library = importlib.import_module("sentence_transformers")
         library.SentenceTransformer  # noqa: B018  the class must exist before anything is built
     except (ImportError, AttributeError) as error:
-        raise RuntimeError("Dense indexing requires pip install '.[literature]'.") from error
+        raise RuntimeError("Dense indexing requires the sentence-transformers package.") from error
     selected = model_name or _BGE_MODEL_ID
     try:
         model = _held_encoder(library, selected)
@@ -1050,7 +1050,7 @@ def search_literature_corpus(
             return tool_error(
                 tool, "Dense retrieval was requested but this corpus has no complete dense index.",
                 error_code="dense_index_unavailable", knowledgebase=index["knowledgebase"],
-                remediation="Reingest with build_dense_index=true or use sparse retrieval.",
+                remediation="Ingest the documents into a new knowledgebase or use sparse retrieval.",
             )
         return tool_error(tool, str(error), error_code="retrieval_failed")
     if strict_verifier is not None:

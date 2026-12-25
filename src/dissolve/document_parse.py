@@ -292,7 +292,7 @@ def _run_docling(path: Path) -> dict[str, Any]:
     except (ImportError, AttributeError) as error:
         raise LiteratureContractError(
             "parser_backend_unavailable",
-            "Docling is unavailable; install the pinned literature extra before parsing documents.",
+            f"Docling is unavailable; install docling {_EXPERIMENT_DOCLING_VERSION} before parsing documents.",
             backend="docling",
         ) from error
     try:
@@ -583,7 +583,7 @@ def parse_experiment_document(
         except (ImportError, AttributeError) as error:
             raise LiteratureContractError(
                 "parser_backend_unavailable",
-                "Docling is unavailable; install the pinned literature extra before parsing documents.",
+                f"Docling is unavailable; install docling {_EXPERIMENT_DOCLING_VERSION} before parsing documents.",
                 backend="docling",
             ) from error
         if version != _EXPERIMENT_DOCLING_VERSION:
