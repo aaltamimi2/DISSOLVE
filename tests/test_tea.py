@@ -899,7 +899,7 @@ def test_complete_twelve_success_quotes_the_46_field_c1_basis():
     assert payload.get("success") is True
     basis = payload.get("process_basis") or []
     origin = payload.get("field_origin") or {}
-    assert basis == list(tea.evaluate_process_basis_names(energy_case="C1"))
+    assert basis == list(tea.public_process_field_names(energy_case="C1"))
     assert len(basis) == 46
     assert set(origin) >= set(basis)
     assert origin.get("lang_factor") == "default"
@@ -7935,9 +7935,10 @@ def test_specific_volume_is_unknown_when_a_stage_has_no_density():
     ahead of routes whose every stage is known."""
     mixed = {"rank": 1, "steps": [{"solvent": "toluene"}, {"solvent": "naphthalene"}]}
     whole = {"rank": 2, "steps": [{"solvent": "toluene"}]}
-    assert tea._planner_max_stage_specific_volume(mixed["steps"]) is None
-    assert tea._planner_max_stage_specific_volume(whole["steps"]) is not None
-    assert tea._planner_unresolved_stages(mixed, "max_stage_specific_volume_l_per_kg") == 1
+    name = "max_stage_specific_volume_l_per_kg"
+    assert tea._planner_route_metric(mixed, name) is None
+    assert tea._planner_route_metric(whole, name) is not None
+    assert tea._planner_unresolved_stages(mixed, name) == 1
 
 
 def test_pe_in_a_feed_is_ldpe():

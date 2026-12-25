@@ -138,6 +138,7 @@ _DESIGN_POINT_PUBLIC_FIELDS = (
     ("dissolution_capacity", "dissolution_capacity"),
     ("labor_cost", "labor_cost_usd_per_employee_yr"),
 )
+_PUBLIC_BY_INTERNAL = dict(_DESIGN_POINT_PUBLIC_FIELDS)
 _SCENARIO_ALIASES = {
     "target_mass_percent": "target_plastic_percent",
     "processing_capacity_mt_per_yr": "processing_capacity",
@@ -258,6 +259,7 @@ _BOILER_COEFFICIENT_DEFAULTS = {
 _COEFFICIENT_DEFAULTS = {name: default for name, (default, _unit) in _COEFFICIENTS.items()}
 # Every plant field beyond the twelve required ones.
 _INHERIT_OPTIONAL_KEYS = (*_FLOWSHEET_SWITCH_DEFAULTS, *_COEFFICIENT_DEFAULTS, *_BOILER_COEFFICIENT_DEFAULTS)
+_PLANT_FIELDS = frozenset({*_PUBLIC_REQUIRED_FIELDS, *_INHERIT_OPTIONAL_KEYS})
 _SCENARIO_ALLOWED_KEYS = frozenset({
     *_PUBLIC_REQUIRED_FIELDS,
     *_CONFIG_FIELDS,
@@ -629,12 +631,7 @@ def _process_config_public_name(key: str) -> str | None:
     token = str(key)
     if token not in _SCENARIO_ALLOWED_KEYS:
         return None
-    internal_to_public = dict(_DESIGN_POINT_PUBLIC_FIELDS)
-    if token in _SCENARIO_ALIASES:
-        return internal_to_public.get(_SCENARIO_ALIASES[token], token)
-    if token in internal_to_public:
-        return internal_to_public[token]
-    return token
+    return _PUBLIC_BY_INTERNAL.get(_SCENARIO_ALIASES.get(token, token), token)
 
 
 def _unknown_process_config_keys(config: Mapping[str, Any]) -> list[str]:
@@ -814,11 +811,6 @@ def evaluate_caller_field_origin(
     return origin
 
 
-def evaluate_process_basis_names(*, energy_case: str = "C1") -> tuple[str, ...]:
-    """Public names that describe a served MSP. C1 is 46; C2 is 44."""
-    return public_process_field_names(energy_case=energy_case)
-
-
 def _evaluate_energy_case(*sources: Any) -> str:
     for src in sources:
         if not isinstance(src, dict):
@@ -839,7 +831,7 @@ def _complete_evaluate_basis_origin(
     if inherited:
         completed.update(inherited)
     defaults = first_run_sheet_defaults(energy_case=energy_case)
-    for name in evaluate_process_basis_names(energy_case=energy_case):
+    for name in public_process_field_names(energy_case=energy_case):
         if name in completed:
             continue
         if name in defaults:
@@ -1182,7 +1174,7 @@ def _resolve_tea_solvent(value: Any) -> dict[str, Any]:
 
 
 def _resolve_solvent(value: Any) -> str:
-    """Return the canonical public identity for backward-compatible callers."""
+    """The solvent's own name for any name it is known by."""
     return str(_resolve_tea_solvent(value)["canonical"])
 
 
@@ -1557,28 +1549,14 @@ def _scenario_value_present(value: Any) -> bool:
     return True
 
 
-def _missing_required_public_fields(scenario: dict[str, Any]) -> list[str]:
-    missing = []
-    for public in _PUBLIC_REQUIRED_FIELDS:
-        keys = _PUBLIC_FIELD_SOURCE_KEYS[public]
-        if not any(
-            key in scenario and _scenario_value_present(scenario.get(key))
-            for key in keys
-        ):
-            missing.append(public)
-    return missing
-
-
-def _missing_held_public_fields(basis: dict[str, Any]) -> list[str]:
-    missing = []
-    for public in _NINE_HELD_PUBLIC_FIELDS:
-        keys = _PUBLIC_FIELD_SOURCE_KEYS[public]
-        if not any(
-            key in basis and _scenario_value_present(basis.get(key))
-            for key in keys
-        ):
-            missing.append(public)
-    return missing
+def _missing_public_fields(
+    given: Mapping[str, Any], fields: Sequence[str] = _PUBLIC_REQUIRED_FIELDS,
+) -> list[str]:
+    """The fields that no accepted name gives a value for."""
+    return [
+        public for public in fields
+        if not any(_scenario_value_present(given.get(name)) for name in _PUBLIC_FIELD_SOURCE_KEYS[public])
+    ]
 
 
 def _canonical_held_process_basis(basis: dict[str, Any]) -> dict[str, Any]:
@@ -2198,54 +2176,43 @@ def _plan_route_steps(exact: dict[str, Any]) -> list[list[dict[str, Any]]]:
     return sequences
 
 
+def _visible_route_stages(steps: Sequence[dict[str, Any]]) -> set[tuple[str, str, float | None, str]]:
+    identities = {
+        _stage_identity(
+            step.get("dissolved_polymer") or step.get("polymer"),
+            step.get("solvent"),
+            step.get("temperature_c") or step.get("dissolution_temperature_c"),
+            step.get("step_kind"),
+        )
+        for step in steps
+    }
+    return {identity for identity in identities if _stage_visible(identity)}
+
+
 def _plan_first_stage_identities(
     exact: dict[str, Any],
 ) -> set[tuple[str, str, float | None, str]]:
-    identities: set[tuple[str, str, float | None, str]] = set()
     shortlists = exact.get("stage1_shortlists")
-    if isinstance(shortlists, list):
-        for block in shortlists:
-            items = block.get("items") if isinstance(block, dict) else None
-            for item in items or []:
-                if not isinstance(item, dict):
-                    continue
-                ident = _stage_identity(
-                    item.get("target_polymer") or item.get("target_plastic"),
-                    item.get("solvent"),
-                    item.get("dissolution_temperature_c")
-                    or item.get("temperature_c"),
-                    item.get("step_kind"),
-                )
-                if _stage_visible(ident):
-                    identities.add(ident)
-    for steps in _plan_route_steps(exact):
-        first = steps[0]
-        ident = _stage_identity(
-            first.get("dissolved_polymer") or first.get("polymer"),
-            first.get("solvent"),
-            first.get("temperature_c") or first.get("dissolution_temperature_c"),
-            first.get("step_kind"),
+    identities = {
+        _stage_identity(
+            item.get("target_polymer") or item.get("target_plastic"),
+            item.get("solvent"),
+            item.get("dissolution_temperature_c") or item.get("temperature_c"),
+            item.get("step_kind"),
         )
-        if _stage_visible(ident):
-            identities.add(ident)
-    return identities
+        for block in (shortlists if isinstance(shortlists, list) else []) if isinstance(block, dict)
+        for item in block.get("items") or [] if isinstance(item, dict)
+    }
+    return (
+        {identity for identity in identities if _stage_visible(identity)}
+        | _visible_route_stages([steps[0] for steps in _plan_route_steps(exact)])
+    )
 
 
 def _plan_later_stage_identities(
     exact: dict[str, Any],
 ) -> set[tuple[str, str, float | None, str]]:
-    identities: set[tuple[str, str, float | None, str]] = set()
-    for steps in _plan_route_steps(exact):
-        for item in steps[1:]:
-            ident = _stage_identity(
-                item.get("dissolved_polymer") or item.get("polymer"),
-                item.get("solvent"),
-                item.get("temperature_c") or item.get("dissolution_temperature_c"),
-                item.get("step_kind"),
-            )
-            if _stage_visible(ident):
-                identities.add(ident)
-    return identities
+    return _visible_route_stages([step for steps in _plan_route_steps(exact) for step in steps[1:]])
 
 
 def _refuse_residue_or_later_stage_shortlist(
@@ -2350,7 +2317,7 @@ def _expand_screening_evaluate_handoff(
             extra_keys=unknown_held,
         )
     _refuse_process_config_collisions(held, label="held_process_basis")
-    missing_held = _missing_held_public_fields(held)
+    missing_held = _missing_public_fields(held, _NINE_HELD_PUBLIC_FIELDS)
     if missing_held:
         raise _ScenarioInputError(
             "held_process_basis is incomplete; missing public fields: "
@@ -2384,19 +2351,6 @@ def _expand_screening_evaluate_handoff(
         scenario[_ORIGINAL_THERMO_RANK_KEY] = rank
         scenarios.append(scenario)
     return scenarios, _handoff_field_origin(held, nine_origin=nine_origin)
-
-
-def _public_name_for_inherit_key(key: str) -> str | None:
-    internal_to_public = dict(_DESIGN_POINT_PUBLIC_FIELDS)
-    if key in _SCENARIO_ALIASES:
-        return internal_to_public.get(_SCENARIO_ALIASES[key], key)
-    if key in internal_to_public:
-        return internal_to_public[key]
-    if key in _PUBLIC_REQUIRED_FIELDS or key in _INHERIT_OPTIONAL_KEYS:
-        return key
-    if key == "polymer":
-        return "target_polymer"
-    return None
 
 
 def _public_twelve_from_row(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -2576,18 +2530,14 @@ def _merge_inherited_scenario(
     scenario: dict[str, Any],
     inherited: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    origin = {
-        (_public_name_for_inherit_key(key) or key): "inherited"
-        for key in inherited
-        if _public_name_for_inherit_key(key)
-    }
+    origin = dict.fromkeys(inherited, "inherited")
     merged = dict(inherited)
     for key, value in scenario.items():
         if not _scenario_value_present(value):
             continue
         merged[key] = value
-        public = _public_name_for_inherit_key(str(key))
-        if public:
+        public = _process_config_public_name(key)
+        if public in _PLANT_FIELDS:
             origin[public] = "supplied"
     return merged, origin
 
@@ -2595,7 +2545,7 @@ def _merge_inherited_scenario(
 def _scenario_has_complete_twelve(scenario: Any) -> bool:
     return (
         isinstance(scenario, dict)
-        and not _missing_required_public_fields(scenario)
+        and not _missing_public_fields(scenario)
     )
 
 
@@ -2678,12 +2628,7 @@ def _compose_evaluate_scenarios(
         return merged, None, origins
     if handle_present or row_id is not None:
         inherited = _load_economics_inherit(handle, row_id)
-        origin = {
-            (_public_name_for_inherit_key(key) or key): "inherited"
-            for key in inherited
-            if _public_name_for_inherit_key(key)
-        }
-        return [dict(inherited)], origin, None
+        return [inherited], dict.fromkeys(inherited, "inherited"), None
     raise _ScenarioInputError(
         "scenarios must be a non-empty list",
         error_code="missing_scenarios",
@@ -2713,12 +2658,7 @@ def _compose_sensitivity_scenario(
                 missing=list(_PUBLIC_REQUIRED_FIELDS),
             )
         inherited = _load_economics_inherit(handle, row_id)
-        origin = {
-            (_public_name_for_inherit_key(key) or key): "inherited"
-            for key in inherited
-            if _public_name_for_inherit_key(key)
-        }
-        return dict(inherited), origin
+        return inherited, dict.fromkeys(inherited, "inherited")
     if not isinstance(scenario, dict):
         raise _ScenarioInputError(
             "scenario must be an object",
@@ -2814,7 +2754,7 @@ def _scenario_config(
     thermo_rank = working_keys.pop(_ORIGINAL_THERMO_RANK_KEY, None)
     _refuse_process_config_ingest(working_keys)
     working = dict(working_keys)
-    missing = _missing_required_public_fields(working)
+    missing = _missing_public_fields(working)
     if (
         missing
         and not require_complete_twelve
@@ -2826,7 +2766,7 @@ def _scenario_config(
         for key, value in remainder.items():
             if key in missing_set:
                 working[key] = value
-        missing = _missing_required_public_fields(working)
+        missing = _missing_public_fields(working)
     if missing:
         raise _ScenarioInputError(
             "process_config is incomplete; missing public fields: "
@@ -3640,6 +3580,27 @@ def _launch_live_worker(
     return result
 
 
+def _supplied_lca_application(
+    config: dict[str, Any],
+) -> tuple[dict[str, float], dict[str, str], dict[str, float], dict[str, Any]]:
+    """The caller's own factors, in the form _governed_live_lca_application gives the governed ones."""
+    provenance = {
+        "source": "config.lca_cfs",
+        "metric_factor_sources": {
+            field: "config.lca_cfs"
+            for field in (
+                "gwp_kg_co2e_per_kg", "htc_ctuh_per_kg",
+                "htnc_ctuh_per_kg", "etox_ctue_per_kg",
+            )
+        },
+        "factor_application_notes": [
+            "Explicit lca_cfs material factors use a per-kg basis and "
+            "electricity factors use a per-MJ basis."
+        ],
+    }
+    return _validated_lca_cfs(config["lca_cfs"]), dict(_LCA_FACTOR_BASES), {}, provenance
+
+
 def _live(config: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
     status = _checked_live_status()
     if not status["available"]:
@@ -3654,34 +3615,9 @@ def _live(config: dict[str, Any], timeout_seconds: int) -> dict[str, Any]:
         }
     environment = _tea_worker_environment()
     provenance = status["live_provenance"]
-    supplied_lca_cfs = "lca_cfs" in config
+    lca_application = _supplied_lca_application if "lca_cfs" in config else _governed_live_lca_application
     try:
-        if supplied_lca_cfs:
-            lca_cfs = _validated_lca_cfs(config["lca_cfs"])
-            factor_bases = {
-                "natural_gas": "kg", "water": "kg",
-                "solvent": "kg", "electricity": "MJ",
-            }
-            transport_offsets: dict[str, float] = {}
-            factor_provenance = {
-                "source": "config.lca_cfs",
-                "metric_factor_sources": {
-                    field: "config.lca_cfs"
-                    for field in (
-                        "gwp_kg_co2e_per_kg", "htc_ctuh_per_kg",
-                        "htnc_ctuh_per_kg", "etox_ctue_per_kg",
-                    )
-                },
-                "factor_application_notes": [
-                    "Explicit lca_cfs material factors use a per-kg basis and "
-                    "electricity factors use a per-MJ basis."
-                ],
-            }
-        else:
-            (
-                lca_cfs, factor_bases, transport_offsets,
-                factor_provenance,
-            ) = _governed_live_lca_application(config)
+        lca_cfs, factor_bases, transport_offsets, factor_provenance = lca_application(config)
     except (RuntimeError, ValueError) as error:
         return {
             "success": False,
@@ -4108,17 +4044,10 @@ def _screening_estimate(
     base = analogs[chosen]
     base_config = base["config"]
     scale_rows, price_rows, temperature_rows = (rows[chosen] for rows in variants.values())
-    metrics = {
-        "msp_usd_per_kg": ("tea", "msp_usd_per_kg"),
-        "tci_usd": ("tea", "tci_usd"),
-        "aoc_usd_per_yr": ("tea", "aoc_usd_per_yr"),
-        "gwp_kg_co2e_per_kg": ("lca", "gwp_kg_co2e_per_kg"),
-        "total_energy_mj_per_kg": ("operations", "total_energy_mj_per_kg"),
-    }
     estimates: dict[str, float] = {}
     exponents: dict[str, float] = {}
     try:
-        for name, (section, field) in metrics.items():
+        for name, (section, field, _unit) in _METRICS.items():
             estimate, exponent = _power_estimate(
                 scale_rows, config["processing_capacity"], section, field,
             )
@@ -4981,10 +4910,7 @@ def lookup_admitted_process_records(
             can_estimate_gwp=False,
             exact_cache_basis_available=False,
             available_pair_configurations=available_pair_configs,
-            cached_target_polymers=sorted({
-                str((record.get("config") or {}).get("target_plastic"))
-                for record in _records()
-            }),
+            cached_target_polymers=_cached_target_polymers(),
             missing_basis_codes=["admitted_configuration"],
             process_data_gaps=[
                 "The admitted cache contains no record for this exact "
@@ -5245,7 +5171,7 @@ def _evaluate_basis(
         "field_origin": _complete_evaluate_basis_origin(
             field_origin, energy_case=energy_case, inherited=_first_row_field_origin(data),
         ),
-        "process_basis": list(evaluate_process_basis_names(energy_case=energy_case)),
+        "process_basis": list(public_process_field_names(energy_case=energy_case)),
     }
 
 
@@ -5797,13 +5723,6 @@ def _stage_specific_volume(item: dict[str, Any]) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def _planner_max_stage_specific_volume(steps: Any) -> float | None:
-    """The largest stage specific volume, or None when a stage has no effective density: the max over the stages
-    that have one would rank a route on fewer stages than it has, ahead of routes whose every stage is known."""
-    values = _stage_values(steps, _stage_specific_volume)
-    return max(values) if values else None
-
-
 def _planner_specific_volume_exclusions(routes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for route in routes:
@@ -5901,21 +5820,6 @@ def _route_least_safe_stage(route: dict[str, Any]) -> dict[str, Any]:
     return {"chem21_least_safe_band": band, "chem21_least_safe_worst_score": key - 10 * ordinal}
 
 
-def _planner_min_stage_g_score(steps: Any) -> float | None:
-    scores = _stage_values(steps, _stage_g_score)
-    return min(scores) if scores else None
-
-
-def _planner_max_stage_chem21_safety(steps: Any) -> float | None:
-    scores = _stage_values(steps, _stage_chem21_safety)
-    return max(scores) if scores else None
-
-
-def _planner_max_stage_chem21_worst(steps: Any) -> float | None:
-    scores = _stage_values(steps, _stage_chem21_worst)
-    return max(scores) if scores else None
-
-
 def _planner_unresolved_stages(route: dict[str, Any], objective: str) -> int:
     """How many of the route's stages have no value for a safety or greenness objective (0 for other objectives)."""
     stage_value = _STAGE_VALUES.get(objective)
@@ -5925,23 +5829,13 @@ def _planner_unresolved_stages(route: dict[str, Any], objective: str) -> int:
 
 
 def _planner_route_metric(route: dict[str, Any], name: str) -> float | None:
-    aggregators = {
-        "min_stage_g_score": _planner_min_stage_g_score,
-        "max_stage_chem21_safety": _planner_max_stage_chem21_safety,
-        "max_stage_chem21_worst": _planner_max_stage_chem21_worst,
-        "max_stage_specific_volume_l_per_kg": _planner_max_stage_specific_volume,
-    }
-    if name in aggregators:
-        value = route.get(name)
-        if value is None:
-            value = aggregators[name](route.get("steps"))
-    else:
-        value = route.get(name)
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
+    """The route's own value for an objective, else that of its worst stage (None when a stage has none)."""
+    value = route.get(name)
+    if value is None and name in _STAGE_VALUES:
+        stages = _stage_values(route.get("steps"), _STAGE_VALUES[name])
+        worst = min if _PLANNER_SORT_OBJECTIVES[name] == "max" else max
+        value = worst(stages) if stages else None
+    return _finite_or_none(value)
 
 
 def _planner_pareto_quality(
