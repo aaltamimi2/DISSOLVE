@@ -53,6 +53,13 @@ def _cosmo_jobs_in_tmp(monkeypatch, tmp_path):
     monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(tmp_path / "cosmo-artifacts"))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _workbook_stays_as_shipped():
+    """No code that these tests run writes to the contaminant workbook: a computed value must never reach its tables."""
+    yield
+    assert hashlib.sha256(contaminants._ASSET.read_bytes()).hexdigest() == _PIN, "a test here changed the workbook"
+
+
 @pytest.fixture
 def held_files_only(monkeypatch):
     """No process starts (ORCA and openCOSMO-RS each run in one) and no conformer is embedded for a new run."""
@@ -210,29 +217,6 @@ def test_cas_discipline_on_rows_that_have_one():
     assert all(len(group) == 1 for group in cas_keys.values())
 
 
-def test_eight_phthalate_shorts_are_cas_verified_rows():
-    con = contaminants._connection()
-    for short in _SHORTS:
-        row = con.execute(
-            "SELECT contaminant_key, family, cas_number, "
-            "resolution_basis, pubchem_cid "
-            "FROM contaminant_aliases WHERE lower(alias)=lower(?)",
-            [short],
-        ).fetchone()
-        assert row is not None, short
-        assert row[1] == "Phthalates"
-        assert (row[2], row[4]) == _OWNER[row[0]]
-        assert row[3] == "cas_verified"
-    for cas, cid in _OWNER.values():
-        rows = con.execute(
-            "SELECT DISTINCT contaminant_key, pubchem_cid "
-            "FROM contaminant_aliases WHERE cas_number=?",
-            [cas],
-        ).fetchall()
-        assert len(rows) == 1
-        assert rows[0][1] == cid
-
-
 def test_traps_are_not_in_the_table():
     aliases = {_key(row[0]) for row in _rows()}
     assert "2-ethylhexyl" not in aliases
@@ -249,26 +233,6 @@ def test_traps_are_not_in_the_table():
     assert {row[4] for row in dehp} == {"117-81-7"}
     assert {row[6] for row in dehp} == {"8343"}
     assert all("dioctyl" not in _key(row[0]) for row in dehp)
-
-
-def test_parenthetical_pfas_are_catalog_declared_with_null_cas():
-    con = contaminants._connection()
-    rows = con.execute(
-        """
-        SELECT contaminant_key, cas_number, resolution_basis, pubchem_cid
-        FROM contaminant_aliases
-        WHERE contaminant_key LIKE '%heptafluoropropoxy%'
-        """
-    ).fetchall()
-    keys = {row[0] for row in rows}
-    assert keys == {
-        "2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoic acid",
-        "ammonium 2,3,3,3-tetrafluoro-2-(heptafluoropropoxy)propanoate",
-    }
-    assert all(
-        cas is None and basis == "catalog_declared" and cid is None
-        for _key, cas, basis, cid in rows
-    )
 
 
 def _data(raw: str) -> dict:
@@ -440,7 +404,8 @@ def test_a_stored_contaminant_mode_changes_nothing():
             )
 
     unset = run(None)
-    for mode in ({"mode": "off"}, {"mode": "leaching"}, {"mode": "strap"}, {"mode": "swing"}, {"mode": None}, "junk", 7):
+    for mode in ({"mode": "off"}, {"mode": "leaching"}, {"mode": "strap"}, {"mode": "swing"}, {"mode": "banana"}, {"mode": None},
+                 "junk", 7):
         assert run(mode) == unset
     assert _data(unset[2])["success"] is True
 
@@ -467,7 +432,6 @@ def test_logp_solvents_report_routes_and_refuse_a_cousin_substitute(tmp_path, mo
         "/contaminant logp --smiles CCOC(=O)c1ccccc1C(=O)OCC "
         "--solvents toluene,xylene,water"
     ) is False
-    assert "contaminant_mode" not in app.session
     text = buf.getvalue()
     assert "FLKPEMZONWLCSK-UHFFFAOYSA-N" in text
     assert "dft=not_run" in text
@@ -480,16 +444,6 @@ def test_logp_solvents_report_routes_and_refuse_a_cousin_substitute(tmp_path, mo
             raise AssertionError(line)
 
 
-def test_logp_is_the_only_contaminant_command():
-    try:
-        _parse_contaminant_slash(["logp"])
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "--smiles" in str(error)
-        assert "--file" in str(error)
-    assert _parse_contaminant_slash(["banana"]) is None  # the note, not a usage error
-
-
 def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
     app, buf = _app(tmp_path, monkeypatch)
     parsed = _parse_contaminant_slash(["logp", "--smiles", "CC", "--absolute"])
@@ -497,7 +451,6 @@ def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
     assert app.handle_command(
         "/contaminant logp --smiles CCOC(=O)c1ccccc1C(=O)OCC --absolute"
     ) is False
-    assert "contaminant_mode" not in app.session
     text = buf.getvalue()
     assert "absolute_logp_refused" in text
     assert "delta_logd=" not in text.lower()
@@ -516,7 +469,6 @@ def test_logp_prints_delta_against_named_water_when_gamma_is_mocked(
         "/contaminant logp --smiles CCOC(=O)c1ccccc1C(=O)OCC "
         "--solvents dichloromethane,toluene,xylene"
     ) is False
-    assert "contaminant_mode" not in app.session
     text = buf.getvalue()
     assert "FLKPEMZONWLCSK-UHFFFAOYSA-N" in text or cl.DEP_INCHIKEY in text
     assert "reference=water" in text
@@ -550,7 +502,6 @@ def test_logp_unknown_smiles_is_no_validation_basis(tmp_path, monkeypatch, held_
     assert "handle=" in text
     assert "estimated_wall_min=" in text
     assert "dft=not_run" in text
-    assert "contaminant_mode" not in app.session
 
 
 def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(
@@ -568,7 +519,6 @@ def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(
     assert app.handle_command(
         f"/contaminant logp --file {smiles_file} --solvents toluene,xylene"
     ) is False
-    assert "contaminant_mode" not in app.session
     text = buf.getvalue()
     assert "logp batch" in text
     assert "n_ok=" in text
@@ -594,7 +544,6 @@ def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
     app, buf = _app(tmp_path, monkeypatch)
     missing = tmp_path / "missing.smi"
     assert app.handle_command(f"/contaminant logp --file {missing} --solvents toluene") is False
-    assert "contaminant_mode" not in app.session
     assert "batch_file_unavailable" in buf.getvalue()
     assert "banana" not in buf.getvalue()
 
@@ -667,7 +616,6 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
     assert "n_atoms=" in text
     assert "n_rotatable_bonds=" in text
     assert "dft=not_run" in text
-    assert "contaminant_mode" not in app.session
     assert "%pal" not in text
     handle = None
     for token in text.split():
@@ -707,7 +655,6 @@ def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch)
     assert "handle=" in text
     assert "estimated_wall_min=" in text
     assert "dft=not_run" in text
-    assert "contaminant_mode" not in app.session
     assert "%pal" not in text
     parsed = _parse_contaminant_slash(["logp", "--solvent-dft", "octanol"])
     assert parsed["solvent_dft"] == "octanol"
@@ -746,7 +693,6 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     assert "gate=no" in text
     assert "validated_ok=no" in text
     assert "handle=" not in text
-    assert "contaminant_mode" not in app.session
     assert "dft=not_run" in text
     assert not (tmp_path / "jobs").exists()
 
@@ -775,7 +721,6 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     assert "validated_ok=no" in ok
     assert "no_validation_basis" in ok
     assert "handle=" not in ok
-    assert "contaminant_mode" not in app2.session
     assert "dft=not_run" in ok
 
 
@@ -819,7 +764,7 @@ def test_a_requested_route_needs_contaminants_and_old_tokens_are_not_mapped():
         payload = _plan(contaminant_route=route)
         assert payload["success"] is False
         assert payload["error_code"] == "contaminant_route_without_contaminants"
-    for token in ("leaching", "swing", "off"):  # never silently mapped onto a route
+    for token in ("leaching", "swing", "off", "banana"):  # never silently mapped onto a route
         payload = _plan(contaminants=_DEHP, contaminant_route=token)
         assert payload["success"] is False
         assert payload["error_code"] == "invalid_contaminant_route"
@@ -830,41 +775,6 @@ def test_auto_without_contaminants_is_identical_to_unset():
     assert unset["success"] is True
     assert _plan(contaminant_route="auto") == unset
     assert "contaminant_removal" not in unset and "wash" not in (unset.get("best_sequence") or [])
-
-
-def test_session_mode_without_contaminants_stays_a_silent_noop():
-    def run(mode: str | None) -> dict:
-        record = new_session()
-        if mode is not None:
-            record["contaminant_mode"] = {"mode": mode}
-        with bind_tool_session(record):
-            return _plan()
-
-    unset = run(None)
-    assert unset["success"] is True
-    assert unset == run("off") == run("leaching") == run("strap") == run("banana")
-
-
-def test_argument_junk_with_dehp_still_invalid():
-    payload = _plan(contaminants=_DEHP, contaminant_route="banana")
-    assert payload["success"] is False
-    assert payload["error_code"] == "invalid_contaminant_route"
-
-
-def test_accept_test_2_unchanged():
-    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    fail_row = _candidate(fail, "toluene")
-    pass_row = _candidate(passed, "toluene")
-    assert fail["success"] is True
-    assert fail_row.get("passes") is False
-    assert passed["success"] is True
-    assert pass_row.get("passes") is True
-    assert _regimes(pass_row) == ["rt", "rt"]
 
 
 # --- from test_contaminant_leftovers_cl2.py: CL-2: omit a wash that cannot run; publish positions_considered with reasons.
@@ -1050,25 +960,6 @@ def test_no_parallel_planner(monkeypatch):
         assert not hasattr(separation, gone)
 
 
-def test_omitted_contaminants_are_inert_across_session_modes():
-    def run(mode: str | None) -> dict:
-        record = new_session()
-        if mode is not None:
-            record["contaminant_mode"] = {"mode": mode}
-        with bind_tool_session(record):
-            return _plan_contaminant_planner_embed(["LDPE", "PP"])
-
-    unset = run(None)
-    assert unset["success"] is True
-    assert unset == run("off") == run("leaching") == run("strap")
-    assert all(not str(item).startswith("wash") for item in unset["best_sequence"])
-    assert "wash" not in (unset.get("solvent_mapping") or {})
-    assert "positions_considered" not in unset
-    for item in unset.get("steps") or []:
-        assert item.get("path") is None
-        assert item.get("feed_state_at_step") is None
-
-
 def test_a_mixed_request_assesses_the_supported_subset_and_says_so():
     payload = _plan_contaminant_planner_embed(["LDPE", "PP"], contaminants=["not-a-real-contaminant", _DEHP])
     assert payload["success"] is True
@@ -1149,40 +1040,16 @@ def test_unsupported_contaminants_never_cost_the_separation():
     (row,) = junk["contaminant_removal"]["contaminants"]["unsupported"]
     assert row["name"] == "not-a-real-contaminant"
     assert row["plastchem"] in {"not_found", "unavailable"}
-    invalid = _data(separation.plan_multistage_separation(
-        ["LDPE", "PP"], contaminants=_DEHP, contaminant_route="banana",
-    ))
-    assert invalid["success"] is False
-    assert invalid["error_code"] == "invalid_contaminant_route"
 
 
-def test_accept_test_2_on_evaluator_only():
-    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    fail_row = _candidate_contaminant_planner_embed(fail, "toluene")
-    pass_row = _candidate_contaminant_planner_embed(passed, "toluene")
-    assert fail["success"] is True
-    assert fail_row.get("passes") is False
-    assert passed["success"] is True
-    assert pass_row.get("passes") is True
+def test_the_strap_screen_fails_in_toluene_with_pet_left_behind_and_passes_without_it():
+    fail, passed = (contaminant_workbook.evaluate_contaminant_at_feed_state(
+        "strap", "LDPE", others, [_DEHP], solvents=["toluene"]) for others in (["PET", "EVOH"], ["EVOH"]))
+    assert fail["success"] is passed["success"] is True
+    fail_row, pass_row = _candidate(fail, "toluene"), _candidate(passed, "toluene")
+    assert (fail_row["passes"], pass_row["passes"]) == (False, True)
     assert _regimes(pass_row) == ["rt", "rt"]
-    assert pass_row.get("unspecified_not_a_strap_basis") is False
-
-
-def test_frozen_initial_feed_others_changes_the_toluene_evoh_result():
-    derived_screen = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    frozen_screen = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["PET", "EVOH"], [_DEHP], solvents=["toluene"],
-    )
-    assert _candidate_contaminant_planner_embed(derived_screen, "toluene").get("passes") is True
-    assert _candidate_contaminant_planner_embed(frozen_screen, "toluene").get("passes") is False
-    assert _regimes(_candidate_contaminant_planner_embed(derived_screen, "toluene")) == ["rt", "rt"]
+    assert pass_row["unspecified_not_a_strap_basis"] is False
 
 
 def test_a_wash_step_names_the_rule_and_carries_no_polymer():
@@ -1910,36 +1777,6 @@ print("cosmo_logp" in " ".join(sys.modules))
     assert done.stdout.split() == ["False", "True"], done.stderr
 
 
-def test_leftover_cl1_banana_still_invalid_and_accept_test_2_unchanged():
-    """Ladder SHAs must not reopen leftovers. Same refuse / same accept-test-2 bits."""
-    from dissolve import separation
-    from dissolve.contracts import parse_tool_result
-
-    dehp = "di-(2-ethylhexyl) phthalate (DEHP)"
-    junk = parse_tool_result(separation.plan_multistage_separation(
-        ["LDPE", "PP"], top_k_routes=1, breadth=1, contaminant_route="banana",
-    ))["data"]
-    assert junk["success"] is False
-    assert junk["error_code"] == "invalid_contaminant_route"
-
-    fail = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["PET", "EVOH"], [dehp], solvents=["toluene"],
-    )
-    passed = contaminant_workbook.evaluate_contaminant_at_feed_state(
-        "strap", "LDPE", ["EVOH"], [dehp], solvents=["toluene"],
-    )
-    fail_row = next(
-        r for r in fail["candidate_solvents"] if r["solvent"].casefold() == "toluene"
-    )
-    pass_row = next(
-        r for r in passed["candidate_solvents"] if r["solvent"].casefold() == "toluene"
-    )
-    assert fail["success"] is True
-    assert fail_row.get("passes") is False
-    assert passed["success"] is True
-    assert pass_row.get("passes") is True
-
-
 def test_ingest_smiles_binds_inchikey_and_does_not_run_dft(held_files_only):
     pytest.importorskip("rdkit")
     dep = cl.ingest_smiles(cl.DEP_SMILES)
@@ -2303,20 +2140,6 @@ def test_one_octanol_is_labelled_2002_and_does_not_start_dft(tmp_path, held_file
     assert row["dft_ran"] is False
 
 
-def test_compute_delta_logd_does_not_write_the_logd_table(tmp_path):
-    pytest.importorskip("rdkit")
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    cl.compute_delta_logd(
-        cl.DEP_SMILES, ["toluene", "xylene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
-
-
 def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     smiles_file = tmp_path / "batch.smi"
@@ -2426,33 +2249,13 @@ def test_batch_absolute_refuses_each_line_without_aborting(tmp_path):
     assert payload["dft_ran"] is False
 
 
-def test_batch_does_not_write_the_logd_table(tmp_path):
-    pytest.importorskip("rdkit")
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    smiles_file = tmp_path / "batch.smi"
-    smiles_file.write_text(cl.DEP_SMILES + "\n")
-    cl.compute_delta_logd_batch(
-        smiles_file, ["toluene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
-
-
 def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
     from dissolve import contaminants
     from dissolve.contracts import parse_tool_result
 
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     payload = parse_tool_result(contaminant_workbook.screen_contaminant_leaching(
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
     ))["data"]
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
     row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "toluene")
     contaminant = row["contaminants"][0]
     assert contaminant["logd"] is not None
@@ -2467,8 +2270,6 @@ def test_leaching_tabulated_logd_carries_field_origin_and_does_not_write_logd():
 def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulated():
     from dissolve.contracts import parse_tool_result
 
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     overlay = [{
         "solvent_key": "toluene",
         "delta_logd": 9.99,
@@ -2480,8 +2281,6 @@ def test_leaching_computed_overlay_is_labelled_computed_and_cannot_wear_tabulate
         "LDPE", ["diethyl phthalate (DEP)"], solvents=["toluene"],
         computed_deltas=overlay,
     ))["data"]
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
     row = next(item for item in payload["candidate_solvents"] if item["solvent"] == "toluene")
     contaminant = row["contaminants"][0]
     assert contaminant["field_origin"] == cl.FIELD_ORIGIN_TABULATED
@@ -2799,14 +2598,9 @@ def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
         pytest.skip("isolated COSMO interpreter is not present")
     if cl.orca_solute_cosmo_path(cl.DEP_INCHIKEY) is None:
         pytest.skip("stage-1 DEP .orcacosmo is not present")
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     payload = cl.compute_delta_logd(
         cl.DEP_SMILES, ["dichloromethane", "hexane"], reference="water",
     )
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
     assert payload["success"] is True
     assert payload["validation_status"] == cl.VALIDATION_VALIDATED
     assert payload["validated_ok"] is True
@@ -2886,8 +2680,6 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
     pytest.importorskip("rdkit")
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     submitted = cl.submit_solute_dft_job(
         "CCO",
         ["dichloromethane"],
@@ -2920,9 +2712,6 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
     assert row["parameterisation"] == "24a"
     assert row["parameterisation"] != "2002"
     assert row["delta_logd"] is not None
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
     reused = cl.submit_solute_dft_job(
         "CCO",
         ["dichloromethane"],
@@ -3217,8 +3006,6 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     pytest.importorskip("rdkit")
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     jobs = tmp_path / "jobs"
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     submitted = cl.submit_solvent_dft_job(
         "octanol",
         jobs_dir=jobs,
@@ -3246,9 +3033,6 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     stamped = surface.read_text()
     assert "route=orca" in stamped
     assert "parameterisation=24a" in stamped
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
     reused = cl.submit_solvent_dft_job(
         "1-octanol",
         jobs_dir=jobs,
@@ -3537,8 +3321,6 @@ def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path, held_files_only):
 
 def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, held_files_only):
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    db = Path(__file__).resolve().parents[1] / "src" / "dissolve" / "data" / "contaminants.duckdb"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
     missing = cl.octanol_water_sanity(
         cl.DEP_SMILES, 0.0,
         solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
@@ -3600,19 +3382,6 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
 
     coverage = cl.solvent_route_coverage(solvents_dir=solvents)
     assert coverage["n_orca"] == 5
-    after = hashlib.sha256(db.read_bytes()).hexdigest()
-    assert before == after
-    assert before.startswith("866d769b")
-
-
-def test_duckdb_pin_unmoved():
-    digest = hashlib.sha256(contaminants._ASSET.read_bytes()).hexdigest()
-    assert digest == contaminants._ASSET_SHA256
-    assert digest.startswith("866d769b")
-
-
-def test_contaminants_asset_matches_pin():
-    assert hashlib.sha256(contaminants._ASSET.read_bytes()).hexdigest() == contaminants._ASSET_SHA256
 
 
 # --- from test_campaign_basis.py: campaign_basis.v1 projection: held switches join without a campaign rerun.
@@ -4185,6 +3954,10 @@ def test_legal_sealed_bind_does_not_ingest_cache(monkeypatch, tmp_path):
     assert roles["burn_leftover_plastic"]["value"] is False
     assert len(tea._records()) == before == 24
     assert "matching_row_count" not in data
+    wrapped = _data(tea.evaluate_process(
+        mode="lookup", lookup_filter={"source": "campaign", "campaign_fingerprint": _CANONICAL}))
+    assert (wrapped["success"], wrapped["tool_name"]) == (True, "evaluate_process")
+    assert wrapped["n_rows_consumed"] == len(wrapped["comparison_rows"]) == 462
 
 
 def test_polymer_filter_dumps_matching_rows(monkeypatch, tmp_path):

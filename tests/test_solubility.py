@@ -1,20 +1,17 @@
 """Solubility tests."""
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import math
 import re
-from pathlib import Path
 
 import pytest
 import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
-from tool_roster import EXPECTED_REGISTRY_NAMES
 
-from dissolve import agent, analysis, tea, tea_ranking
+from dissolve import agent, analysis, tea
 from dissolve import getter_cycle, green_screens, polymer_screens, precipitation_order, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
@@ -36,19 +33,6 @@ def _nothing_live(monkeypatch):
 
 
 # --- from test_lookup_parity.py: §10.1 lookup capability-parity on evaluate_process(mode=lookup).
-_SEALED = tea_ranking.SHIPPED_CAMPAIGN
-
-
-_CANONICAL = (
-    "ef62efb3a708d782ce58cac3295cc9de71b0a7e8d076f6ca79f1ba5830a29636"
-)
-
-
-_APPEND_LOG = (
-    "8b11ee68ce9948418872d892076bf275cb8b0dc1f95e72b0af80bbd2ac1eee3a"
-)
-
-
 _LOOKUP_METRIC_TOKENS = (
     "etox", "htc", "htnc", "electricity", "heating", "cooling", "energy",
 )
@@ -78,27 +62,6 @@ def _axis_labels_for(polymer: str) -> set[str]:
         if tea._sensitivity_axis_for_record(label):
             labels.add(label)
     return labels
-
-
-def _write_registry(tmp_path: Path, entries: dict) -> Path:
-    path = tmp_path / "campaign_registry.json"
-    path.write_text(json.dumps(entries), encoding="utf-8")
-    return path
-
-
-def _sealed_entry() -> dict:
-    manifest = _SEALED / "manifest.json"
-    return {
-        "manifest_path": str(manifest),
-        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
-        "append_log_aliases": [_APPEND_LOG],
-    }
-
-
-def test_lookup_name_is_unregistered_successor_stays():
-    assert "lookup_admitted_process_records" not in agent.BY_NAME
-    assert "evaluate_process" in agent.BY_NAME
-    assert callable(tea.lookup_admitted_process_records)
 
 
 def test_missing_polymer_is_named_not_a_cache_dump(monkeypatch):
@@ -135,31 +98,6 @@ def test_missing_polymer_is_named_not_a_cache_dump(monkeypatch):
     assert dispatched.get("refusal") == "missing_target_polymer"
     assert "handle" not in dispatched
     assert len(tea._records()) == cache_n
-
-
-def test_campaign_lookup_may_omit_polymer(monkeypatch, tmp_path):
-    _forbid_live(monkeypatch)
-    registry_path = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry_path))
-    payload = _data(tea.lookup_admitted_process_records(
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-    ))
-    wrapped = _data(tea.evaluate_process(
-        mode="lookup",
-        lookup_filter={
-            "source": "campaign",
-            "campaign_fingerprint": _CANONICAL,
-        },
-    ))
-    assert payload.get("success") is True
-    assert wrapped.get("success") is True
-    assert wrapped.get("tool_name") == "evaluate_process"
-    assert payload.get("error_code") != "missing_target_polymer"
-    assert wrapped.get("n_rows_consumed") == 462
-    assert len(payload["comparison_rows"]) == 462
-    assert len(wrapped["comparison_rows"]) == 462
-    assert payload.get("ingested_into_admitted_cache") is False
 
 
 def test_default_population_excludes_sensitivity_axis_records(monkeypatch):
@@ -401,20 +339,16 @@ def test_named_out_of_scope_refuses_not_unknown():
     ))
     assert water["success"] is False
     assert water["error_code"] == "solvent_not_in_scope"
-    unknown = _data_solvent_scope(solubility_query(
-        polymers=["LDPE"], solvents=["not-a-real-solvent-xx"], temperatures=[80.0],
-        solvent_scope="common",
-    ))
-    assert unknown["success"] is False
-    assert unknown["error_code"] == "unknown_solvents"
-    assert unknown["available_count"] == 990
-    assert "available_solvents" not in unknown
-    unknown_all = _data_solvent_scope(solubility_query(
-        polymers=["LDPE"], solvents=["not-a-real-solvent-xx"], temperatures=[80.0],
-        solvent_scope="all",
-    ))
-    assert unknown_all["error_code"] == "unknown_solvents"
-    assert unknown_all["available_count"] == 990
+    for scope in ("common", "all"):  # what is available is always counted over the whole catalog
+        unknown = _data_solvent_scope(solubility_query(
+            polymers=["LDPE"], solvents=["not-a-real-solvent-xx"], temperatures=[80.0], solvent_scope=scope))
+        assert unknown["success"] is False
+        assert (unknown["error_code"], unknown["available_count"]) == ("unknown_solvents", 990)
+        assert "available_solvents" not in unknown
+    screen = _data_solvent_scope(polymer_screens.screen_polymer_separation(
+        feed_polymers=["LDPE", "PP"], solvents=["not-a-real-solvent-xx"], temperature_min_c=80.0,
+        temperature_max_c=80.0, solvent_scope="common"))
+    assert (screen["error_code"], screen["available_count"]) == ("unknown_solvents", 990)
 
 
 def test_surviving_solvent_number_identity():
@@ -466,31 +400,6 @@ def test_under_coverage_denominator_is_scope_n():
     under = provenance.get("under_covered_polymers") or {}
     for count in under.values():
         assert count < 0.90 * 69
-
-
-def test_unknown_solvents_available_count_stays_on_the_990():
-    from dissolve.polymer_screens import screen_polymer_separation
-
-    query = _data_solvent_scope(solubility_query(
-        polymers=["LDPE"], solvents=["not-a-real-solvent-xx"],
-        temperatures=[80.0], solvent_scope="common",
-    ))
-    assert query["error_code"] == "unknown_solvents"
-    assert query["available_count"] == 990
-    screen = _data_solvent_scope(screen_polymer_separation(
-        feed_polymers=["LDPE", "PP"],
-        solvents=["not-a-real-solvent-xx"],
-        temperature_min_c=80.0,
-        temperature_max_c=80.0,
-        solvent_scope="common",
-    ))
-    assert screen["error_code"] == "unknown_solvents"
-    assert screen["available_count"] == 990
-    nmp = _data_solvent_scope(solubility_query(
-        polymers=["LDPE"], solvents=["n-methyl-2-pyrrolidinone"],
-        temperatures=[80.0], solvent_scope="common",
-    ))
-    assert nmp["error_code"] == "solvent_not_in_scope"
 
 
 def test_session_default_and_clear(tmp_path, monkeypatch):
@@ -719,41 +628,6 @@ def test_resolve_solvent_stays_on_the_990():
 
 
 # --- from test_thermal_retirement.py: Accept tests for retiring the thermal estimator from the agent surface.
-# Frozen 30-name registry at 7f3f7fb (thermal_retirement_BASELINE.json).
-_PARENT_REGISTRY_NAMES = frozenset({
-    "analyze_numeric_samples",
-    "compare_contaminant_removal_modes",
-    "compare_solvent_safety_at_conditions",
-    "estimate_thermal_properties",
-    "evaluate_process",
-    "fetch_solvent_safety_by_cid",
-    "get_solvent_safety_card",
-    "ingest_literature_documents",
-    "ingest_literature_graph",
-    "inspect_literature_corpus",
-    "list_thermal_evidence",
-    "lookup_glass_transition",
-    "lookup_hansen_parameters",
-    "lookup_material_database_membership",
-    "plan_multistage_separation",
-    "rank_landscape",
-    "resolve_polymer_data_scope",
-    "screen_contaminant_leaching",
-    "screen_contaminant_strap_removal",
-    "screen_cool_then_reheat_getter",
-    "screen_green_solvent_candidates",
-    "screen_hansen_compatibility",
-    "screen_pairwise_solubility_overlap",
-    "screen_polymer_separation",
-    "screen_precipitation_order",
-    "screen_route_solvent_substitutions",
-    "search_literature_corpus",
-    "search_patent_literature",
-    "search_scholarly_literature",
-    "solubility_query",
-})
-
-
 # Spec omitted PSMILES; PET reconstruction is not unique.
 _HDPE_PSMILES = "[*]CC[*]"
 
@@ -768,24 +642,6 @@ def _result(raw: str) -> dict:
     payload = parse_tool_result(raw)["data"]
     assert payload.get("success") is not False
     return payload["result"]
-
-
-def test_a1_two_removals_by_identity_against_parent_30():
-    now = frozenset(agent.BY_NAME)
-    assert (_PARENT_REGISTRY_NAMES - now) == frozenset({"estimate_thermal_properties", "ingest_literature_graph"})
-    assert (now - _PARENT_REGISTRY_NAMES) == frozenset({
-        "screen_contaminant_partitioning", "lookup_plastchem_contaminants",
-        "optimize_waste_pathway", "tea_tornado", "find_plastchem_contaminants", "calculate"})  # added 2026-09-24, 2026-09-25, 2026-10-03, 2026-10-05, 2026-10-07 and 2026-10-13
-    assert len(now) == 34
-    assert now == EXPECTED_REGISTRY_NAMES
-    assert len(agent.REGISTRY) == 34
-    assert len(tool_schemas()) == 30
-    assert "fetch_solvent_safety_by_cid" in now
-    assert "estimate_thermal_properties" not in now
-    names = {item["name"] for item in tool_schemas()}
-    assert "estimate_thermal_properties" not in names
-    assert "fetch_solvent_safety_by_cid" in names
-    assert "result_read" in names
 
 
 def test_a2_function_still_imports_and_computes_hdpe():

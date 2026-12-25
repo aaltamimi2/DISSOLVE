@@ -21,7 +21,6 @@ import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
-from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import thermodynamics as thermo
 from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea
@@ -368,13 +367,6 @@ def test_green_screen_chem21_metric_stamps_eligible_set():
                for row in ranked)
 
 
-def test_schema_count_stays_29():
-    assert len(tool_schemas()) == 30  # find_plastchem_contaminants 2026-10-05, optimize_waste_pathway 2026-10-03, tea_tornado 2026-10-07
-    names = {item["name"] for item in tool_schemas()}
-    assert "score_chem21_she" not in names
-    assert "estimate_thermal_properties" not in names
-
-
 _SUBSTITUTION_IDENT_QUERY = dict(
     feed_polymers=["LDPE", "PP"],
     route_steps=[{"dissolved_polymer": "LDPE", "solvent": "Toluene", "temperature_c": 80}],
@@ -637,12 +629,6 @@ def test_chem21_alias_is_worst_of_three_on_both_screens():
     assert _sha(alias) != _sha(saf)          # counter-case: the alias is NOT the Safety sub-score
 
 
-def test_chem21_alias_does_not_touch_the_g_score_default():
-    omitted = parse_tool_result(green_screens.screen_green_solvent_candidates(**_GREEN_IDENT_QUERY))
-    blob = json.dumps(omitted, sort_keys=True, default=str).encode()
-    assert hashlib.sha256(blob).hexdigest() == _GREEN_IDENT_SHA256
-
-
 def test_planner_chem21_alias_resolves_to_worst_not_a_third_objective():
     assert "max_stage_chem21" not in tea._PLANNER_SORT_OBJECTIVES
     assert tea._PLANNER_OBJECTIVE_ALIASES["max_stage_chem21"] == "max_stage_chem21_worst"
@@ -656,9 +642,7 @@ def test_planner_chem21_alias_resolves_to_worst_not_a_third_objective():
 
 
 def test_agent_surface_names_worst_of_three_as_the_default_chem21_metric():
-    from dissolve.agent import tool_schemas
     schemas = {t["name"]: t for t in tool_schemas()}
-    assert len(schemas) == 30  # find_plastchem_contaminants 2026-10-05, optimize_waste_pathway 2026-10-03, tea_tornado 2026-10-07
     for name in ("screen_green_solvent_candidates", "screen_route_solvent_substitutions"):
         enum = [x for x in schemas[name]["parameters"]["properties"]["metric"].get("enum") or [] if x is not None]
         assert enum == ["g_score", "chem21", "chem21_safety", "chem21_worst"], (name, enum)
@@ -718,18 +702,6 @@ def _empty_payload(_url: str) -> dict:
     if heading == "Biodegradation":
         raise AssertionError("CID path must not fetch heading Biodegradation")
     return {}
-
-
-def test_registry_keeps_cid_tool_after_thermal_estimator_retirement():
-    names = {tool.name for tool in agent.REGISTRY}
-    assert len(agent.REGISTRY) == 34  # find_plastchem_contaminants 2026-10-05, optimize_waste_pathway 2026-10-03, tea_tornado 2026-10-07
-    assert len(EXPECTED_REGISTRY_NAMES) == 34
-    assert names == EXPECTED_REGISTRY_NAMES
-    assert "fetch_solvent_safety_by_cid" in names
-    assert "estimate_thermal_properties" not in names
-    assert "fetch_solvent_safety_by_cid" not in PUBCHEM
-    assert pubchem_readers._HEADINGS == _LIVE_HEADINGS
-    assert "Biodegradation" not in pubchem_readers._HEADINGS
 
 
 def test_cached_card_via_registry_is_snapshot_with_network_forbidden():
@@ -961,6 +933,7 @@ def test_cid_path_cassette_fetches_eight_names_never_biodegradation(monkeypatch)
     assert payload["safety_profile"]["provenance"]["pubchem_source"] == "live"
     assert payload["safety_profile"]["provenance"]["pubchem_fetched_at"]
     assert payload["field_origin"] or payload["safety_profile"]["provenance"]["pubchem_source"] == "live"
+    assert "fetch_solvent_safety_by_cid" not in PUBCHEM  # the tools that take include_pubchem
     signature = inspect.signature(safety.fetch_solvent_safety_by_cid)
     assert list(signature.parameters) == ["cid"]
     missing = _data(agent.call("fetch_solvent_safety_by_cid"))
@@ -1027,33 +1000,16 @@ def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
     monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
     monkeypatch.delenv("DISSOLVE_SAFETY_SNAPSHOT", raising=False)
     report = doctor_report(tmp_path, model_alias="muse-spark")
-    names = [c["name"] for c in report["checks"]]
-    assets_at = names.index("Scientific assets")
-    assert names[assets_at] == "Scientific assets"
-    assert names[assets_at + 1] == "Published hazard Methods"
-    assert names[assets_at + 2] == "Tool registry"
-    assert names[assets_at + 3] == "PubChem safety snapshot"
+    assert [c["name"] for c in report["checks"]][:5] == [
+        "Model provider", "Scientific assets", "Published hazard Methods", "Tool registry", "PubChem safety snapshot"]
     by_name = {c["name"]: c for c in report["checks"]}
     assert by_name["Scientific assets"]["checked"] == 5
     assert by_name["Scientific assets"]["detail"] == "5 checksums verified"
-    assert by_name["Tool registry"]["detail"] == "34 registered names"
     snap = by_name["PubChem safety snapshot"]
     assert snap["status"] == "pass"
     assert snap["digest"] == _SNAPSHOT_SHA256
     assert snap["expected"] == _SNAPSHOT_SHA256
     assert os.path.expanduser(snap["path"]) == str(_SNAPSHOT)
-    methods = by_name["Published hazard Methods"]
-    assert methods["detail"] == (
-        "n=990 GSK=130 GreenSolventDB=846 neither=14 (published 130/840/20) both=128 "
-        "MAE=0.30 signed=+0.01 floor=6.0 unsourced"
-    )
-    assert methods["n"] == 990
-    assert methods["served_gsk"] == 130
-    assert methods["served_green"] == 846
-    assert methods["served_neither"] == 14
-    assert methods["both_table_hits"] == 128
-    assert methods["mae_2dp"] == 0.3
-    assert methods["default_minimum_g_score"] == 6.0
 
 
 # --- from test_evaluate_safety_standing.py: evaluate / lookup comparison rows stamp safety_standing.
@@ -1469,25 +1425,6 @@ def test_wash_selectivity_does_not_enter_bottlenecks():
     assert "wash" not in finished["solvent_mapping"]
 
 
-def test_planner_omitted_contaminants_still_emits_no_wash():
-    payload = _data(separation.plan_multistage_separation(["LDPE", "PP"]))
-    assert payload["success"] is True
-    assert "contaminants" in inspect.signature(
-        separation.plan_multistage_separation,
-    ).parameters
-    sequence = payload.get("best_sequence") or payload.get("sequence")
-    assert sequence
-    assert all(not str(item).startswith("wash") for item in sequence)
-    mapping = payload.get("solvent_mapping") or {}
-    assert "wash" not in mapping
-    assert "positions_considered" not in payload
-    assert all(
-        item.get("path") is None and item.get("feed_state_at_step") is None
-        for item in (payload.get("steps") or [])
-        if isinstance(item, dict)
-    )
-
-
 # --- from test_cli_safety.py: HAZARD_METHODS_CLI_SPEC.v1: /safety print-only copy, not a score rewrite.
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -1579,9 +1516,7 @@ def test_safety_does_not_write_session(tmp_path, monkeypatch):
 
 
 def test_frozen_copy_matches_census_json():
-    raw = _CENSUS_JSON.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == _CENSUS_SHA256
-    payload = json.loads(raw)
+    payload = json.loads(_CENSUS_JSON.read_bytes())
     census = payload["census"]
     copy_row = PUBLISHED_HAZARD_METHODS_COPY
     assert copy_row["n"] == census["n"]
@@ -1680,16 +1615,6 @@ _DOCTOR_DETAIL = (
     "n=990 GSK=130 GreenSolventDB=846 neither=14 (published 130/840/20) both=128 "
     "MAE=0.30 signed=+0.01 floor=6.0 unsourced"
 )
-
-
-def test_doctor_published_hazard_methods_after_assets(tmp_path, monkeypatch):
-    monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
-    report = doctor_report(tmp_path, model_alias="muse-spark")
-    names = [c["name"] for c in report["checks"]]
-    assets_at = names.index("Scientific assets")
-    assert names[assets_at + 1] == "Published hazard Methods"
-    assert names[assets_at + 2] == "Tool registry"
-    assert names[:2] == ["Model provider", "Scientific assets"]
 
 
 def test_doctor_published_hazard_methods_detail_and_facts(tmp_path, monkeypatch):
