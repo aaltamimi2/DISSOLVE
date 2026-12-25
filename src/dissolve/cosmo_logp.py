@@ -1047,7 +1047,7 @@ def _orca_solvent_cosmo_candidates(
     stem = ORCA_SOLVENT_FILE_STEMS.get(key)
     if not stem:
         return []
-    root = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_ORCA_ARTIFACTS_DIR
+    root = _artifacts_root(artifacts_dir)
     return [
         root / f"{stem}_cosmo.solute.orcacosmo",
         root / f"{stem}_cosmo.solvent.orcacosmo",
@@ -1067,7 +1067,7 @@ def _orca_solute_cosmo_candidates(
     inchikey: str, *, artifacts_dir: str | Path | None = None,
 ) -> list[Path]:
     """Every path ``orca_solute_cosmo_path`` will accept. Discard must match."""
-    root = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_ORCA_ARTIFACTS_DIR
+    root = _artifacts_root(artifacts_dir)
     stem = SOLUTE_ORCA_STEM_BY_INCHIKEY.get(inchikey)
     candidates: list[Path] = []
     if stem:

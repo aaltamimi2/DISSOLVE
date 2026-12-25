@@ -66,7 +66,6 @@ def held_surfaces(monkeypatch, tmp_path):
     (COSMObase is licensed; new surfaces need ORCA 6), and only their names matter when ln(gamma) is stubbed."""
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(artifacts))
-    monkeypatch.setattr(cl, "DEFAULT_ORCA_ARTIFACTS_DIR", artifacts)
     monkeypatch.setattr(cl, "DEFAULT_COSMOBASE_SOLVENTS_DIR", solvents)
 
 
@@ -2809,6 +2808,21 @@ def _p4c_fake_runner(artifacts: Path):
         assert "1-octanol" not in str(ctx.get("solvents") or [])
         return {"orcacosmo": dest}
     return runner
+
+
+def test_surfaces_are_read_from_the_folder_that_jobs_write_to(tmp_path, monkeypatch):
+    pytest.importorskip("rdkit")
+    named, home = tmp_path / "named", tmp_path / "home"
+    _touch(home / "water_cosmo.solute.orcacosmo")
+    monkeypatch.setattr(cl, "DEFAULT_ORCA_ARTIFACTS_DIR", home)
+    monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(named))
+    job = cl.submit_solute_dft_job("CCO", runner=_p4c_fake_runner(named), background=False)
+    assert cl.orca_solute_cosmo_path(job["inchikey"]) == Path(job["solute_orcacosmo"])
+    assert Path(job["solute_orcacosmo"]).parent == named
+    assert cl.orca_solvent_cosmo_path("water") is None
+    assert cl.orca_solvent_cosmo_path("water", artifacts_dir=home) == home / "water_cosmo.solute.orcacosmo"
+    monkeypatch.delenv(cl.ARTIFACTS_DIR_ENV)
+    assert cl.orca_solvent_cosmo_path("water") == home / "water_cosmo.solute.orcacosmo"
 
 
 def test_p4c_estimate_uses_atom_and_rotor_counts():
