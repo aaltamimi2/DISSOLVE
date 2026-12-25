@@ -9,7 +9,6 @@ import io
 import json
 import math
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -42,18 +41,11 @@ from dissolve.session import (
     new_session,
     store_handle,
 )
+import standin_tea
+from standin_tea import OWN_PLASTICS, needs_own_engine, needs_own_plastics, patch_everywhere, write_pe_package
 
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
-_LIVE_TEA_BLOCKER = tea._live_tea_blocker  # the real check, for the tests of it
-
-
-@pytest.fixture(autouse=True)
-def _live_tea_works(monkeypatch, tmp_path):
-    """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
-    override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
 
 # --- from test_evaluate_process.py: evaluate_process lookup, evaluate, sensitivity, and route.
 _SEALED = tea_ranking.SHIPPED_CAMPAIGN
@@ -79,20 +71,62 @@ def _data(raw: str) -> dict:
     return envelope["data"]
 
 
-def _live_run_fails(monkeypatch, error_type="timeout"):
-    """A confirmed live run that produces no result: its row fails and quotes nothing."""
-    monkeypatch.setattr(tea, "_live", lambda config, timeout_seconds: {
+def _no_result(error_type="timeout"):
+    """A started run that produces no result: its row fails and quotes nothing."""
+    return lambda config, timeout: {
         "success": False, "error_type": error_type, "error": "the live TEA run produced no result",
-    })
+    }
 
 
-def _forbid_live(monkeypatch):
+def _forbid_pair_record(monkeypatch):
+    """A route stage is costed at its own design point, never at another stored plant of the same pair."""
     def forbidden(*args, **kwargs):
-        raise AssertionError("evaluate_process lookup must not start BioSTEAM")
+        raise AssertionError("a stored plant of the same pair must not stand in for the stage")
 
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    patch_everywhere(monkeypatch, tea, "_record_for_pair", forbidden)
+
+
+def _start_a_live_run(mode: str) -> str:
+    """Confirm one plant the store does not hold, through the public tool."""
+    record = _record_by_label("ldpe-route-c1")
+    if mode == "route":
+        composition, route = _one_step_route_from_record(record)
+        return json.dumps(_cost_route(record["config"], composition, route, engine_mode="live", confirm_live_tea=True))
+    sweep = {"parameter": "solvent_price", "values": [0.5]} if mode == "sensitivity" else {}
+    return tea.evaluate_process(
+        mode=mode, process_config=_public_from_record(record), engine_mode="live", confirm_live_tea=True, **sweep,
+    )
+
+
+@pytest.mark.parametrize("mode", ["evaluate", "sensitivity", "route"])
+def test_a_live_run_nobody_planned_fails_the_test(tea_engine, mode):
+    """The guard of this file: a started simulation reaches the stand-in engine, which fails the test at once and,
+    should the error be swallowed, again when the test ends."""
+    with pytest.raises(pytest.fail.Exception, match="a live TEA run was started: LDPE in Dodecane"):
+        _start_a_live_run(mode)
+    assert [config["target_plastic"] for config in tea_engine.sent] == ["LDPE"]
+    with pytest.raises(AssertionError, match="1 live TEA runs were started"):
+        tea_engine.check()
+    tea_engine.unplanned = 0
+
+
+def test_a_planned_live_run_gets_the_whole_configuration_and_serves_its_result(tea_engine):
+    result = {"success": True, "solvent": "Dodecane", "target_plastic": "LDPE", "operations": {},
+              "tea": {"msp_usd_per_kg": 1.5, "tci_usd": 2.0e7, "aoc_usd_per_yr": 3.0e6},
+              "lca": {"gwp_kg_co2e_per_kg": 0.5}}
+    tea_engine.run = lambda config, timeout: result
+    payload = _data(_start_a_live_run("evaluate"))
+    config = _record_by_label("ldpe-route-c1")["config"]
+    assert {name: tea_engine.sent[0][name] for name in config} == config
+    row = payload["comparison_rows"][0]
+    assert (row["success"], row["engine_mode"], row["msp_usd_per_kg"]) == (True, "live", 1.5)
+
+
+def test_the_tea_interpreter_started_any_other_way_fails_the_test(tea_engine):
+    os.spawnv(os.P_WAIT, str(tea_engine.python), [str(tea_engine.python), "worker"])
+    with pytest.raises(AssertionError, match="started outside subprocess.Popen: worker"):
+        tea_engine.check()
+    Path(f"{tea_engine.python}.started").unlink()
 
 
 def _schema(name: str) -> dict:
@@ -194,8 +228,7 @@ def test_schema_uses_two_typed_objects_not_top_level_polymer():
     assert "confirm_live_tea" not in required
 
 
-def test_missing_mode_is_named_envelope(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_missing_mode_is_named_envelope():
     omitted = _data(tea.evaluate_process())
     blank = _data(tea.evaluate_process(mode=""))
     whitespace = _data(tea.evaluate_process(mode="  "))
@@ -210,8 +243,7 @@ def test_missing_mode_is_named_envelope(monkeypatch):
     assert dispatched.get("refusal") == "missing_mode"
 
 
-def test_unknown_mode_lists_closed_set(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_unknown_mode_lists_closed_set():
     for token in ("optimization", "pareto", "sort", "waste"):
         payload = _data(tea.evaluate_process(mode=token))
         assert payload.get("success") is False
@@ -221,8 +253,7 @@ def test_unknown_mode_lists_closed_set(monkeypatch):
         assert payload.get("mode") == token
 
 
-def test_top_level_polymer_is_unknown_extra(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_top_level_polymer_is_unknown_extra():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         target_polymer="LDPE",
@@ -233,8 +264,7 @@ def test_top_level_polymer_is_unknown_extra(monkeypatch):
     assert payload.get("error_code") != "missing_target_polymer"
 
 
-def test_process_config_on_lookup_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_process_config_on_lookup_is_not_applicable():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={"target_polymer": "LDPE"},
@@ -256,8 +286,7 @@ def test_process_config_on_lookup_is_not_applicable(monkeypatch):
     assert batch.get("inapplicable_fields") == ["process_configs"]
 
 
-def test_screening_handoff_on_lookup_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_screening_handoff_on_lookup_is_not_applicable():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={"target_polymer": "LDPE"},
@@ -274,8 +303,7 @@ def test_screening_handoff_on_lookup_is_not_applicable(monkeypatch):
     assert held.get("inapplicable_fields") == ["held_process_basis"]
 
 
-def test_lookup_filter_extra_keys_are_unknown(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_lookup_filter_extra_keys_are_unknown():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={"target_polymer": "LDPE", "msp_usd_per_kg": 1},
@@ -285,8 +313,7 @@ def test_lookup_filter_extra_keys_are_unknown(monkeypatch):
     assert payload.get("extra_keys") == ["msp_usd_per_kg"]
 
 
-def test_lookup_filter_must_be_an_object(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_lookup_filter_must_be_an_object():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter=["LDPE"],
@@ -296,8 +323,7 @@ def test_lookup_filter_must_be_an_object(monkeypatch):
     assert payload.get("field") == "lookup_filter"
 
 
-def test_parameter_on_lookup_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_parameter_on_lookup_is_not_applicable():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={"target_polymer": "LDPE"},
@@ -308,8 +334,7 @@ def test_parameter_on_lookup_is_not_applicable(monkeypatch):
     assert payload.get("inapplicable_fields") == ["parameter"]
 
 
-def test_admitted_cache_lookup_parity_via_filter(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_admitted_cache_lookup_parity_via_filter():
     cache_n = len(tea._records())
     assert cache_n > 0
     direct = _data(tea.lookup_admitted_process_records(
@@ -336,8 +361,7 @@ def test_admitted_cache_lookup_parity_via_filter(monkeypatch):
     assert len(tea._records()) == cache_n
 
 
-def test_sensitivity_selector_stays_on_lookup_filter(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_sensitivity_selector_stays_on_lookup_filter():
     payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={
@@ -353,7 +377,7 @@ def test_sensitivity_selector_stays_on_lookup_filter(monkeypatch):
 
 
 def test_route_missing_handle_is_named_refuse(monkeypatch):
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     payload = _data(tea.evaluate_process(mode="route"))
     assert payload.get("success") is False
     assert payload.get("error_code") == "unknown_handle"
@@ -396,7 +420,6 @@ def test_route_missing_handle_is_named_refuse(monkeypatch):
 
 
 def test_campaign_lookup_via_filter(monkeypatch, tmp_path):
-    _forbid_live(monkeypatch)
     registry_path = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry_path))
     direct = _data(tea.lookup_admitted_process_records(
@@ -416,8 +439,7 @@ def test_campaign_lookup_via_filter(monkeypatch, tmp_path):
     assert _parity_keys(wrapped) == _parity_keys(direct)
 
 
-def test_dispatch_lookup_mode_issues_handle(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_dispatch_lookup_mode_issues_handle():
     session = new_session()
     with bind_tool_session(session):
         out = dispatch(
@@ -512,8 +534,7 @@ def _evaluate_parity(payload: dict) -> dict:
     }
 
 
-def test_evaluate_mode_without_config_is_missing_scenarios(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_evaluate_mode_without_config_is_missing_scenarios():
     payload = _data(tea.evaluate_process(mode="evaluate", engine_mode="auto"))
     assert payload.get("success") is False
     assert payload.get("error_code") == "missing_scenarios"
@@ -524,9 +545,8 @@ def test_evaluate_mode_without_config_is_missing_scenarios(monkeypatch):
     assert dispatched.get("refusal") == "missing_scenarios"
 
 
-def test_evaluate_mode_singular_config_matches_old_name(monkeypatch):
+def test_evaluate_mode_singular_config_matches_old_name():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     twelve = _public_from_record(record)
     direct = _data(tea.evaluate_tea_lca_scenarios(
         [twelve], engine_mode="auto",
@@ -555,7 +575,7 @@ def test_evaluate_mode_singular_config_matches_old_name(monkeypatch):
     assert _evaluate_parity(other)["msps"] != _evaluate_parity(wrapped)["msps"]
 
 
-def test_evaluate_mode_batch_process_configs_matches_old_name(monkeypatch):
+def test_evaluate_mode_batch_process_configs_matches_old_name():
     c1 = _record_with_energy("C1")
     c2 = next(
         item for item in tea._records()
@@ -563,7 +583,6 @@ def test_evaluate_mode_batch_process_configs_matches_old_name(monkeypatch):
         and item["config"]["target_plastic"] == c1["config"]["target_plastic"]
         and item["config"]["solvent"] == c1["config"]["solvent"]
     )
-    _forbid_live(monkeypatch)
     batch = [_public_from_record(c1), _public_from_record(c2)]
     direct = _data(tea.evaluate_tea_lca_scenarios(batch, engine_mode="auto"))
     wrapped = _data(tea.evaluate_process(
@@ -578,10 +597,9 @@ def test_evaluate_mode_batch_process_configs_matches_old_name(monkeypatch):
     assert _evaluate_parity(wrapped)["msps"][0] != _evaluate_parity(wrapped)["msps"][1]
 
 
-def test_evaluate_mode_incomplete_lists_missing_public_fields(monkeypatch):
+def test_evaluate_mode_incomplete_lists_missing_public_fields():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_live(monkeypatch)
     partial = {
         "target_polymer": cfg["target_plastic"],
         "solvent": cfg["solvent"],
@@ -602,9 +620,8 @@ def test_evaluate_mode_incomplete_lists_missing_public_fields(monkeypatch):
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
 
 
-def test_evaluate_mode_temperature_c_is_unknown_extra(monkeypatch):
+def test_evaluate_mode_temperature_c_is_unknown_extra():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(
@@ -638,10 +655,9 @@ def _ingest_must_not_run(*_args, **_kwargs):
 
 
 def test_evaluate_mode_transcript_dict_refuses_unknown_keys_at_ingest(monkeypatch):
-    _forbid_live(monkeypatch)
-    monkeypatch.setattr(tea, "seed_public_process_config", _ingest_must_not_run)
-    monkeypatch.setattr(tea, "_scenario_config", _ingest_must_not_run)
-    monkeypatch.setattr(tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
+    patch_everywhere(monkeypatch, tea, "seed_public_process_config", _ingest_must_not_run)
+    patch_everywhere(monkeypatch, tea, "_scenario_config", _ingest_must_not_run)
+    patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=dict(_TRANSCRIPT_PROCESS_CONFIG),
@@ -658,8 +674,7 @@ def test_evaluate_mode_transcript_dict_refuses_unknown_keys_at_ingest(monkeypatc
 
 
 def test_evaluate_mode_process_configs_transcript_item_refuses(monkeypatch):
-    _forbid_live(monkeypatch)
-    monkeypatch.setattr(tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
+    patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_configs=[dict(_TRANSCRIPT_PROCESS_CONFIG)],
@@ -671,8 +686,7 @@ def test_evaluate_mode_process_configs_transcript_item_refuses(monkeypatch):
     ]
 
 
-def test_evaluate_mode_real_public_names_do_not_refuse_on_field_names(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_evaluate_mode_real_public_names_do_not_refuse_on_field_names():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=dict(_FOUR_PUBLIC_NAMES),
@@ -708,8 +722,7 @@ def test_seed_accepts_real_public_and_internal_names():
 
 def test_evaluate_mode_dual_key_conflict_refuses(monkeypatch):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
-    monkeypatch.setattr(tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
+    patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", _ingest_must_not_run)
     config = _public_from_record(record, target_plastic="HDPE")
     config["target_polymer"] = "LDPE"
     payload = _data(tea.evaluate_process(
@@ -723,9 +736,8 @@ def test_evaluate_mode_dual_key_conflict_refuses(monkeypatch):
     assert collisions[0]["public"] == "target_polymer"
 
 
-def test_evaluate_mode_agreeing_dual_keys_are_not_a_field_name_refusal(monkeypatch):
+def test_evaluate_mode_agreeing_dual_keys_are_not_a_field_name_refusal():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     config = _public_from_record(record)
     config["target_plastic"] = config["target_polymer"]
     payload = _data(tea.evaluate_process(
@@ -737,8 +749,7 @@ def test_evaluate_mode_agreeing_dual_keys_are_not_a_field_name_refusal(monkeypat
     assert payload.get("error_code") != "conflicting_process_field"
 
 
-def test_evaluate_mode_allowed_extras_are_not_unknown(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_evaluate_mode_allowed_extras_are_not_unknown():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config={
@@ -754,9 +765,8 @@ def test_evaluate_mode_allowed_extras_are_not_unknown(monkeypatch):
     assert payload.get("error_code") == "incomplete_process_config"
 
 
-def test_evaluate_mode_screening_temperature_c_still_maps(monkeypatch):
+def test_evaluate_mode_screening_temperature_c_still_maps():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     shortlist = _shortlist(_item_from_record(record))
     item = dict(shortlist["items"][0])
     item["temperature_c"] = item.pop("dissolution_temperature_c")
@@ -770,8 +780,7 @@ def test_evaluate_mode_screening_temperature_c_still_maps(monkeypatch):
     assert payload.get("error_code") != "unknown_process_field"
 
 
-def test_omitting_dissolution_capacity_lists_it_defaulted_at_3(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_omitting_dissolution_capacity_lists_it_defaulted_at_3():
     config = {
         "target_polymer": "LDPE",
         "solvent": "Dodecane",
@@ -787,10 +796,10 @@ def test_omitting_dissolution_capacity_lists_it_defaulted_at_3(monkeypatch):
     assert payload.get("field_origin", {}).get("dissolution_capacity") == "default"
     assert "msp_usd_per_kg" not in payload
     assert "comparison_rows" not in payload
+    assert payload["missing"] == list(tea._NINE_HELD_PUBLIC_FIELDS)
 
 
-def test_named_dissolution_capacity_is_not_a_silent_default(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_named_dissolution_capacity_is_not_a_silent_default():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=dict(_FOUR_PUBLIC_NAMES),
@@ -800,10 +809,10 @@ def test_named_dissolution_capacity_is_not_a_silent_default(monkeypatch):
     assert "dissolution_capacity" not in silent
     assert payload.get("field_origin", {}).get("dissolution_capacity") == "supplied"
     assert len(silent) == 40
+    assert payload["missing"] == [name for name in tea._NINE_HELD_PUBLIC_FIELDS if name != "dissolution_capacity"]
 
 
-def test_transcript_dict_does_not_reach_silent_defaults(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_transcript_dict_does_not_reach_silent_defaults():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=dict(_TRANSCRIPT_PROCESS_CONFIG),
@@ -813,9 +822,8 @@ def test_transcript_dict_does_not_reach_silent_defaults(monkeypatch):
     assert "silently_defaulted" not in payload
 
 
-def test_complete_twelve_success_lists_unnamed_first_run_defaults(monkeypatch):
+def test_complete_twelve_success_lists_unnamed_first_run_defaults():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     config = _public_from_record(record)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -833,9 +841,8 @@ def test_complete_twelve_success_lists_unnamed_first_run_defaults(monkeypatch):
     assert len(silent) == 33
 
 
-def test_complete_twelve_omitting_capacity_lists_default_3_without_msp(monkeypatch):
+def test_complete_twelve_omitting_capacity_lists_default_3_without_msp():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     config = _public_from_record(record)
     config.pop("dissolution_capacity")
     payload = _data(tea.evaluate_process(
@@ -849,8 +856,7 @@ def test_complete_twelve_omitting_capacity_lists_default_3_without_msp(monkeypat
     assert "msp_usd_per_kg" not in payload
 
 
-def test_capacity_alias_is_named_not_defaulted(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_capacity_alias_is_named_not_defaulted():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config={
@@ -862,11 +868,11 @@ def test_capacity_alias_is_named_not_defaulted(monkeypatch):
         engine_mode="auto",
     ))
     assert "dissolution_capacity" not in (payload.get("silently_defaulted") or {})
+    assert payload["missing"] == [name for name in tea._NINE_HELD_PUBLIC_FIELDS if name != "dissolution_capacity"]
 
 
-def test_handoff_from_screen_is_not_overwritten_by_default(monkeypatch):
+def test_handoff_from_screen_is_not_overwritten_by_default():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         screening_shortlist=_shortlist(_item_from_record(record)),
@@ -886,9 +892,8 @@ def test_handoff_from_screen_is_not_overwritten_by_default(monkeypatch):
     assert top.get("lang_factor") == "default"
 
 
-def test_complete_twelve_success_quotes_the_46_field_c1_basis(monkeypatch):
+def test_complete_twelve_success_quotes_the_46_field_c1_basis():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(record),
@@ -905,9 +910,8 @@ def test_complete_twelve_success_quotes_the_46_field_c1_basis(monkeypatch):
     assert payload["comparison_rows"][0].get("msp_usd_per_kg") is not None
 
 
-def test_c2_success_quotes_the_44_field_basis(monkeypatch):
+def test_c2_success_quotes_the_44_field_basis():
     record = _record_with_energy("C2")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(record),
@@ -922,8 +926,7 @@ def test_c2_success_quotes_the_44_field_basis(monkeypatch):
     assert payload["comparison_rows"][0].get("msp_usd_per_kg") is not None
 
 
-def test_four_field_payload_has_no_msp(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_four_field_payload_has_no_msp():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=dict(_FOUR_PUBLIC_NAMES),
@@ -934,6 +937,7 @@ def test_four_field_payload_has_no_msp(monkeypatch):
     assert payload.get("lowest_msp_scenario") is None
     assert "solvent_price_usd_per_kg" not in (payload.get("field_origin") or {})
     assert len(payload.get("process_basis") or []) == 46
+    assert payload["missing"] == [name for name in tea._NINE_HELD_PUBLIC_FIELDS if name != "dissolution_capacity"]
 
 
 def test_confirmation_abort_shape_has_no_msp(tmp_path, monkeypatch):
@@ -954,9 +958,8 @@ def test_confirmation_abort_shape_has_no_msp(tmp_path, monkeypatch):
     assert "comparison_rows" not in abort
 
 
-def test_evaluate_mode_parameter_is_not_applicable(monkeypatch):
+def test_evaluate_mode_parameter_is_not_applicable():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(record),
@@ -968,9 +971,8 @@ def test_evaluate_mode_parameter_is_not_applicable(monkeypatch):
     assert payload.get("error_code") != "tool_not_wired"
 
 
-def test_evaluate_mode_too_many_process_configs(monkeypatch):
+def test_evaluate_mode_too_many_process_configs():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     twelve = _public_from_record(record)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -981,9 +983,8 @@ def test_evaluate_mode_too_many_process_configs(monkeypatch):
     assert payload.get("tool_name") == "evaluate_process"
 
 
-def test_evaluate_mode_shortlist_without_held_lists_the_nine(monkeypatch):
+def test_evaluate_mode_shortlist_without_held_lists_the_nine():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     shortlist = _shortlist(_item_from_record(record))
     direct = _data(tea.evaluate_tea_lca_scenarios(
         screening_shortlist=shortlist, engine_mode="auto",
@@ -1001,9 +1002,8 @@ def test_evaluate_mode_shortlist_without_held_lists_the_nine(monkeypatch):
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
 
 
-def test_evaluate_mode_shortlist_plus_held_matches_old_name(monkeypatch):
+def test_evaluate_mode_shortlist_plus_held_matches_old_name():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     shortlist = _shortlist(_item_from_record(record))
     held = _held_from_record(record)
     direct = _data(tea.evaluate_tea_lca_scenarios(
@@ -1031,9 +1031,8 @@ def test_evaluate_mode_shortlist_plus_held_matches_old_name(monkeypatch):
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
 
 
-def test_evaluate_mode_process_config_and_shortlist_conflict(monkeypatch):
+def test_evaluate_mode_process_config_and_shortlist_conflict():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(record),
@@ -1047,7 +1046,7 @@ def test_evaluate_mode_process_config_and_shortlist_conflict(monkeypatch):
 
 def test_screening_handoff_on_sensitivity_and_route_is_not_applicable(monkeypatch):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     shortlist = _shortlist(_item_from_record(record))
     sensitivity = _data(tea.evaluate_process(
         mode="sensitivity",
@@ -1069,9 +1068,8 @@ def test_screening_handoff_on_sensitivity_and_route_is_not_applicable(monkeypatc
     assert route.get("applicable_mode") == "evaluate"
 
 
-def test_dispatch_evaluate_mode_shortlist_issues_handle(monkeypatch):
+def test_dispatch_evaluate_mode_shortlist_issues_handle():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         out = dispatch(
@@ -1092,9 +1090,8 @@ def test_dispatch_evaluate_mode_shortlist_issues_handle(monkeypatch):
             assert origin[name] == "supplied"
 
 
-def test_evaluate_mode_process_configs_must_be_a_list(monkeypatch):
+def test_evaluate_mode_process_configs_must_be_a_list():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_configs=_public_from_record(record),
@@ -1104,10 +1101,9 @@ def test_evaluate_mode_process_configs_must_be_a_list(monkeypatch):
     assert payload.get("field") == "process_configs"
 
 
-def test_evaluate_mode_inherits_omitted_fields_from_handle(monkeypatch):
+def test_evaluate_mode_inherits_omitted_fields_from_handle():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_process(
@@ -1150,9 +1146,8 @@ def test_evaluate_mode_inherits_omitted_fields_from_handle(monkeypatch):
     assert _evaluate_parity(wrapped) == _evaluate_parity(direct)
 
 
-def test_dispatch_evaluate_mode_issues_handle(monkeypatch):
+def test_dispatch_evaluate_mode_issues_handle():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         out = dispatch(
@@ -1195,8 +1190,7 @@ def _sensitivity_parity(payload: dict) -> dict:
     }
 
 
-def test_sensitivity_mode_without_parameter_is_unsupported(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_sensitivity_mode_without_parameter_is_unsupported():
     payload = _data(tea.evaluate_process(mode="sensitivity"))
     assert payload.get("success") is False
     assert payload.get("error_code") == "unsupported_parameter"
@@ -1204,9 +1198,8 @@ def test_sensitivity_mode_without_parameter_is_unsupported(monkeypatch):
     assert payload.get("tool_name") == "evaluate_process"
 
 
-def test_sensitivity_mode_process_configs_is_not_applicable(monkeypatch):
+def test_sensitivity_mode_process_configs_is_not_applicable():
     record = _route_c1()
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="sensitivity",
         process_configs=[_public_from_record(record)],
@@ -1218,9 +1211,8 @@ def test_sensitivity_mode_process_configs_is_not_applicable(monkeypatch):
     assert payload.get("applicable_mode") == "evaluate"
 
 
-def test_sensitivity_mode_solvent_price_matches_old_name(monkeypatch):
+def test_sensitivity_mode_solvent_price_matches_old_name():
     record = _route_c1()
-    _forbid_live(monkeypatch)
     twelve = _public_from_record(record)
     direct = _data(tea.analyze_tea_sensitivity(
         twelve, parameter="solvent_price", engine_mode="auto",
@@ -1238,10 +1230,9 @@ def test_sensitivity_mode_solvent_price_matches_old_name(monkeypatch):
     assert _sensitivity_parity(wrapped) == _sensitivity_parity(direct)
 
 
-def test_sensitivity_mode_incomplete_lists_missing_public_fields(monkeypatch):
+def test_sensitivity_mode_incomplete_lists_missing_public_fields():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_live(monkeypatch)
     partial = {
         "target_polymer": cfg["target_plastic"],
         "solvent": cfg["solvent"],
@@ -1263,10 +1254,9 @@ def test_sensitivity_mode_incomplete_lists_missing_public_fields(monkeypatch):
     assert _sensitivity_parity(wrapped) == _sensitivity_parity(direct)
 
 
-def test_sensitivity_mode_inherits_baseline_from_evaluate_handle(monkeypatch):
+def test_sensitivity_mode_inherits_baseline_from_evaluate_handle():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_process(
@@ -1313,9 +1303,8 @@ def test_sensitivity_mode_inherits_baseline_from_evaluate_handle(monkeypatch):
     assert _sensitivity_parity(wrapped) == _sensitivity_parity(direct)
 
 
-def test_dispatch_sensitivity_mode_issues_handle(monkeypatch):
+def test_dispatch_sensitivity_mode_issues_handle():
     record = _route_c1()
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         out = dispatch(
@@ -1451,7 +1440,7 @@ def _store_planner_route_handle(session, composition: dict, route: dict) -> str:
 
 
 def test_route_unknown_handle_is_named(monkeypatch):
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         payload = _data(tea.evaluate_process(
@@ -1466,7 +1455,7 @@ def test_route_unknown_handle_is_named(monkeypatch):
 
 def test_route_evaluate_handle_is_not_a_route(monkeypatch):
     record = _route_c1()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_process(
@@ -1492,7 +1481,7 @@ def test_route_evaluate_handle_is_not_a_route(monkeypatch):
 
 def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -1519,7 +1508,7 @@ def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch):
 
 def test_dispatch_route_mode_issues_handle(monkeypatch):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -1550,7 +1539,7 @@ def test_dispatch_route_mode_issues_handle(monkeypatch):
 
 def test_route_mode_row_id_costs_a_real_handle(monkeypatch):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = store_handle(
@@ -1607,7 +1596,7 @@ def test_route_mode_row_id_costs_a_real_handle(monkeypatch):
 def test_route_mode_stage_identity_mismatch(monkeypatch):
     composition, route = _exact_planner_route()
     polymer = str(route["steps"][0]["dissolved_polymer"])
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     real_run = tea._run
 
     def planted(config, engine_mode, timeout_seconds):
@@ -1622,7 +1611,7 @@ def test_route_mode_stage_identity_mismatch(monkeypatch):
         planted_result["target_polymer"] = "PE"
         return planted_result
 
-    monkeypatch.setattr(tea, "_run", planted)
+    patch_everywhere(monkeypatch, tea, "_run", planted)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -1845,14 +1834,12 @@ def test_d8_planner_route_exact_design_point_still_costs(exact_probe):
     assert len(stages) == 1
 
 
-def test_d8_equal_weight_route_refuses_reference_design_point_substitution(
-    monkeypatch, exact_probe,
-):
+def test_d8_equal_weight_route_refuses_reference_design_point_substitution(exact_probe, tea_engine):
     _exact, equal = exact_probe
     unconfirmed = _evaluate(equal)
     assert unconfirmed.get("error_code") == "live_tea_cost_confirmation_required"
     assert unconfirmed.get("n_live") == 1
-    _live_run_fails(monkeypatch, "python_version")
+    tea_engine.run = _no_result("python_version")
     result = _evaluate(equal, confirm_live_tea=True)
 
     assert result.get("success") is False
@@ -1875,9 +1862,7 @@ def test_d8_equal_weight_route_refuses_reference_design_point_substitution(
     )
 
 
-def test_d8_no_pair_route_keeps_generic_process_basis_refusal(
-    monkeypatch, no_pair_probe,
-):
+def test_d8_no_pair_route_keeps_generic_process_basis_refusal(monkeypatch, no_pair_probe, tea_engine):
     contract_results = []
     reference_contract = tea._reference_design_point_contract
 
@@ -1886,10 +1871,10 @@ def test_d8_no_pair_route_keeps_generic_process_basis_refusal(
         contract_results.append((config, result))
         return result
 
-    monkeypatch.setattr(
-        tea, "_reference_design_point_contract", traced_reference_contract,
+    patch_everywhere(
+        monkeypatch, tea, "_reference_design_point_contract", traced_reference_contract,
     )
-    _live_run_fails(monkeypatch, "python_version")
+    tea_engine.run = _no_result("python_version")
     result = _evaluate(no_pair_probe, confirm_live_tea=True)
 
     assert len(contract_results) == 1, (
@@ -2066,14 +2051,10 @@ def test_override_does_not_share_the_serve_key(field, value):
     assert tea._cache_index().get(tea._config_key(overridden)) is None
 
 
-def test_stored_record_is_not_served_for_irr_override_instead_of_the_other_plant(monkeypatch):
+def test_stored_record_is_not_served_for_irr_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("coefficient mismatch must not fall through to live")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, irr=0.15)],
         engine_mode="auto",
@@ -2091,16 +2072,10 @@ def test_stored_record_is_not_served_for_irr_override_instead_of_the_other_plant
     assert irr["requested_value"] == pytest.approx(0.15)
 
 
-def test_stored_record_is_not_served_for_income_tax_override_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_income_tax_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("income_tax mismatch must not fall through to live")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, income_tax=0.30)],
         engine_mode="auto",
@@ -2118,13 +2093,9 @@ def test_stored_record_is_not_served_for_income_tax_override_instead_of_the_othe
     assert tax["requested_value"] == pytest.approx(0.30)
 
 
-def test_cache_evaluate_echoes_projected_income_tax(monkeypatch):
+def test_cache_evaluate_echoes_projected_income_tax():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("default income_tax must hit the cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record)],
         engine_mode="auto",
@@ -2298,15 +2269,11 @@ def test_cache_evaluate_echoes_projected_income_tax(monkeypatch):
     ],
 )
 def test_stored_record_is_not_served_for_override_instead_of_the_other_plant(
-    monkeypatch, message, recorded, requested, field, other_field
+    message, recorded, requested, field, other_field,
 ):
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(message)
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(
         tea.evaluate_tea_lca_scenarios(
             [_public_from_record_tea_exposed_coefficients(record, **{field: requested})], engine_mode="auto"
@@ -2323,13 +2290,9 @@ def test_stored_record_is_not_served_for_override_instead_of_the_other_plant(
     assert not any((item["field"] == other_field for item in row["flowsheet_switch_deltas"]))
 
 
-def test_cache_evaluate_echoes_projected_operating_days(monkeypatch):
+def test_cache_evaluate_echoes_projected_operating_days():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("default operating_days must hit the cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record)],
         engine_mode="auto",
@@ -2646,13 +2609,9 @@ def test_negative_override_is_refused(field, magnitude):
         ),
     ],
 )
-def test_boundary_override_reaches_the_flowsheet_check(monkeypatch, message, requested, field):
+def test_boundary_override_reaches_the_flowsheet_check(message, requested, field):
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(message)
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(
         tea.evaluate_tea_lca_scenarios(
             [_public_from_record_tea_exposed_coefficients(record, **{field: requested})], engine_mode="auto"
@@ -2681,18 +2640,10 @@ def test_explicit_default_depreciation_shares_the_serve_key_2(key, value):
     )
 
 
-def test_stored_record_is_not_served_for_depreciation_override_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_depreciation_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "depreciation mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, depreciation="MACRS5")],
         engine_mode="auto",
@@ -2714,15 +2665,9 @@ def test_stored_record_is_not_served_for_depreciation_override_instead_of_the_ot
     )
 
 
-def test_macrs20_is_plant_depreciation_not_steam_power(monkeypatch):
+def test_macrs20_is_plant_depreciation_not_steam_power():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "MACRS20 is plant TEA depreciation, not steam_power_depreciation"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, depreciation="MACRS20")],
         engine_mode="auto",
@@ -2742,15 +2687,9 @@ def test_macrs20_is_plant_depreciation_not_steam_power(monkeypatch):
     )
 
 
-def test_maintenance_override_does_not_emit_a_depreciation_delta(monkeypatch):
+def test_maintenance_override_does_not_emit_a_depreciation_delta():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "maintenance mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, maintenance=0.06)],
         engine_mode="auto",
@@ -2803,18 +2742,10 @@ def test_serve_key_2(key, value, value_2):
     assert tea._cache_index().get(tea._config_key(overridden)) is None
 
 
-def test_stored_record_is_not_served_for_duration_override_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_duration_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "duration mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, duration=[2025, 2045])],
         engine_mode="auto",
@@ -2844,15 +2775,9 @@ def test_stored_record_is_not_served_for_duration_override_instead_of_the_other_
     )
 
 
-def test_depreciation_override_does_not_emit_a_duration_delta(monkeypatch):
+def test_depreciation_override_does_not_emit_a_duration_delta():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "depreciation mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, depreciation="MACRS5")],
         engine_mode="auto",
@@ -2924,18 +2849,10 @@ def test_explicit_default_construction_schedule_shares_the_serve_key():
     )
 
 
-def test_stored_record_is_not_served_for_construction_schedule_override_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_construction_schedule_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "construction_schedule mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, construction_schedule=[0.5, 0.5])],
         engine_mode="auto",
@@ -2999,18 +2916,10 @@ def test_negative_construction_schedule_item_is_refused():
     assert caught.value.details["field"] == "construction_schedule"
 
 
-def test_stored_record_is_not_served_for_steam_power_depreciation_override_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_steam_power_depreciation_override_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "steam_power_depreciation mismatch must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record, steam_power_depreciation="MACRS7")],
         engine_mode="auto",
@@ -3074,15 +2983,9 @@ def test_c2_still_carries_lang_factor():
     )
 
 
-def test_lang_factor_present_is_invalid_scenario_not_a_live_plant(monkeypatch):
+def test_lang_factor_present_is_invalid_scenario_not_a_live_plant():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError(
-            "a Lang factor must not fall through to live"
-        )
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     with pytest.raises(tea._ScenarioInputError) as caught:
         tea._scenario_config(_public_from_record_tea_exposed_coefficients(record, lang_factor=3.0))
     assert caught.value.error_code == "invalid_scenario"
@@ -3099,13 +3002,9 @@ def test_lang_factor_present_is_invalid_scenario_not_a_live_plant(monkeypatch):
     assert "comparison_rows" not in payload or not payload.get("comparison_rows")
 
 
-def test_zero_is_not_the_production_lang_factor(monkeypatch):
+def test_zero_is_not_the_production_lang_factor():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("lang_factor=0 is not production None")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     with pytest.raises(tea._ScenarioInputError) as caught:
         tea._scenario_config(_public_from_record_tea_exposed_coefficients(record, lang_factor=0))
     assert caught.value.error_code == "invalid_scenario"
@@ -3120,14 +3019,10 @@ def test_array_lang_factor_is_refused():
     assert caught.value.details["field"] == "lang_factor"
 
 
-def test_omitted_evaluate_echoes_production_lang_factor(monkeypatch):
+def test_omitted_evaluate_echoes_production_lang_factor():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("omitted lang_factor must hit the cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data_tea_exposed_coefficients(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_exposed_coefficients(record)],
         engine_mode="auto",
@@ -3391,17 +3286,11 @@ def test_burn_true_does_not_share_the_twelve_only_serve_key():
     assert analog["label"] == record["label"]
 
 
-def test_stored_record_is_not_served_for_flowsheet_mismatch_instead_of_the_other_plant(
-    monkeypatch,
-):
+def test_stored_record_is_not_served_for_flowsheet_mismatch_instead_of_the_other_plant():
     record = _record_with_energy("C1")
     recorded_msp = (record["result"].get("tea") or {}).get("msp_usd_per_kg")
     assert recorded_msp is not None
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("cache mismatch must not fall through to live")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_flowsheet_switches(record, burn_leftover_plastic=True)],
         engine_mode="auto",
@@ -3420,13 +3309,9 @@ def test_stored_record_is_not_served_for_flowsheet_mismatch_instead_of_the_other
     assert burn["requested_value"] is True
 
 
-def test_existing_twelve_lookup_still_hits_a_real_record(monkeypatch):
+def test_existing_twelve_lookup_still_hits_a_real_record():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("exact production-default lookup must stay on cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_tea_flowsheet_switches(record)],
         engine_mode="auto",
@@ -3532,12 +3417,6 @@ def test_worker_scenario_reads_switches_from_config():
 
 
 # --- from test_tea_polymer_parameters.py: Live TEA admission, parameter surface, and standing — no BioSTEAM.
-# This checkout's live-TEA environment (both gitignored until plastics is published), read before the autouse fixture
-# hides them from every other test.
-_REAL_PLASTICS_PARENT = tea.tea_polymer_parameters.VENDORED_PLASTICS
-_CHECKOUT_TEA_PYTHON = tea._REPO_TEA_PYTHON
-
-
 _FIXTURE_OUTLINE = '''
 STRAP_chemicals_outline = bst.ChemicalsOutline([
     "Toluene",
@@ -3624,50 +3503,6 @@ LDPE_DODECANE_C1 = {
 
 
 STANDING_SHAPE_DODECANE_MSP = 8.0
-
-
-def _write_matching_pe_package(
-    root: Path, *, pe_rho: str | None = "0.5 * (880 + 960)",
-) -> Path:
-    strap = root / "plastics" / "strap"
-    strap.mkdir(parents=True)
-    rho_line = f"        rho={pe_rho},\n" if pe_rho is not None else ""
-    (strap / "property_package.py").write_text(
-        f'''
-STRAP_chemicals_outline = bst.ChemicalsOutline([
-    bst.ChemicalDraft(
-        "PE",
-        formula="C2H4",
-{rho_line}        Cp=0.5 * (1.330 + 2.400),
-        Tm=0.5 * (115 + 135) + 273.15,
-    ),
-    bst.ChemicalDraft("PEoligomer", search_ID="1-Hexene"),
-])
-''',
-        encoding="utf-8",
-    )
-    (strap / "dissolution_steps.py").write_text(
-        """
-def PE_Toluene_dissolution():
-    return DissolutionStep(
-        'PE', 'PEoligomer', 'Toluene', None, 0.03,
-        0.5, 368.15, 0.5
-    )
-""",
-        encoding="utf-8",
-    )
-    (strap / "precipitation_steps.py").write_text(
-        """
-def PE_Toluene_precipitation():
-    return PrecipitationStep(
-        'Toluene', 'PE', 'PEoligomer',
-        0, 0.8, 0.4, 308.15, 0.5,
-        None,
-    )
-""",
-        encoding="utf-8",
-    )
-    return root
 
 
 def test_expert_surface_lists_every_grid_polymer_including_refusals():
@@ -3757,12 +3592,9 @@ def test_parser_reads_outline_ids_not_aliases_or_search_ids(tmp_path):
     assert "PEToligomer" not in ids
 
 
-@pytest.mark.skipif(
-    not (_REAL_PLASTICS_PARENT / "plastics" / "strap" / "property_package.py").is_file(),
-    reason="unpublished plastics 0.1.4 is not on this machine",
-)
+@needs_own_plastics
 def test_real_package_outline_has_pes_nylon_not_pu_not_petoligomer():
-    ids = params.package_chemical_ids(_REAL_PLASTICS_PARENT)
+    ids = params.package_chemical_ids(OWN_PLASTICS)
     assert ids is not None
     assert "PES" in ids and "PESoligomer" in ids
     assert "Nylon6" in ids and "Nylon6oligomer" in ids
@@ -3868,8 +3700,7 @@ def test_refuse_reason_is_populated_for_every_refused_polymer():
         )
 
 
-def test_run_binds_standing_on_injected_live_success(monkeypatch):
-    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
+def test_run_binds_standing_on_injected_live_success(tea_engine):
     unlabelled = {
         "success": True,
         "solvent": "toluene",
@@ -3882,7 +3713,7 @@ def test_run_binds_standing_on_injected_live_success(monkeypatch):
         "lca": {"gwp_kg_co2e_per_kg": 0.8},
         "operations": {},
     }
-    monkeypatch.setattr(tea, "_live", lambda config, timeout: dict(unlabelled))
+    tea_engine.run = lambda config, timeout: dict(unlabelled)
     config = {
         "solvent": "toluene",
         "target_plastic": "PES",
@@ -3926,15 +3757,14 @@ def test_run_binds_standing_on_injected_live_success(monkeypatch):
     assert _shown_standing(ldpe_wrong_precip) != _shown_standing(ldpe)
 
 
-def test_standing_shape_keeps_validated_apart_from_correct(monkeypatch):
+def test_standing_shape_keeps_validated_apart_from_correct(tea_engine):
     """Standing-shape unit test: injected metrics, not a live oracle.
 
-    Patched ``_live`` proves validated vs provisional follows executed
+    The planned run proves validated vs provisional follows executed
     setpoints and committed-pair membership. It does not bind MSP/TCI/AOC/GWP
     to BioSTEAM. The production-bound child handshake is
     ``test_runpy_child_returns_named_json_for_refused_target``.
     """
-    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
 
     def fake_live(config, timeout):
         solvent = str(config.get("solvent") or "").casefold()
@@ -3967,7 +3797,7 @@ def test_standing_shape_keeps_validated_apart_from_correct(monkeypatch):
             }
         raise AssertionError(f"unexpected live config {config!r}")
 
-    monkeypatch.setattr(tea, "_live", fake_live)
+    tea_engine.run = fake_live
     committed = tea._run(_committed_pe_toluene_config(), "live", 1)
     moved = tea._run(
         _committed_pe_toluene_config(precipitation_temperature_c=25.0),
@@ -4068,11 +3898,10 @@ def test_doctor_fails_when_live_tea_is_not_configured(tmp_path, monkeypatch):
 _LIVE_GWP = {"ldpe-route-c1": 0.620715487270307, "ldpe-route-c2": 0.9825799139489072, "ldpe-route-c3": 0.9652122846784537}
 
 
-def test_stored_lca_is_the_live_result_with_its_coverage(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_stored_lca_is_the_live_result_with_its_coverage(tea_engine):
     generator = tea.cache_payload()["generator"]
     regenerated = generator["lca_regenerated_live"]
-    assert regenerated["process_model_sha256"] == generator["process_model_sha256"]
+    assert regenerated["process_model_sha256"] == tea_engine.shipped_model_sha256
     assert {key: regenerated["runtime_versions"][key] for key in ("biosteam", "thermosteam", "biorefineries")} == (
         tea._expected_live_runtime_versions()
     )
@@ -4088,11 +3917,9 @@ def test_stored_lca_is_the_live_result_with_its_coverage(monkeypatch):
 
 
 @pytest.mark.skipif(not os.getenv("DISSOLVE_LIVE_TEA_KNOWN_ANSWER"), reason="set DISSOLVE_LIVE_TEA_KNOWN_ANSWER=1 to run live TEA")
-def test_known_answer_one_stored_record_per_energy_case_reproduces_live(monkeypatch):
+def test_known_answer_one_stored_record_per_energy_case_reproduces_live(tea_engine):
     """Runs BioSTEAM three times (about 40 s); hold /tmp/dissolve-tea-worker.lock if other live TEA work may run."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", _LIVE_TEA_BLOCKER)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", _CHECKOUT_TEA_PYTHON)
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", _REAL_PLASTICS_PARENT)
+    tea_engine.stand_aside()
     for label in _LIVE_GWP:
         record = _record_by_label(label)
         live = tea._live(record["config"], 600)
@@ -4101,19 +3928,12 @@ def test_known_answer_one_stored_record_per_energy_case_reproduces_live(monkeypa
                 assert live[block][key] == pytest.approx(stored, rel=1e-12), (label, key)
 
 
-def _live_tea_down(monkeypatch):
-    monkeypatch.setattr(tea, "_live_tea_blocker", _LIVE_TEA_BLOCKER)
-    monkeypatch.setattr(tea, "live_engine_status", lambda: {
-        "available": False, "reason": "plastics_path_unset", "detail": "DISSOLVE_PLASTICS_PATH is unset",
-    })
-
-
-def test_no_tea_answer_without_live_tea_not_even_a_stored_one(monkeypatch):
+def test_no_tea_answer_without_live_tea_not_even_a_stored_one(tea_engine):
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
     public = _public_from_record(record)
     polymer = record["config"]["target_plastic"]
-    _live_tea_down(monkeypatch)
+    tea_engine.take_down()
     calls = {
         "lookup_admitted_process_records": lambda: tea.lookup_admitted_process_records(target_polymer=polymer),
         "evaluate_process": lambda: tea.evaluate_process(mode="evaluate", process_config=public),
@@ -4125,16 +3945,16 @@ def test_no_tea_answer_without_live_tea_not_even_a_stored_one(monkeypatch):
     for name, call in calls.items():
         payload = _data(call())
         assert (payload["tool_name"], payload["success"], payload["error_code"]) == (name, False, "live_tea_unavailable")
-        assert "DISSOLVE_PLASTICS_PATH is unset" in payload["error"]
+        assert payload["live_tea_reason"] == "plastics_path_required"
+        assert "Set DISSOLVE_PLASTICS_PATH" in payload["error"]
         assert payload["remediation"]
         assert repr(recorded_msp) not in json.dumps(payload)
     stored = tea._run(record["config"], "auto", 60)
     assert (stored["error_type"], stored["cache_match_status"]) == ("live_tea_unavailable", "not_consulted")
 
 
-def test_a_stored_result_serves_once_live_tea_works(monkeypatch):
+def test_a_stored_result_serves_once_live_tea_works():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     stored = tea._run(record["config"], "auto", 60)
     assert (stored["success"], stored["engine_mode"], stored["cache_match_status"]) == (True, "cache", "exact")
     assert stored["tea"]["msp_usd_per_kg"] == pytest.approx(record["result"]["tea"]["msp_usd_per_kg"])
@@ -4154,7 +3974,6 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
             tea._checked_live_status()["live_provenance"]["status"] = "changed by a caller"
         return tool_success("three_plants", blocked=tea._live_tea_blocker(), status=tea._checked_live_status())
 
-    monkeypatch.setattr(tea, "_live_tea_blocker", _LIVE_TEA_BLOCKER)
     monkeypatch.setattr(tea, "live_engine_status", status)
     for calls in (1, 2):
         answer = _data(three_plants())
@@ -4176,10 +3995,9 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
     assert len(checks) == 9  # outside a tool call nothing is kept
 
 
-def test_cache_is_not_an_engine_mode(monkeypatch):
+def test_cache_is_not_an_engine_mode():
     record = _record_with_energy("C1")
     public = _public_from_record(record)
-    _forbid_live(monkeypatch)
     for raw in (
         tea.evaluate_tea_lca_scenarios([public], engine_mode="cache"),
         tea.evaluate_process(mode="evaluate", process_config=public, engine_mode="cache"),
@@ -4190,8 +4008,7 @@ def test_cache_is_not_an_engine_mode(monkeypatch):
     assert tea._run(record["config"], "cache", 60)["error_type"] == "invalid_engine_mode"
 
 
-def test_public_scenario_overrides_cannot_cite_committed_pair_names(monkeypatch):
-    monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
+def test_public_scenario_overrides_cannot_cite_committed_pair_names(tea_engine):
     captured = {}
     unlabelled = {
         "success": True,
@@ -4210,7 +4027,7 @@ def test_public_scenario_overrides_cannot_cite_committed_pair_names(monkeypatch)
         captured.update(config)
         return dict(unlabelled)
 
-    monkeypatch.setattr(tea, "_live", fake_live)
+    tea_engine.run = fake_live
     raw = tea.evaluate_tea_lca_scenarios(
         scenarios=[{
             "target_polymer": "LDPE",
@@ -4287,7 +4104,7 @@ def test_mutating_committed_precip_makes_validation_fail(monkeypatch):
 
 
 def test_package_chemical_mutation_makes_validation_fail(tmp_path):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     row = params.POLYMERS["LDPE"]
     exact = _committed_pe_toluene_config()
     matching = params.surface_package_disagreements(row, "toluene", tmp_path)
@@ -4344,7 +4161,7 @@ def test_worker_malformed_package_is_named_refusal(tmp_path, monkeypatch):
 
 
 def test_cited_package_hashes_seal_the_files_the_table_cites(tmp_path):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     first = params.cited_strap_source_provenance(tmp_path)
     assert first["missing"] == ()
     assert set(first["sources"]) == set(params.CITED_STRAP_SOURCE_NAMES)
@@ -4364,7 +4181,7 @@ def test_cited_package_hashes_seal_the_files_the_table_cites(tmp_path):
     assert "property_package" not in mismatches
 
 
-def test_runpy_child_returns_named_json_for_refused_target(monkeypatch):
+def test_runpy_child_returns_named_json_for_refused_target(tea_engine):
     """Production child handshake: exact runpy argv, cheap refused target.
 
     On sealed 5c0f4be this child wrote no JSON (invalid_worker_output).
@@ -4372,16 +4189,7 @@ def test_runpy_child_returns_named_json_for_refused_target(monkeypatch):
     When the isolated 3.12 interpreter and unpublished package are on
     this machine, use them — that is the path that was dead.
     """
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
-    live_python = _CHECKOUT_TEA_PYTHON
-    if live_python.is_file():
-        monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(live_python))
-    else:
-        monkeypatch.delenv("DISSOLVE_TEA_PYTHON", raising=False)
-    if (_REAL_PLASTICS_PARENT / "plastics" / "strap" / "property_package.py").is_file():
-        monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(_REAL_PLASTICS_PARENT))
-    else:
-        monkeypatch.delenv("DISSOLVE_PLASTICS_PATH", raising=False)
+    tea_engine.stand_aside()
     argv = tea.live_worker_runpy_argv({"target_plastic": "PU"})
     assert argv[1] == "-c"
     assert argv[2] == tea.LIVE_WORKER_RUNPY_BOOTSTRAP
@@ -4401,17 +4209,14 @@ def test_runpy_child_returns_named_json_for_refused_target(monkeypatch):
     assert result.get("target_plastic") == "PU"
 
 
-def test_live_engine_status_exercises_runpy_child(monkeypatch):
+@pytest.mark.parametrize("own_engine", [False, pytest.param(True, marks=needs_own_engine)])
+def test_live_engine_status_exercises_runpy_child(tea_engine, own_engine):
     """Readiness must start the documented child, not only hash and probe."""
-    live_python = _CHECKOUT_TEA_PYTHON
-    plastics_ok = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "property_package.py"
-    ).is_file()
-    if not live_python.is_file() or not plastics_ok:
-        pytest.skip("isolated live interpreter or unpublished plastics missing")
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(live_python))
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(_REAL_PLASTICS_PARENT))
+    asked = []
+    if own_engine:
+        tea_engine.stand_aside()
+    else:
+        tea_engine.readiness = lambda config, timeout: asked.append(config) or tea_worker.run(config)
     status = tea.live_engine_status()
     assert status["available"] is True
     provenance = status["live_provenance"]
@@ -4419,38 +4224,19 @@ def test_live_engine_status_exercises_runpy_child(monkeypatch):
     assert provenance["child_handshake_error_type"] == "unsupported_live_target"
     assert provenance["child_handshake_target"] == "PU"
     assert "child handshake" in (status.get("detail") or "")
+    assert asked == ([] if own_engine else [{"target_plastic": "PU"}])
 
 
-def test_readiness_fails_closed_when_child_writes_no_json(monkeypatch):
-    live_python = _CHECKOUT_TEA_PYTHON
-    plastics_ok = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "property_package.py"
-    ).is_file()
-    if not live_python.is_file() or not plastics_ok:
-        pytest.skip("isolated live interpreter or unpublished plastics missing")
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(live_python))
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(_REAL_PLASTICS_PARENT))
-
-    def dead_child(*_args, **_kwargs):
-        return {
-            "success": False,
-            "error": "BioSTEAM worker returned invalid JSON",
-            "error_type": "invalid_worker_output",
-        }
-
-    monkeypatch.setattr(tea, "_launch_live_worker", dead_child)
-    try:
-        status = tea.live_engine_status()
-        assert status["available"] is False
-        assert status["reason"] == "invalid_worker_output"
-        assert status["live_provenance"]["child_handshake_ok"] is False
-    finally:
-        tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
+def test_readiness_fails_closed_when_child_writes_no_json(tea_engine):
+    tea_engine.readiness = lambda config, timeout: "Traceback (most recent call last):"
+    status = tea.live_engine_status()
+    assert status["available"] is False
+    assert status["reason"] == "invalid_worker_output"
+    assert status["live_provenance"]["child_handshake_ok"] is False
 
 
 def test_uninspectable_chemical_rho_forces_provisional(tmp_path):
-    _write_matching_pe_package(tmp_path, pe_rho="external_rho()")
+    write_pe_package(tmp_path, pe_rho="external_rho()")
     row = params.POLYMERS["LDPE"]
     exact = _committed_pe_toluene_config()
     disagreements = params.surface_package_disagreements(row, "toluene", tmp_path)
@@ -4465,7 +4251,7 @@ def test_uninspectable_chemical_rho_forces_provisional(tmp_path):
 
 
 def test_absent_chemical_rho_forces_provisional(tmp_path):
-    _write_matching_pe_package(tmp_path, pe_rho=None)
+    write_pe_package(tmp_path, pe_rho=None)
     row = params.POLYMERS["LDPE"]
     disagreements = params.surface_package_disagreements(
         row, "toluene", tmp_path,
@@ -4481,7 +4267,7 @@ def test_absent_chemical_rho_forces_provisional(tmp_path):
 
 
 def test_missing_oligomer_draft_is_named_disagreement(tmp_path):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     strap = tmp_path / "plastics" / "strap"
     (strap / "property_package.py").write_text(
         '''
@@ -4517,7 +4303,7 @@ def test_doctor_malformed_cited_step_is_named_fail(
     tmp_path, monkeypatch, filename,
 ):
     root = tmp_path / "plastics-root"
-    _write_matching_pe_package(root)
+    write_pe_package(root)
     strap = root / "plastics" / "strap"
     (strap / filename).write_text("def (\n", encoding="utf-8")
     (strap / "process_model.py").write_text("# stub\n", encoding="utf-8")
@@ -4544,7 +4330,7 @@ def test_worker_malformed_cited_step_is_named_refusal(
     tmp_path, monkeypatch, filename,
 ):
     root = tmp_path / "plastics-root"
-    _write_matching_pe_package(root)
+    write_pe_package(root)
     strap = root / "plastics" / "strap"
     (strap / filename).write_text("def (\n", encoding="utf-8")
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(root))
@@ -4554,18 +4340,9 @@ def test_worker_malformed_cited_step_is_named_refusal(
     assert str(strap / filename) in result["error"]
 
 
-def test_live_engine_status_parses_cited_steps_before_ready(tmp_path, monkeypatch):
-    real_model = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "process_model.py"
-    )
-    if not real_model.is_file():
-        pytest.skip("unpublished process_model.py is not on this machine")
-    _write_matching_pe_package(tmp_path)
-    strap = tmp_path / "plastics" / "strap"
-    shutil.copy2(real_model, strap / "process_model.py")
-    (strap / "dissolution_steps.py").write_text("def (\n", encoding="utf-8")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", sys.executable)
+def test_live_engine_status_parses_cited_steps_before_ready(tea_engine):
+    steps = tea_engine.plastics / "plastics" / "strap" / "dissolution_steps.py"
+    steps.write_text("def (\n", encoding="utf-8")
     status = tea.live_engine_status()
     assert status["available"] is False
     assert status["reason"] == "cited_package_unreadable"
@@ -4620,26 +4397,8 @@ def test_worker_python_guard_does_not_fire_on_3_12_predicate(monkeypatch):
     assert result["error"] == "python version guard did not fire"
 
 
-def test_readiness_rejects_resolved_python_below_3_12(tmp_path, monkeypatch):
-    real_model = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "process_model.py"
-    )
-    if not real_model.is_file():
-        pytest.skip("unpublished process_model.py is not on this machine")
-    _write_matching_pe_package(tmp_path)
-    shutil.copy2(real_model, tmp_path / "plastics" / "strap" / "process_model.py")
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", sys.executable)
-    expected = tea._expected_live_runtime_versions()
-
-    def fake_probe(_python):
-        return {
-            "python": "3.11.14",
-            **expected,
-        }, None
-
-    monkeypatch.setattr(tea, "_probe_live_runtime_versions", fake_probe)
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
+def test_readiness_rejects_resolved_python_below_3_12(tea_engine, monkeypatch):
+    tea_engine.versions["python"] = "3.11.14"
     status = tea.live_engine_status()
     assert status["available"] is False
     assert status["reason"] == "python_version"
@@ -4652,16 +4411,17 @@ def test_readiness_rejects_resolved_python_below_3_12(tmp_path, monkeypatch):
     assert report["check_status"] == "fail"
 
 
-def test_group_meeting_interpreter_is_not_ready(monkeypatch):
-    interpreter = (Path.home() / "anaconda3/envs/group-meeting/bin/python")  # Python 3.11 with the TEA packages
-    plastics = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "property_package.py"
-    )
-    if not interpreter.is_file() or not plastics.is_file():
-        pytest.skip("group-meeting interpreter or unpublished plastics missing")
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(interpreter))
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(_REAL_PLASTICS_PARENT))
+_GROUP_MEETING_PYTHON = Path.home() / "anaconda3/envs/group-meeting/bin/python"  # Python 3.11 with the TEA packages
+
+
+@needs_own_plastics
+@pytest.mark.skipif(
+    not _GROUP_MEETING_PYTHON.is_file(),
+    reason="needs this machine's own live TEA engine: a Python 3.11 with the TEA packages",
+)
+def test_group_meeting_interpreter_is_not_ready(tea_engine, monkeypatch):
+    tea_engine.stand_aside()
+    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", str(_GROUP_MEETING_PYTHON))
     status = tea.live_engine_status()
     assert status["available"] is False
     assert status["reason"] == "python_version"
@@ -4673,7 +4433,7 @@ def test_group_meeting_interpreter_is_not_ready(monkeypatch):
 
 def test_unreadable_cited_source_is_named_not_traceback(tmp_path, monkeypatch):
     root = tmp_path / "plastics-root"
-    _write_matching_pe_package(root)
+    write_pe_package(root)
     strap = root / "plastics" / "strap"
     (strap / "process_model.py").write_text("# stub\n", encoding="utf-8")
     target = strap / "dissolution_steps.py"
@@ -4698,77 +4458,40 @@ def test_unreadable_cited_source_is_named_not_traceback(tmp_path, monkeypatch):
     assert result["error_type"] == "cited_package_unreadable"
     assert str(target) in result["error"]
     assert "Traceback" not in result["error"]
-    real_model = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "process_model.py"
-    )
-    if real_model.is_file():
-        original_copy = original
-        shutil.copy2(real_model, strap / "process_model.py")
-
-        def boom_status(self):
-            if Path(self).resolve() == target.resolve():
-                raise PermissionError("injected")
-            return original_copy(self)
-
-        monkeypatch.setattr(Path, "read_bytes", boom_status)
-        monkeypatch.setenv("DISSOLVE_TEA_PYTHON", sys.executable)
-        status = tea.live_engine_status()
-        assert status["available"] is False
-        assert status["reason"] == "cited_package_unreadable"
 
 
-def test_unreadable_process_model_is_unverifiable_not_mismatch(tmp_path, monkeypatch):
-    real_model = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "process_model.py"
-    )
-    if not real_model.is_file():
-        pytest.skip("unpublished process_model.py is not on this machine")
-    _write_matching_pe_package(tmp_path)
-    dest = tmp_path / "plastics" / "strap" / "process_model.py"
-    shutil.copy2(real_model, dest)
-    original = Path.read_bytes
+def _unreadable(monkeypatch, path: Path) -> None:
+    """Reading this one file fails, as it does without permission."""
+    original, blocked = Path.read_bytes, path.resolve()
 
-    def boom(self):
-        if Path(self).resolve() == dest.resolve():
+    def read_bytes(self):
+        if Path(self).resolve() == blocked:
             raise PermissionError("injected")
         return original(self)
 
-    monkeypatch.setattr(Path, "read_bytes", boom)
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", sys.executable)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def test_an_unreadable_cited_source_stops_readiness(tea_engine, monkeypatch):
+    _unreadable(monkeypatch, tea_engine.plastics / "plastics" / "strap" / "dissolution_steps.py")
+    status = tea.live_engine_status()
+    assert status["available"] is False
+    assert status["reason"] == "cited_package_unreadable"
+
+
+def test_unreadable_process_model_is_unverifiable_not_mismatch(tea_engine, monkeypatch):
+    model = tea_engine.plastics / "plastics" / "strap" / "process_model.py"
+    _unreadable(monkeypatch, model)
     status = tea.live_engine_status()
     assert status["available"] is False
     assert status["reason"] == "process_model_unreadable"
     assert status["live_provenance"]["status"] == "unverifiable"
-    assert status["live_provenance"]["unreadable_source"] == str(dest.resolve())
+    assert status["live_provenance"]["unreadable_source"] == str(model.resolve())
 
 
-def test_unreadable_worker_source_is_named_parent_and_public(tmp_path, monkeypatch):
-    real_model = (
-        _REAL_PLASTICS_PARENT / "plastics" / "strap" / "process_model.py"
-    )
-    if not real_model.is_file():
-        pytest.skip("unpublished process_model.py is not on this machine")
-    _write_matching_pe_package(tmp_path)
-    shutil.copy2(real_model, tmp_path / "plastics" / "strap" / "process_model.py")
+def test_unreadable_worker_source_is_named_parent_and_public(monkeypatch):
     worker = Path(tea_worker.__file__).resolve()
-    original = Path.read_bytes
-
-    def boom(self):
-        if Path(self).resolve() == worker:
-            raise PermissionError("injected")
-        return original(self)
-
-    monkeypatch.setattr(Path, "read_bytes", boom)
-    monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
-    monkeypatch.setenv("DISSOLVE_TEA_PYTHON", sys.executable)
-    expected = tea._expected_live_runtime_versions()
-    monkeypatch.setattr(
-        tea,
-        "_probe_live_runtime_versions",
-        lambda _python: ({"python": "3.12.13", **expected}, None),
-    )
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
+    _unreadable(monkeypatch, worker)
     status = tea.live_engine_status()
     assert status["available"] is False
     assert status["reason"] == "worker_source_unreadable"
@@ -4778,6 +4501,8 @@ def test_unreadable_worker_source_is_named_parent_and_public(tmp_path, monkeypat
     report = tea.live_environment_report()
     assert report["reason"] == "worker_source_unreadable"
     assert report["check_status"] == "fail"
+    run = tea._live(_record_by_label("ldpe-route-c1")["config"], 30)
+    assert (run["success"], run["error_type"]) == (False, "worker_source_unreadable")
     raw = tea.evaluate_tea_lca_scenarios(
         [{
             "target_polymer": "PU",
@@ -4800,10 +4525,7 @@ def test_unreadable_worker_source_is_named_parent_and_public(tmp_path, monkeypat
     parsed = json.loads(raw)
     data = parsed["data"]
     assert data["success"] is False
-    failures = data.get("failures") or []
-    assert any(
-        row.get("error_type") == "worker_source_unreadable" for row in failures
-    )
+    assert (data["error_code"], data["live_tea_reason"]) == ("live_tea_unavailable", "worker_source_unreadable")
     assert "Traceback" not in json.dumps(parsed)
 
 
@@ -4873,9 +4595,8 @@ def test_registry_stays_two_public_tea_names():
     assert "estimate_thermal_properties" not in agent.BY_NAME
 
 
-def test_shortlist_of_three_without_held_names_the_nine(monkeypatch):
+def test_shortlist_of_three_without_held_names_the_nine():
     low, mid, high = _admitted_ldpe_trio()
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         screening_shortlist=_shortlist(
@@ -4892,10 +4613,9 @@ def test_shortlist_of_three_without_held_names_the_nine(monkeypatch):
     assert payload.get("tool_name") == "evaluate_process"
 
 
-def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(monkeypatch):
+def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(tea_engine):
     low, mid, high = _admitted_ldpe_trio()
-    _forbid_live(monkeypatch)
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     held = _held_from_record(mid)
     miss = _item_from_record(mid, dissolution_temperature_c=999.0)
     payload = _data(tea.evaluate_process(
@@ -4930,17 +4650,8 @@ def test_feed_basis_cache_serves_admitted_and_fails_unadmitted(monkeypatch):
     assert by_t[mid["config"]["dissolution_temperature_c"]]["original_thermo_rank"] == 2
 
 
-def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(monkeypatch):
+def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(tea_engine):
     low, mid, high = _admitted_ldpe_trio()
-    calls = []
-
-    def forbidden(config, timeout_seconds):
-        calls.append(config)
-        raise AssertionError("live TEA must not start before confirm")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
     miss_a = _item_from_record(mid, dissolution_temperature_c=998.0, thermo_rank=1)
     miss_b = _item_from_record(high, dissolution_temperature_c=999.0, thermo_rank=2)
     hit = _item_from_record(low, thermo_rank=3)
@@ -4958,7 +4669,7 @@ def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(monkeypatch)
     assert payload.get("estimated_wall_seconds") == pytest.approx(2 * _SECONDS)
     assert payload.get("per_stage_per_ordering") is True
     assert payload.get("tool_name") == "evaluate_process"
-    assert calls == []
+    assert tea_engine.sent == []
     omitted = _data(tea.evaluate_process(
         mode="evaluate",
         screening_shortlist=_shortlist(miss_a, miss_b, hit),
@@ -4968,10 +4679,10 @@ def test_unadmitted_auto_without_confirm_quotes_and_starts_no_child(monkeypatch)
     ))
     assert omitted.get("error_code") == "live_tea_cost_confirmation_required"
     assert omitted.get("n_live") == 2
-    assert calls == []
+    assert tea_engine.sent == []
 
 
-def test_confirm_live_tea_runs_children_one_at_a_time(monkeypatch):
+def test_confirm_live_tea_runs_children_one_at_a_time(tea_engine):
     _mid = _record_by_label("ldpe-route-c1")
     order = []
 
@@ -4984,9 +4695,7 @@ def test_confirm_live_tea_runs_children_one_at_a_time(monkeypatch):
             "config": config,
         }
 
-    monkeypatch.setattr(tea, "_live", planted)
-    monkeypatch.setattr(tea, "_record_for_pair", planted)
-    monkeypatch.setattr(tea.tea_worker, "run", planted)
+    tea_engine.run = planted
     items = [
         _item_from_record(_mid, dissolution_temperature_c=997.0, thermo_rank=1),
         _item_from_record(_mid, dissolution_temperature_c=998.0, thermo_rank=2),
@@ -5006,19 +4715,8 @@ def test_confirm_live_tea_runs_children_one_at_a_time(monkeypatch):
     ) == 3
 
 
-def test_confirm_live_tea_on_process_configs_quotes_live_without_starting(
-    monkeypatch,
-):
+def test_confirm_live_tea_on_process_configs_quotes_live_without_starting(tea_engine):
     record = _record_by_label("ldpe-route-c1")
-    calls = []
-
-    def forbidden(config, timeout_seconds=None, **_kwargs):
-        calls.append(config)
-        raise AssertionError("live TEA must not start before confirm")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
     twelve = _public_from_record(record)
     quoted = _data(tea.evaluate_process(
         mode="evaluate",
@@ -5031,7 +4729,7 @@ def test_confirm_live_tea_on_process_configs_quotes_live_without_starting(
     assert quoted.get("n_live") == 1
     assert quoted.get("n_cache") == 0
     assert quoted.get("per_stage_per_ordering") is True
-    assert calls == []
+    assert tea_engine.sent == []
     omitted = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=twelve,
@@ -5039,7 +4737,7 @@ def test_confirm_live_tea_on_process_configs_quotes_live_without_starting(
     ))
     assert omitted.get("error_code") == "live_tea_cost_confirmation_required"
     assert omitted.get("engine_mode") == "live"
-    assert calls == []
+    assert tea_engine.sent == []
     cache_path = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=twelve,
@@ -5060,17 +4758,8 @@ def test_confirm_live_tea_false_on_empty_scenarios_is_not_inapplicable():
     assert payload.get("inapplicable_fields") != ["confirm_live_tea"]
 
 
-def test_scenarios_live_without_confirm_quotes_and_starts_no_child(monkeypatch):
+def test_scenarios_live_without_confirm_quotes_and_starts_no_child(tea_engine):
     record = _record_by_label("ldpe-route-c1")
-    calls = []
-
-    def forbidden(config, timeout_seconds=None, **_kwargs):
-        calls.append(config)
-        raise AssertionError("live TEA must not start before confirm")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record(record)],
         engine_mode="live",
@@ -5081,10 +4770,10 @@ def test_scenarios_live_without_confirm_quotes_and_starts_no_child(monkeypatch):
     assert payload.get("n_live") == 1
     assert payload.get("n_cache") == 0
     assert payload.get("seconds_per_pair") == pytest.approx(_SECONDS)
-    assert calls == []
+    assert tea_engine.sent == []
 
 
-def test_scenarios_confirm_live_tea_runs_children_one_at_a_time(monkeypatch):
+def test_scenarios_confirm_live_tea_runs_children_one_at_a_time(tea_engine):
     record = _record_by_label("ldpe-route-c1")
     order = []
 
@@ -5097,9 +4786,7 @@ def test_scenarios_confirm_live_tea_runs_children_one_at_a_time(monkeypatch):
             "config": config,
         }
 
-    monkeypatch.setattr(tea, "_live", planted)
-    monkeypatch.setattr(tea, "_record_for_pair", planted)
-    monkeypatch.setattr(tea.tea_worker, "run", planted)
+    tea_engine.run = planted
     first = _public_from_record(record, dissolution_temperature_c=997.0)
     second = _public_from_record(record, dissolution_temperature_c=998.0)
     payload = _data(tea.evaluate_tea_lca_scenarios(
@@ -5145,32 +4832,24 @@ def _cost_route(cfg: dict, composition: dict, route: dict, **overrides) -> dict:
         ))
 
 
-def test_stored_route_live_without_confirm_quotes_and_starts_no_child(monkeypatch):
+def test_stored_route_live_without_confirm_quotes_and_starts_no_child(monkeypatch, tea_engine):
     record = _record_by_label("ldpe-route-c1")
     cfg = record["config"]
     composition, route = _one_step_route_from_record(record)
-    calls = []
-
-    def forbidden(config, timeout_seconds=None, **_kwargs):
-        calls.append(config)
-        raise AssertionError("live TEA must not start before confirm")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
+    _forbid_pair_record(monkeypatch)
     payload = _cost_route(cfg, composition, route, engine_mode="live")
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert payload.get("engine_mode") == "live"
     assert payload.get("n_live") == 1
     assert payload.get("n_cache") == 0
     assert payload.get("per_stage_per_ordering") is True
-    assert calls == []
+    assert tea_engine.sent == []
     declined = _cost_route(cfg, composition, route, engine_mode="live", confirm_live_tea=False)
     assert declined.get("error_code") == "live_tea_cost_confirmation_required"
-    assert calls == []
+    assert tea_engine.sent == []
 
 
-def test_stored_route_confirm_live_tea_proceeds_without_a_real_child(monkeypatch):
+def test_stored_route_confirm_live_tea_proceeds_without_a_real_child(tea_engine):
     record = _record_by_label("ldpe-route-c1")
     cfg = record["config"]
     composition, route = _one_step_route_from_record(record)
@@ -5185,28 +4864,17 @@ def test_stored_route_confirm_live_tea_proceeds_without_a_real_child(monkeypatch
             "config": config,
         }
 
-    monkeypatch.setattr(tea, "_live", planted)
-    monkeypatch.setattr(tea, "_record_for_pair", planted)
-    monkeypatch.setattr(tea.tea_worker, "run", planted)
+    tea_engine.run = planted
     payload = _cost_route(cfg, composition, route, engine_mode="live", confirm_live_tea=True)
     assert order == [cfg["dissolution_temperature_c"]]
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
 
 
-def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(monkeypatch):
+def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(tea_engine):
     record = _record_by_label("ldpe-route-c1")
     baseline_price = float(record["config"]["solvent_price"])
     requested = [0.5, 1.5]
     expected_values = list(dict.fromkeys([baseline_price, *requested]))
-    calls = []
-
-    def forbidden(config, timeout_seconds=None, **_kwargs):
-        calls.append(config)
-        raise AssertionError("live TEA must not start before confirm")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="solvent_price",
@@ -5219,7 +4887,7 @@ def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(monkeypatch
     assert payload.get("n_cache") == 0
     assert payload.get("error_code") != "not_applicable_in_mode"
     assert payload.get("inapplicable_fields") != ["confirm_live_tea"]
-    assert calls == []
+    assert tea_engine.sent == []
     accepted = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="solvent_price",
@@ -5229,10 +4897,10 @@ def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(monkeypatch
     ))
     assert accepted.get("error_code") == "live_tea_cost_confirmation_required"
     assert accepted.get("inapplicable_fields") != ["confirm_live_tea"]
-    assert calls == []
+    assert tea_engine.sent == []
 
 
-def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(monkeypatch):
+def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(tea_engine):
     record = _record_by_label("ldpe-route-c1")
     baseline_price = float(record["config"]["solvent_price"])
     requested = [0.5, 1.5]
@@ -5248,9 +4916,7 @@ def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(monkeypatch):
             "config": config,
         }
 
-    monkeypatch.setattr(tea, "_live", planted)
-    monkeypatch.setattr(tea, "_record_for_pair", planted)
-    monkeypatch.setattr(tea.tea_worker, "run", planted)
+    tea_engine.run = planted
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="solvent_price",
@@ -5262,9 +4928,8 @@ def test_sensitivity_confirm_live_tea_proceeds_one_at_a_time(monkeypatch):
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
 
 
-def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement(monkeypatch):
+def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement():
     low, mid, high = _admitted_ldpe_trio()
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_process(
@@ -5321,9 +4986,8 @@ def test_process_rows_rank_keeps_thermo_rank_and_stamps_disagreement(monkeypatch
     assert sort_points[0]["msp_usd_per_kg"] <= sort_points[1]["msp_usd_per_kg"]
 
 
-def test_missing_thermo_rank_is_null_and_cannot_claim_disagreement(monkeypatch):
+def test_missing_thermo_rank_is_null_and_cannot_claim_disagreement():
     low, mid, _high = _admitted_ldpe_trio()
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_process(
@@ -5355,9 +5019,8 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("planner must not start TEA")
 
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "evaluate_process", forbidden)
-    monkeypatch.setattr(tea, "evaluate_tea_lca_scenarios", forbidden)
+    patch_everywhere(monkeypatch, tea, "evaluate_process", forbidden)
+    patch_everywhere(monkeypatch, tea, "evaluate_tea_lca_scenarios", forbidden)
     session = new_session()
     with bind_tool_session(session):
         out = dispatch(
@@ -5399,11 +5062,8 @@ def test_planner_names_stage1_shortlists_from_keep_set_not_beam(monkeypatch):
     assert exact.get("top_k_sequences")
 
 
-def test_residue_polymer_that_is_not_a_first_stage_is_residue_was_costed(
-    monkeypatch,
-):
+def test_residue_polymer_that_is_not_a_first_stage_is_residue_was_costed():
     record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         planned = dispatch(_PLAN, feed_polymers=_PAIR, breadth=5)
@@ -5441,9 +5101,8 @@ def test_residue_polymer_that_is_not_a_first_stage_is_residue_was_costed(
     assert "comparison_rows" not in payload
 
 
-def test_later_stage_identity_at_feed_basis_refuses(monkeypatch):
+def test_later_stage_identity_at_feed_basis_refuses():
     record = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         planned = dispatch(_PLAN, feed_polymers=_TRIPLE, breadth=1)
@@ -5495,9 +5154,8 @@ def test_later_stage_identity_at_feed_basis_refuses(monkeypatch):
     assert "comparison_rows" not in payload
 
 
-def test_unadmitted_rows_quote_nothing_until_live_is_confirmed(monkeypatch):
+def test_unadmitted_rows_quote_nothing_until_live_is_confirmed():
     mid = _record_by_label("ldpe-route-c1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         screening_shortlist=_shortlist(
@@ -5513,9 +5171,6 @@ def test_unadmitted_rows_quote_nothing_until_live_is_confirmed(monkeypatch):
 
 
 # --- from test_lca_cf_gap.py: C-1: describe the two CF gaps; do not admit rows or move the C1/C2/C3 refuse.
-_ROOT = Path(__file__).resolve().parents[1]
-
-
 _OLD_LCA_FACTORS_SHA256 = (
     "adba150af8192c57ccbd1eb3fe550206598ad7eda1f1e4abb49d07d636ea2adf"
 )
@@ -5524,9 +5179,6 @@ _OLD_LCA_FACTORS_SHA256 = (
 _LCA_FACTORS_SHA256 = (
     "825e9e02a9366250ef0357407cc26bea1ef4ee04aa12720c3892e9eb44d8a083"
 )
-
-
-_ASSET_RELATIVE = "src/dissolve/data/tea_lca_characterization_factors.json"
 
 
 _UNMAPPED_SOLVENTS = ("Acetaldehyde", "Triethylamine")
@@ -5613,14 +5265,6 @@ _MEASURED_UNMAPPED = [
 ]
 
 
-def _committed_factors() -> dict:
-    raw = subprocess.check_output(
-        ["git", "show", f"HEAD:{_ASSET_RELATIVE}"],
-        cwd=_ROOT,
-    )
-    return json.loads(raw)
-
-
 def test_lca_factor_asset_digest_matches_the_c1_pin():
     digest = hashlib.sha256(tea._LCA_FACTORS_ASSET.read_bytes()).hexdigest()
     assert digest == _LCA_FACTORS_SHA256
@@ -5673,26 +5317,6 @@ def test_every_lca_factor_entry_says_where_it_comes_from():
             assert source["source_sha256"] in pinned, name
 
 
-@pytest.mark.parametrize("solvent", _UNMAPPED_SOLVENTS)
-@pytest.mark.parametrize("energy_case", _ENERGY_CASES)
-def test_a3_unmapped_solvents_still_refuse_at_c1_c2_c3(
-    monkeypatch, solvent, energy_case,
-):
-    config = {"solvent": solvent, "energy_case": energy_case}
-    with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
-        tea._default_live_lca_cfs(config)
-    with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
-        tea._governed_live_lca_application(config)
-
-    monkeypatch.setattr(tea, "live_engine_status", lambda: {
-        "available": True,
-        "live_provenance": {"status": "test-stub"},
-    })
-    result = tea._live(config, timeout_seconds=1)
-    assert result["success"] is False
-    assert result["error_type"] == "lca_factor_basis_unavailable"
-
-
 def test_a3_cf_lookup_stays_outside_the_c1_branch():
     source = inspect.getsource(tea._governed_live_lca_application)
     lookup_at = source.find("recorded = _default_live_lca_cfs(config)")
@@ -5700,6 +5324,34 @@ def test_a3_cf_lookup_stays_outside_the_c1_branch():
     assert lookup_at != -1
     assert c1_at != -1
     assert lookup_at < c1_at
+
+
+@pytest.mark.parametrize("solvent", _UNMAPPED_SOLVENTS)
+@pytest.mark.parametrize("energy_case", _ENERGY_CASES)
+def test_a3_unmapped_solvents_still_refuse_at_c1_c2_c3(
+    solvent, energy_case,
+):
+    config = {"solvent": solvent, "energy_case": energy_case}
+    with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
+        tea._default_live_lca_cfs(config)
+    with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
+        tea._governed_live_lca_application(config)
+
+    result = tea._live(config, timeout_seconds=1)
+    assert result["success"] is False
+    assert result["error_type"] == "lca_factor_basis_unavailable"
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_ASSET_RELATIVE = "src/dissolve/data/tea_lca_characterization_factors.json"
+
+
+def _committed_factors() -> dict:
+    raw = subprocess.check_output(
+        ["git", "show", f"HEAD:{_ASSET_RELATIVE}"],
+        cwd=_ROOT,
+    )
+    return json.loads(raw)
 
 
 def test_a4_cf_solvent_key_set_is_identity_unchanged():
@@ -5752,7 +5404,7 @@ def _plant_success_with_null_msp(
             planted_result["error"] = error
         return planted_result
 
-    monkeypatch.setattr(tea, "_cached_result", planted)
+    patch_everywhere(monkeypatch, tea, "_cached_result", planted)
 
 
 def _plant_success_with_null_gwp(monkeypatch, *, poison=None):
@@ -5773,7 +5425,7 @@ def _plant_success_with_null_gwp(monkeypatch, *, poison=None):
         planted_result.pop("underlying_errors", None)
         return planted_result
 
-    monkeypatch.setattr(tea, "_run", planted)
+    patch_everywhere(monkeypatch, tea, "_run", planted)
 
 
 def _two_c1_records():
@@ -5936,9 +5588,8 @@ def test_all_fail_error_code_promotes_only_homogeneous_classified():
     ) == "no_simulation_result"
 
 
-def test_complete_twelve_cache_still_serves_finite_msp(monkeypatch):
+def test_complete_twelve_cache_still_serves_finite_msp():
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(record),
@@ -5954,7 +5605,6 @@ def test_complete_twelve_cache_still_serves_finite_msp(monkeypatch):
 
 def test_evaluate_injected_null_msp_is_typed_not_typeerror(monkeypatch):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     _plant_success_with_null_msp(
         monkeypatch,
         error="RuntimeError: nan encountered in cashflow array",
@@ -5978,7 +5628,6 @@ def test_evaluate_injected_null_msp_without_cashflow_promotes_no_finite_msp(
     monkeypatch,
 ):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     _plant_success_with_null_msp(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -5995,7 +5644,6 @@ def test_evaluate_injected_null_msp_without_cashflow_promotes_no_finite_msp(
 
 def test_evaluate_injected_inf_msp_promotes_no_finite_msp(monkeypatch):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     _plant_success_with_null_msp(monkeypatch, msp=float("inf"))
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -6012,7 +5660,6 @@ def test_evaluate_injected_inf_msp_promotes_no_finite_msp(monkeypatch):
 def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
     c1, sibling = _two_c1_records()
     cashflow_polymer = c1["config"]["target_plastic"]
-    _forbid_live(monkeypatch)
     real_result = tea._cached_result
 
     def planted(config):
@@ -6032,7 +5679,7 @@ def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
             )
         return planted_result
 
-    monkeypatch.setattr(tea, "_cached_result", planted)
+    patch_everywhere(monkeypatch, tea, "_cached_result", planted)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_configs=[
@@ -6052,7 +5699,6 @@ def test_evaluate_mixed_d23_types_stay_no_simulation_result(monkeypatch):
 
 def test_evaluate_injected_null_gwp_is_typed_not_untyped_drop(monkeypatch):
     record = _record_with_energy("C1")
-    _forbid_live(monkeypatch)
     _plant_success_with_null_gwp(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -6074,7 +5720,6 @@ def test_evaluate_injected_null_gwp_is_typed_not_untyped_drop(monkeypatch):
 def test_evaluate_mixed_null_gwp_keeps_the_finite_sibling(monkeypatch):
     c1, sibling = _two_c1_records()
     poisoned = c1["config"]["target_plastic"]
-    _forbid_live(monkeypatch)
     _plant_success_with_null_gwp(
         monkeypatch,
         poison=lambda config, _result: config.get("target_plastic") == poisoned,
@@ -6100,7 +5745,6 @@ def test_evaluate_mixed_null_gwp_keeps_the_finite_sibling(monkeypatch):
 def test_evaluate_mixed_batch_keeps_the_finite_sibling(monkeypatch):
     c1, sibling = _two_c1_records()
     poisoned = c1["config"]["target_plastic"]
-    _forbid_live(monkeypatch)
     _plant_success_with_null_msp(
         monkeypatch,
         error="RuntimeError: nan encountered in cashflow array",
@@ -6128,7 +5772,7 @@ def test_evaluate_mixed_batch_keeps_the_finite_sibling(monkeypatch):
 
 def test_route_injected_null_msp_is_route_stage_failed(monkeypatch):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     _plant_success_with_null_msp(
         monkeypatch,
         error="RuntimeError: nan encountered in cashflow array",
@@ -6156,7 +5800,7 @@ def test_route_stage_live_cannot_run_reaches_uncostable_or_design_point(
     monkeypatch,
 ):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
 
     def planted(config, engine_mode, timeout_seconds):
         return {
@@ -6168,7 +5812,7 @@ def test_route_stage_live_cannot_run_reaches_uncostable_or_design_point(
             "config": config,
         }
 
-    monkeypatch.setattr(tea, "_run", planted)
+    patch_everywhere(monkeypatch, tea, "_run", planted)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -6188,7 +5832,7 @@ def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(
     monkeypatch,
 ):
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     _plant_success_with_null_msp(
         monkeypatch,
         error="RuntimeError: nan encountered in cashflow array",
@@ -6200,7 +5844,7 @@ def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(
         called["n"] += 1
         return real_estimate(config, result)
 
-    monkeypatch.setattr(tea, "_screening_estimate", traced)
+    patch_everywhere(monkeypatch, tea, "_screening_estimate", traced)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -6237,14 +5881,6 @@ def test_json_roundtrip_of_worker_refusal_allows_null_metrics():
 
 
 # --- from test_economics_handle_inherit.py: Fill omitted process fields from an economics handle, not a screen or pair.
-def _forbid_pair_fill(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("inherit must not pair-default")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
 def _store_evaluate_handle(session, record):
     first = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record(record)], engine_mode="auto",
@@ -6258,9 +5894,8 @@ def _store_evaluate_handle(session, record):
     ), first
 
 
-def test_evaluate_comparison_rows_carry_the_lookup_twelve(monkeypatch):
+def test_evaluate_comparison_rows_carry_the_lookup_twelve():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record(record)], engine_mode="auto",
     ))
@@ -6272,10 +5907,9 @@ def test_evaluate_comparison_rows_carry_the_lookup_twelve(monkeypatch):
     assert "field_origin" not in row
 
 
-def test_first_incomplete_evaluate_still_refuses_without_handle(monkeypatch):
+def test_first_incomplete_evaluate_still_refuses_without_handle():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [{
             "target_polymer": cfg["target_plastic"],
@@ -6289,11 +5923,10 @@ def test_first_incomplete_evaluate_still_refuses_without_handle(monkeypatch):
     assert "comparison_rows" not in payload
 
 
-def test_omitted_nine_inherit_from_evaluate_handle(monkeypatch):
+def test_omitted_nine_inherit_from_evaluate_handle():
     record = _record_with_energy("C1")
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, first = _store_evaluate_handle(session, record)
@@ -6320,11 +5953,10 @@ def test_omitted_nine_inherit_from_evaluate_handle(monkeypatch):
     )
 
 
-def test_override_is_supplied_and_rest_inherited(monkeypatch):
+def test_override_is_supplied_and_rest_inherited(tea_engine):
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill(monkeypatch)
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -6348,10 +5980,9 @@ def test_override_is_supplied_and_rest_inherited(monkeypatch):
     assert row.get("success") is not True
 
 
-def test_handle_only_reruns_the_executed_twelve(monkeypatch):
+def test_handle_only_reruns_the_executed_twelve():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -6365,9 +5996,8 @@ def test_handle_only_reruns_the_executed_twelve(monkeypatch):
         assert origin[name] == "inherited"
 
 
-def test_complete_scenarios_win_over_leftover_handle(monkeypatch):
+def test_complete_scenarios_win_over_leftover_handle():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -6383,10 +6013,9 @@ def test_complete_scenarios_win_over_leftover_handle(monkeypatch):
     )
 
 
-def test_shortlist_without_held_inherits_nine_from_handle(monkeypatch):
+def test_shortlist_without_held_inherits_nine_from_handle():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -6408,10 +6037,9 @@ def test_shortlist_without_held_inherits_nine_from_handle(monkeypatch):
         assert origin[name] == "inherited"
 
 
-def test_held_basis_beats_handle_for_the_nine(monkeypatch):
+def test_held_basis_beats_handle_for_the_nine():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -6432,10 +6060,9 @@ def test_held_basis_beats_handle_for_the_nine(monkeypatch):
     assert origin["target_polymer"] == "from_screen"
 
 
-def test_screening_handle_cannot_be_the_inherit_source(monkeypatch):
+def test_screening_handle_cannot_be_the_inherit_source():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         screen = dispatch(
@@ -6457,11 +6084,10 @@ def test_screening_handle_cannot_be_the_inherit_source(monkeypatch):
     assert "comparison_rows" not in payload
 
 
-def test_multi_row_handle_without_row_id_is_ambiguous(monkeypatch):
+def test_multi_row_handle_without_row_id_is_ambiguous(tea_engine):
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill(monkeypatch)
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_tea_lca_scenarios(
@@ -6506,10 +6132,9 @@ def test_multi_row_handle_without_row_id_is_ambiguous(monkeypatch):
     assert row["field_origin"]["target_mass_percent"] == "inherited"
 
 
-def test_unknown_handle_refuses_incomplete_follow_up(monkeypatch):
+def test_unknown_handle_refuses_incomplete_follow_up():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [{
             "target_polymer": cfg["target_plastic"],
@@ -6521,11 +6146,10 @@ def test_unknown_handle_refuses_incomplete_follow_up(monkeypatch):
     assert payload.get("error_code") == "unknown_handle"
 
 
-def test_lookup_row_is_an_economics_inherit_source(monkeypatch):
+def test_lookup_row_is_an_economics_inherit_source():
     record = _record_with_energy("C1")
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         lookup = _data(tea.lookup_admitted_process_records(
@@ -6559,9 +6183,8 @@ def test_lookup_row_is_an_economics_inherit_source(monkeypatch):
         assert row["field_origin"][name] == "inherited"
 
 
-def test_dispatch_one_scenario_evaluate_issues_handle_and_keeps_rows(monkeypatch):
+def test_dispatch_one_scenario_evaluate_issues_handle_and_keeps_rows():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     session = new_session()
     with bind_tool_session(session) as rec:
         out = dispatch(
@@ -6629,18 +6252,9 @@ def _public_from_record_incomplete_process_config(record: dict, **overrides) -> 
     return scenario
 
 
-def _forbid_pair_fill_incomplete_process_config(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("headless evaluate must not pair-default")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
-def test_polymer_and_solvent_alone_list_missing_public_fields(monkeypatch):
+def test_polymer_and_solvent_alone_list_missing_public_fields():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [{
             "target_polymer": cfg["target_plastic"],
@@ -6659,10 +6273,9 @@ def test_polymer_and_solvent_alone_list_missing_public_fields(monkeypatch):
     assert "comparison_rows" not in payload
 
 
-def test_polymer_solvent_and_t_lists_the_nine(monkeypatch):
+def test_polymer_solvent_and_t_lists_the_nine():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     scenario = {
         "target_polymer": cfg["target_plastic"],
         "solvent": cfg["solvent"],
@@ -6680,9 +6293,8 @@ def test_polymer_solvent_and_t_lists_the_nine(monkeypatch):
     assert payload.get("comparison_rows") is None or "comparison_rows" not in payload
 
 
-def test_temperature_c_is_not_an_alias_and_does_not_fill(monkeypatch):
+def test_temperature_c_is_not_an_alias_and_does_not_fill():
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_incomplete_process_config(
             record,
@@ -6695,9 +6307,8 @@ def test_temperature_c_is_not_an_alias_and_does_not_fill(monkeypatch):
     assert payload.get("cache_match_status") is None
 
 
-def test_temperature_c_rename_does_not_supply_dissolution_t(monkeypatch):
+def test_temperature_c_rename_does_not_supply_dissolution_t():
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     scenario = _public_from_record_incomplete_process_config(record)
     renamed = scenario.pop("dissolution_temp_c")
     scenario["temperature_c"] = renamed
@@ -6709,9 +6320,8 @@ def test_temperature_c_rename_does_not_supply_dissolution_t(monkeypatch):
     assert payload.get("error_code") != "incomplete_process_config"
 
 
-def test_unknown_extra_key_refuses_a_complete_twelve(monkeypatch):
+def test_unknown_extra_key_refuses_a_complete_twelve():
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_incomplete_process_config(record, not_a_process_field=1)],
         engine_mode="auto",
@@ -6720,14 +6330,10 @@ def test_unknown_extra_key_refuses_a_complete_twelve(monkeypatch):
     assert "not_a_process_field" in list(payload.get("extra_keys") or [])
 
 
-def test_complete_twelve_still_hits_the_cache(monkeypatch):
+def test_complete_twelve_still_hits_the_cache():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("complete twelve must stay on cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_incomplete_process_config(record)],
         engine_mode="auto",
@@ -6739,14 +6345,10 @@ def test_complete_twelve_still_hits_the_cache(monkeypatch):
     )
 
 
-def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill(monkeypatch):
+def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("an unconfirmed miss must not start live")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record_incomplete_process_config(record, dissolution_temp_c=999.0)],
         engine_mode="auto",
@@ -6757,13 +6359,9 @@ def test_complete_twelve_at_unmatched_t_is_a_miss_not_a_fill(monkeypatch):
     assert repr(recorded_msp) not in json.dumps(payload)
 
 
-def test_omitted_switches_on_a_complete_twelve_keep_production(monkeypatch):
+def test_omitted_switches_on_a_complete_twelve_keep_production():
     record = _record_with_energy("C1")
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("production defaults must stay on cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     reconstructed = tea._scenario_config(_public_from_record_incomplete_process_config(record))
     assert reconstructed["sell_leftover_plastic"] is False
     assert reconstructed["burn_leftover_plastic"] is False
@@ -6775,10 +6373,9 @@ def test_omitted_switches_on_a_complete_twelve_keep_production(monkeypatch):
     assert payload.get("cache_match_status") == "exact"
 
 
-def test_sensitivity_refuses_the_same_incomplete_nine(monkeypatch):
+def test_sensitivity_refuses_the_same_incomplete_nine():
     record = _record_with_energy("C1")
     cfg = record["config"]
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         {
             "target_polymer": cfg["target_plastic"],
@@ -6792,14 +6389,10 @@ def test_sensitivity_refuses_the_same_incomplete_nine(monkeypatch):
     assert payload.get("missing") == list(tea._NINE_HELD_PUBLIC_FIELDS)
 
 
-def test_worker_internal_names_satisfy_the_public_twelve(monkeypatch):
+def test_worker_internal_names_satisfy_the_public_twelve():
     record = _record_with_energy("C1")
     cfg = record["config"]
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("internal names of a complete twelve stay on cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [{
             "target_plastic": cfg["target_plastic"],
@@ -6835,8 +6428,8 @@ def _d8_overlay_from_record(record: dict) -> dict:
 
 
 def test_d8_overlay_scenario_config_names_the_remainder(monkeypatch):
+    _forbid_pair_record(monkeypatch)
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     overlay = _d8_overlay_from_record(record)
     config = tea._scenario_config(overlay)
     assert tea._cache_index().get(tea._config_key(config)) is not None
@@ -6846,9 +6439,8 @@ def test_d8_overlay_scenario_config_names_the_remainder(monkeypatch):
     assert config["labor_cost"] == pytest.approx(120_000.0)
 
 
-def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve(monkeypatch):
+def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve():
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [_d8_overlay_from_record(record)],
         engine_mode="auto",
@@ -6859,9 +6451,8 @@ def test_evaluate_still_refuses_a_d8_overlay_without_the_twelve(monkeypatch):
     assert payload.get("cache_match_status") is None
 
 
-def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve(monkeypatch):
+def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve():
     record = _record_with_energy("C1")
-    _forbid_pair_fill_incomplete_process_config(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         _d8_overlay_from_record(record),
         parameter="target_mass_percent",
@@ -6872,17 +6463,8 @@ def test_sensitivity_still_refuses_a_d8_overlay_without_the_twelve(monkeypatch):
 
 
 # --- from test_sensitivity_capacity_labor.py: Sensitivity sweeps dissolution_capacity and labor_cost. Not a live child.
-def _forbid_live_sensitivity_capacity_labor(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("capacity/labour sensitivity must not start live")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
-def test_unknown_parameter_lists_capacity_and_labour(monkeypatch):
+def test_unknown_parameter_lists_capacity_and_labour():
     record = _route_c1()
-    _forbid_live_sensitivity_capacity_labor(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="recovery",
@@ -6895,9 +6477,8 @@ def test_unknown_parameter_lists_capacity_and_labour(monkeypatch):
     assert "labor_cost" in supported
 
 
-def test_energy_case_is_still_unsupported(monkeypatch):
+def test_energy_case_is_still_unsupported():
     record = _route_c1()
-    _forbid_live_sensitivity_capacity_labor(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="energy_case",
@@ -6906,9 +6487,8 @@ def test_energy_case_is_still_unsupported(monkeypatch):
     assert payload.get("error_code") == "unsupported_parameter"
 
 
-def test_dissolution_capacity_is_no_longer_unsupported(monkeypatch):
+def test_dissolution_capacity_is_no_longer_unsupported(tea_engine):
     record = _route_c1()
-    _forbid_live_sensitivity_capacity_labor(monkeypatch)
     discovered = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="dissolution_capacity",
@@ -6924,7 +6504,7 @@ def test_dissolution_capacity_is_no_longer_unsupported(monkeypatch):
     assert discovered.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("tool_name") == "evaluate_process"
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     swept = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="dissolution_capacity",
@@ -6951,9 +6531,8 @@ def test_dissolution_capacity_is_no_longer_unsupported(monkeypatch):
         assert name in successes[0]
 
 
-def test_labor_cost_public_alias_is_no_longer_unsupported(monkeypatch):
+def test_labor_cost_public_alias_is_no_longer_unsupported(tea_engine):
     record = _route_c1()
-    _forbid_live_sensitivity_capacity_labor(monkeypatch)
     discovered = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="labor_cost_usd_per_employee_yr",
@@ -6969,7 +6548,7 @@ def test_labor_cost_public_alias_is_no_longer_unsupported(monkeypatch):
     assert discovered.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("error_code") == "insufficient_sensitivity_values"
     assert wrapped.get("tool_name") == "evaluate_process"
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     swept = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="labor_cost",
@@ -6992,9 +6571,8 @@ def test_labor_cost_public_alias_is_no_longer_unsupported(monkeypatch):
     )
 
 
-def test_solvent_price_sweep_still_serves(monkeypatch):
+def test_solvent_price_sweep_still_serves():
     record = _route_c1()
-    _forbid_live_sensitivity_capacity_labor(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="solvent_price",
@@ -7005,17 +6583,8 @@ def test_solvent_price_sweep_still_serves(monkeypatch):
 
 
 # --- from test_sensitivity_handle_inherit.py: Sensitivity inherits its baseline from an economics handle, not a screen.
-def _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("sensitivity inherit must not pair-default")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
-def test_sensitivity_rows_carry_the_executed_twelve(monkeypatch):
+def test_sensitivity_rows_carry_the_executed_twelve():
     record = _route_c1()
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(record),
         parameter="solvent_price",
@@ -7032,10 +6601,9 @@ def test_sensitivity_rows_carry_the_executed_twelve(monkeypatch):
         assert "field_origin" not in row
 
 
-def test_first_incomplete_sensitivity_still_refuses_without_handle(monkeypatch):
+def test_first_incomplete_sensitivity_still_refuses_without_handle():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     payload = _data(tea.analyze_tea_sensitivity(
         {
             "target_polymer": cfg["target_plastic"],
@@ -7050,10 +6618,9 @@ def test_first_incomplete_sensitivity_still_refuses_without_handle(monkeypatch):
     assert "sensitivity_rows" not in payload
 
 
-def test_sensitivity_inherits_baseline_from_evaluate_handle(monkeypatch):
+def test_sensitivity_inherits_baseline_from_evaluate_handle():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -7082,9 +6649,8 @@ def test_sensitivity_inherits_baseline_from_evaluate_handle(monkeypatch):
     assert len(prices) >= 2
 
 
-def test_handle_only_sensitivity_inherits_the_executed_twelve(monkeypatch):
+def test_handle_only_sensitivity_inherits_the_executed_twelve():
     record = _route_c1()
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -7101,9 +6667,8 @@ def test_handle_only_sensitivity_inherits_the_executed_twelve(monkeypatch):
     assert payload["polymer"] == record["config"]["target_plastic"]
 
 
-def test_complete_sensitivity_scenario_wins_over_leftover_handle(monkeypatch):
+def test_complete_sensitivity_scenario_wins_over_leftover_handle():
     record = _route_c1()
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate_handle(session, record)
@@ -7118,10 +6683,9 @@ def test_complete_sensitivity_scenario_wins_over_leftover_handle(monkeypatch):
     assert "field_origin" not in payload["sensitivity_rows"][0]
 
 
-def test_screening_handle_cannot_be_sensitivity_baseline(monkeypatch):
+def test_screening_handle_cannot_be_sensitivity_baseline():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         screen = dispatch(
@@ -7142,11 +6706,10 @@ def test_screening_handle_cannot_be_sensitivity_baseline(monkeypatch):
     assert payload.get("error_code") == "not_economics_handle"
 
 
-def test_evaluate_can_inherit_from_a_sensitivity_row(monkeypatch):
+def test_evaluate_can_inherit_from_a_sensitivity_row():
     record = _route_c1()
     cfg = record["config"]
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         sweep = _data(tea.analyze_tea_sensitivity(
@@ -7190,10 +6753,9 @@ def test_evaluate_can_inherit_from_a_sensitivity_row(monkeypatch):
     assert row["field_origin"]["solvent_price_usd_per_kg"] == "inherited"
 
 
-def test_dispatch_tornado_from_evaluate_handle(monkeypatch):
+def test_dispatch_tornado_from_evaluate_handle():
     record = _route_c1()
     cfg = record["config"]
-    _forbid_pair_fill_sensitivity_handle_inherit(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         evaluated = dispatch(
@@ -7267,7 +6829,7 @@ def test_thin_payload_call_is_validated_sheet_without_root_is_not(
 def test_matching_package_pe_toluene_95_35_3_is_validated(
     tmp_path, monkeypatch,
 ):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
     preview = tea.sheet_standing_preview(_pe_toluene_sheet())
     assert preview["passed_plastics_root"] is True
@@ -7279,7 +6841,7 @@ def test_matching_package_pe_toluene_95_35_3_is_validated(
 def test_package_disagreement_flips_the_same_config_to_provisional(
     tmp_path, monkeypatch,
 ):
-    _write_matching_pe_package(tmp_path, pe_rho="1.0")
+    write_pe_package(tmp_path, pe_rho="1.0")
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
     preview = tea.sheet_standing_preview(_pe_toluene_sheet())
     assert preview["passed_plastics_root"] is True
@@ -7291,7 +6853,7 @@ def test_package_disagreement_flips_the_same_config_to_provisional(
 def test_preview_passes_resolved_plastics_root_into_payload(
     tmp_path, monkeypatch,
 ):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
     seen = {}
     original = params.live_parameter_standing_payload
@@ -7331,7 +6893,7 @@ def test_malformed_package_is_unavailable(tmp_path, monkeypatch):
 def test_generic_first_run_setpoints_are_not_validated_pe_toluene(
     tmp_path, monkeypatch,
 ):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
     seeded = tea.seed_public_process_config({
         "target_polymer": "LDPE",
@@ -7352,18 +6914,14 @@ def test_missing_polymer_or_solvent_is_incomplete(monkeypatch):
 
 
 def test_preview_does_not_call_live(tmp_path, monkeypatch):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
 
-    def boom(*args, **kwargs):
-        raise AssertionError("standing preview must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", boom)
     tea.sheet_standing_preview(_pe_toluene_sheet())
 
 
 def test_sheet_print_shows_standing_badge(tmp_path, monkeypatch):
-    _write_matching_pe_package(tmp_path)
+    write_pe_package(tmp_path)
     monkeypatch.setenv("DISSOLVE_PLASTICS_PATH", str(tmp_path))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     buf = io.StringIO()
@@ -7410,17 +6968,6 @@ def _data_rank_evaluate_handle(raw: str) -> dict:
     return envelope["data"]
 
 
-def _forbid_live_rank_evaluate_handle(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("rank from a handle must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(
-        tea.tea_worker, "run", forbidden,
-    )
-
-
 def _store_evaluate(session, scenarios):
     first = _data_rank_evaluate_handle(tea.evaluate_tea_lca_scenarios(
         scenarios, engine_mode="auto",
@@ -7434,10 +6981,9 @@ def _store_evaluate(session, scenarios):
     ), first
 
 
-def test_evaluate_batch_handle_ranks_without_fingerprint(monkeypatch):
+def test_evaluate_batch_handle_ranks_without_fingerprint():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, first = _store_evaluate(
@@ -7471,10 +7017,9 @@ def test_evaluate_batch_handle_ranks_without_fingerprint(monkeypatch):
     )
 
 
-def test_evaluate_handle_carries_bound_safety_standing(monkeypatch):
+def test_evaluate_handle_carries_bound_safety_standing():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data_rank_evaluate_handle(tea.evaluate_tea_lca_scenarios(
@@ -7518,10 +7063,9 @@ def test_evaluate_handle_carries_bound_safety_standing(monkeypatch):
     assert evaluated["energy_case"] != skipped["energy_case"]
 
 
-def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis(monkeypatch):
+def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate(
@@ -7535,9 +7079,8 @@ def test_c1_and_c2_evaluate_batch_is_not_mixed_campaign_basis(monkeypatch):
     assert cases == {"C1", "C2"}
 
 
-def test_one_row_evaluate_handle_is_landscape_too_small(monkeypatch):
+def test_one_row_evaluate_handle_is_landscape_too_small():
     c1 = _record_by_label("ldpe-route-c1")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate(session, [_public_from_record(c1)])
@@ -7549,8 +7092,7 @@ def test_one_row_evaluate_handle_is_landscape_too_small(monkeypatch):
     assert "frontier_points" not in payload
 
 
-def test_admitted_lookup_handle_ranks_energy_cases(monkeypatch):
-    _forbid_live_rank_evaluate_handle(monkeypatch)
+def test_admitted_lookup_handle_ranks_energy_cases():
     session = new_session()
     with bind_tool_session(session):
         lookup = _data_rank_evaluate_handle(tea.lookup_admitted_process_records(
@@ -7579,9 +7121,8 @@ def test_admitted_lookup_handle_ranks_energy_cases(monkeypatch):
         assert point["safety_standing"]["status"] == "not_requested"
 
 
-def test_evaluate_process_sensitivity_handle_ranks(monkeypatch):
+def test_evaluate_process_sensitivity_handle_ranks():
     record = _record_by_label("ldpe-route-c1")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         wrapped = dispatch(
@@ -7646,8 +7187,7 @@ def test_evaluate_process_sensitivity_handle_ranks(monkeypatch):
             assert point["safety_standing"]["status"] == "not_requested"
 
 
-def test_screening_handle_cannot_be_ranked(monkeypatch):
-    _forbid_live_rank_evaluate_handle(monkeypatch)
+def test_screening_handle_cannot_be_ranked():
     session = new_session()
     with bind_tool_session(session):
         screen = dispatch(
@@ -7661,10 +7201,9 @@ def test_screening_handle_cannot_be_ranked(monkeypatch):
     assert "landscape_points" not in payload
 
 
-def test_rank_handle_cannot_be_ranked_as_tool1(monkeypatch):
+def test_rank_handle_cannot_be_ranked_as_tool1():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, first = _store_evaluate(
@@ -7683,8 +7222,7 @@ def test_rank_handle_cannot_be_ranked_as_tool1(monkeypatch):
     assert payload.get("error_code") == "not_economics_handle"
 
 
-def test_unknown_handle_is_not_a_fingerprint_lookup(monkeypatch):
-    _forbid_live_rank_evaluate_handle(monkeypatch)
+def test_unknown_handle_is_not_a_fingerprint_lookup():
     session = new_session()
     with bind_tool_session(session):
         payload = _data_rank_evaluate_handle(tea.rank_landscape(handle="no-such-handle"))
@@ -7694,10 +7232,9 @@ def test_unknown_handle_is_not_a_fingerprint_lookup(monkeypatch):
     assert payload.get("error_code") != "missing_campaign_fingerprint"
 
 
-def test_extra_fingerprint_does_not_locate_a_campaign(monkeypatch):
+def test_extra_fingerprint_does_not_locate_a_campaign():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle, _first = _store_evaluate(
@@ -7715,9 +7252,8 @@ def test_extra_fingerprint_does_not_locate_a_campaign(monkeypatch):
     assert payload["n_landscape_points"] == 2
 
 
-def test_mixed_fingerprints_on_one_handle_refuse(monkeypatch):
+def test_mixed_fingerprints_on_one_handle_refuse():
     c1 = _record_by_label("ldpe-route-c1")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     row_a = _public_from_record(c1)
     row_a.update({
         "msp_usd_per_kg": 1.0,
@@ -7748,8 +7284,7 @@ def test_mixed_fingerprints_on_one_handle_refuse(monkeypatch):
     assert "landscape_points" not in payload
 
 
-def test_handle_is_native_not_a_consumer(monkeypatch):
-    _forbid_live_rank_evaluate_handle(monkeypatch)
+def test_handle_is_native_not_a_consumer():
     assert "rank_landscape" not in CONSUMERS
     schemas = {item["name"]: item for item in tool_schemas()}
     props = schemas["rank_landscape"]["parameters"]["properties"]
@@ -7758,10 +7293,9 @@ def test_handle_is_native_not_a_consumer(monkeypatch):
     assert "handle" not in (schemas["rank_landscape"]["parameters"].get("required") or [])
 
 
-def test_dispatch_ranks_the_evaluate_handle(monkeypatch):
+def test_dispatch_ranks_the_evaluate_handle():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live_rank_evaluate_handle(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         evaluated = dispatch(
@@ -7783,8 +7317,7 @@ def test_dispatch_ranks_the_evaluate_handle(monkeypatch):
 
 
 # --- rank_landscape source=process_rows: dispatch and argument guards (the residual_route source is gone).
-def test_process_rows_pareto_dominance_serves_through_dispatch(monkeypatch):
-    _forbid_live_rank_evaluate_handle(monkeypatch)
+def test_process_rows_pareto_dominance_serves_through_dispatch():
     session = new_session()
     with bind_tool_session(session):
         c1 = _record_by_label("ldpe-route-c1")
@@ -7816,8 +7349,7 @@ def test_process_rows_pareto_dominance_serves_through_dispatch(monkeypatch):
         assert process_rows["data"].get("n_frontier_points") >= 1
 
 
-def test_objective_on_process_rows_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
+def test_objective_on_process_rows_is_not_applicable():
     payload = _data(tea.rank_landscape(
         source="process_rows",
         operation="pareto_dominance",
@@ -7849,7 +7381,7 @@ def _wash(**kwargs) -> dict:
 
 
 def _cost(monkeypatch, composition: dict, route: dict) -> dict:
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -8182,22 +7714,19 @@ def test_operating_days_cannot_exceed_a_year():
     assert _review_config(operating_days=365)["operating_days"] == 365.0
 
 
-def test_a_failed_worker_handshake_is_tried_again(monkeypatch):
+def test_a_failed_worker_handshake_is_tried_again(tea_engine):
     """B02-R1: the first handshake result was cached for the life of the process, so one timeout made every later
     TEA answer, cache hits included, live_tea_unavailable until restart."""
-    results = [
-        {"success": False, "error_type": "timeout"},
-        {"success": False, "error_type": "unsupported_live_target", "target_plastic": "PU"},
-    ]
     launches = []
 
-    def launch(config, **kwargs):
+    def readiness(config, timeout):
         launches.append(config)
-        return results[len(launches) - 1]
+        if len(launches) == 1:
+            raise subprocess.TimeoutExpired("worker", timeout)
+        return tea_worker.run(config)
 
-    monkeypatch.setattr(tea, "_launch_live_worker", launch)
-    monkeypatch.setattr(tea, "_LIVE_CHILD_HANDSHAKE_CACHE", {})
-    provenance = {"worker_source_path": "/w.py", "expected_worker_source_sha256": "a" * 64}
+    tea_engine.readiness = readiness
+    provenance, _error = tea._tea_worker_source_provenance()
     assert tea.live_child_handshake(provenance)["error_type"] == "timeout"
     assert tea._child_handshake_started(tea.live_child_handshake(provenance))
     assert tea._child_handshake_started(tea.live_child_handshake(provenance))
@@ -8218,7 +7747,9 @@ def test_a_row_label_is_matched_before_a_position_and_an_integral_float_is_a_pos
 def test_a_screening_estimate_below_zero_is_refused_not_served_as_zero(monkeypatch):
     """B02-R3: each estimate was max(0, x) with success true, so an analog pushed past its fitted range served a
     free product."""
-    monkeypatch.setattr(tea, "_linear_slope", lambda rows, field, section, metric: -100.0 if section == "tea" else 0.0)
+    patch_everywhere(
+        monkeypatch, tea, "_linear_slope",
+        lambda rows, field, section, metric: -100.0 if section == "tea" else 0.0)
     result = tea._screening_estimate(_review_config(solvent_price_usd_per_kg=6.0))
     assert result["success"] is False
     assert result["error_type"] == "insufficient_surrogate_evidence"
@@ -8234,10 +7765,10 @@ def test_a_record_the_current_worker_wrote_is_not_divided_again(monkeypatch):
     stamped["result"]["energy_normalization"] = {"status": "annual_energy_over_annual_product_mass"}
     stamped["result"]["operations"]["total_energy_mj_per_kg"] = 4.5
     config = copy.deepcopy(legacy["config"])
-    monkeypatch.setattr(tea, "_cache_index", lambda: {tea._config_key(config): stamped})
+    patch_everywhere(monkeypatch, tea, "_cache_index", lambda: {tea._config_key(config): stamped})
     served = tea._cached_result(config)
     assert served["operations"]["total_energy_mj_per_kg"] == 4.5
-    monkeypatch.setattr(tea, "_cache_index", lambda: {tea._config_key(config): legacy})
+    patch_everywhere(monkeypatch, tea, "_cache_index", lambda: {tea._config_key(config): legacy})
     raw = legacy["result"]["operations"]["total_energy_mj_per_kg"]
     assert tea._cached_result(config)["operations"]["total_energy_mj_per_kg"] == pytest.approx(raw / (350.4 * 24))
 
@@ -8249,10 +7780,9 @@ def test_a_string_switch_in_the_serve_key_means_what_it_says():
     assert tea._config_key({**base, "sell_leftover_plastic": "true"}) != tea._config_key(base)
 
 
-def test_a_sweep_reports_its_base_record_apart_and_grouped_form_says_it_does_not_reshape(monkeypatch):
+def test_a_sweep_reports_its_base_record_apart_and_grouped_form_says_it_does_not_reshape():
     """B03-R3, B03-R1: the C1 route record came back among the sweep's rows, counted and unflagged; grouped_comparison
     was echoed as if the records had been grouped."""
-    _forbid_live(monkeypatch)
     payload = _data(tea.lookup_admitted_process_records(
         target_polymer="LDPE", solvent="Dodecane", sensitivity_axes=["solvent_price"],
         record_form="grouped_comparison",
@@ -8282,9 +7812,8 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
 
 
 @pytest.mark.parametrize("energy_case", ["C1", "C2"])
-def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(monkeypatch, energy_case):
+def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(energy_case):
     record = _record_with_energy(energy_case)
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         sent = _data(tea.evaluate_process(mode="evaluate", process_config=_public_from_record(record)))
@@ -8310,9 +7839,8 @@ def test_a_stage_with_part_of_its_chem21_scores_is_looked_up():
     assert tea._stage_chem21_worst({"solvent": "toluene", "chem21_safety_score": 4}) == looked_up
 
 
-def test_one_plant_or_a_list_of_plants_not_both(monkeypatch):
+def test_one_plant_or_a_list_of_plants_not_both():
     """B03-R8: both were run, so the single plant ran twice when it was also in the list."""
-    _forbid_live(monkeypatch)
     payload = _data(tea.evaluate_process(
         mode="evaluate", process_config=dict(_REVIEW_BASE), process_configs=[dict(_REVIEW_BASE)],
     ))
@@ -8333,7 +7861,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
         result.update({"success": True, "config": config, "engine_mode": "live", "cache_match_status": "miss"})
         return result
 
-    monkeypatch.setattr(tea, "_run", planted)
+    patch_everywhere(monkeypatch, tea, "_run", planted)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -8354,7 +7882,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
 def test_a_route_stage_without_gwp_is_a_failed_stage_not_a_crash(monkeypatch):
     """B04-R7, B09-R2: the route loop checked MSP, TCI and AOC only, then did float(None) on the GWP."""
     composition, route = _exact_planner_route()
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     _plant_success_with_null_gwp(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -8378,7 +7906,7 @@ def test_specific_volume_is_unknown_when_a_stage_has_no_density():
     assert tea._planner_unresolved_stages(mixed, "max_stage_specific_volume_l_per_kg") == 1
 
 
-def test_pe_in_a_feed_is_ldpe(monkeypatch):
+def test_pe_in_a_feed_is_ldpe():
     """B04-R4: the feed gap asked whether PE meant LDPE or HDPE, against the owner rule that PE is LDPE, and did not
     ask for "polyethylene"."""
     for name in ("PE", "polyethylene"):
@@ -8391,10 +7919,9 @@ def test_pe_in_a_feed_is_ldpe(monkeypatch):
         assert "polymer_grade" not in json.dumps(payload)
 
 
-def test_sensitivity_values_are_discovered_only_from_exact_variants(monkeypatch):
+def test_sensitivity_values_are_discovered_only_from_exact_variants():
     """B04-R5: values came from stored rows matching the twelve fields only; a baseline that burns its leftover
     found price points from plants that do not."""
-    _forbid_live(monkeypatch)
     scenario = dict(_REVIEW_BASE)
     found = _data(tea.analyze_tea_sensitivity(scenario=scenario, parameter="solvent_price_usd_per_kg"))
     burning = _data(tea.analyze_tea_sensitivity(
@@ -8404,9 +7931,8 @@ def test_sensitivity_values_are_discovered_only_from_exact_variants(monkeypatch)
     assert burning.get("error_code") == "insufficient_sensitivity_values"
 
 
-def test_a_shared_lowest_price_names_every_scenario_that_has_it(monkeypatch):
+def test_a_shared_lowest_price_names_every_scenario_that_has_it():
     """B04-R6: the first scenario after a stable sort was named the lowest, and its equal was not marked."""
-    _forbid_live(monkeypatch)
     record = _record_by_label("ldpe-route-c1")
     payload = _data(tea.evaluate_tea_lca_scenarios(
         [{**_public_from_record(record), "label": "a"}, {**_public_from_record(record), "label": "b"}],
@@ -8516,11 +8042,10 @@ def test_package_steps_are_read_whether_arguments_are_positional_or_named(tmp_pa
     assert steps[("PE", "toluene")] == {"capacity_wt_per_vol": 0.03, "temperature_k": 368.15, "tau_h": 0.5}
 
 
-def test_refusals_name_what_the_call_may_contain(monkeypatch):
+def test_refusals_name_what_the_call_may_contain():
     """Found in the live checks (2026-09-26): the model sent lookup_filter {"polymer": ...} and swept fields inside
     process_config, got refusals that named only the bad key, and after 23 calls concluded wrongly that no
     solvent-price records are stored. Each refusal now names what the call may contain."""
-    _forbid_live(monkeypatch)
     lookup = _data(tea.evaluate_process(mode="lookup", lookup_filter={"polymer": "LDPE"}))
     assert lookup["error_code"] == "unknown_process_field"
     assert "target_polymer" in lookup["allowed_keys"] and "sensitivity_axes" in lookup["allowed_keys"]
@@ -8561,12 +8086,11 @@ def _stored_plant() -> dict:
     return copy.deepcopy(next(r for r in tea._records() if r["label"] == "ldpe-route-c1")["config"])
 
 
-def test_a_stored_plant_runs_live_where_stored_results_are_off(monkeypatch):
+def test_a_stored_plant_runs_live_where_stored_results_are_off(monkeypatch, tea_engine):
     """auto serves the stored result for a configuration the cache holds; with DISSOLVE_TEA_STORED_RESULTS=off the
     same call runs the live engine, and the panel's check counts it as a live plant."""
-    ran = []
-    monkeypatch.setattr(tea, "_live", lambda config, timeout_seconds: ran.append(config) or {
-        "success": False, "error_type": "timeout", "error": "the live TEA run produced no result"})
+    ran = tea_engine.sent
+    tea_engine.run = _no_result()
     config = _stored_plant()
     assert tea._run(config, "auto", 60)["engine_mode"] == "cache" and ran == []
     assert tea._would_start_live_child(config, "auto") is False
@@ -8578,18 +8102,17 @@ def test_a_stored_plant_runs_live_where_stored_results_are_off(monkeypatch):
 
 def test_lookups_refuse_where_stored_results_are_off(monkeypatch):
     """A lookup reads stored records only; where they are off it refuses and names the live path instead."""
-    _forbid_live(monkeypatch)
     assert _data(tea.evaluate_process(mode="lookup", lookup_filter={"target_polymer": "LDPE"})).get("success") is True
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
     data = _data(tea.evaluate_process(mode="lookup", lookup_filter={"target_polymer": "LDPE"}))
     assert data["error_code"] == "stored_results_off" and "live run" in data["error"]
 
 
-def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are_off(monkeypatch):
+def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are_off(monkeypatch, tea_engine):
     """A route stage whose live run fails may fall back to a screening estimate built from stored plants; where stored
     results are off it stays a failed stage."""
     composition, route = _exact_planner_route()
-    _live_run_fails(monkeypatch)
+    tea_engine.run = _no_result()
     called = {"n": 0}
     real_estimate = tea._screening_estimate
 
@@ -8597,7 +8120,7 @@ def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are
         called["n"] += 1
         return real_estimate(config, result)
 
-    monkeypatch.setattr(tea, "_screening_estimate", traced)
+    patch_everywhere(monkeypatch, tea, "_screening_estimate", traced)
 
     def cost():
         session = new_session()
@@ -8617,13 +8140,12 @@ def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are
     assert called["n"] == 0 and payload.get("success") is not True
 
 
-def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monkeypatch):
+def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monkeypatch, tea_engine):
     """A feed that is 100 % target polymer gave "nan encountered in cashflow array" after a whole live run (65 s on
     the hosted site) whatever the leftover plastic's switches (2026-09-30): the engine refuses it up front, with the
     reason, and 99 % still runs."""
-    ran = []
-    monkeypatch.setattr(tea, "_live", lambda config, timeout_seconds: ran.append(config) or {
-        "success": False, "error_type": "timeout", "error": "the live TEA run produced no result"})
+    ran = tea_engine.sent
+    tea_engine.run = _no_result()
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
     public = dict(tea._DESIGN_POINT_PUBLIC_FIELDS)
     plant = {public[key]: value for key, value in _stored_plant().items() if key in public}
@@ -8649,7 +8171,7 @@ def test_a_route_stage_on_a_feed_of_only_its_polymer_is_refused_with_the_reason(
     polymer = cfg["target_plastic"]
     route = {"complete": True, "final_residue": None, "steps": [
         {"dissolved_polymer": polymer, "solvent": cfg["solvent"], "temperature_c": cfg["dissolution_temperature_c"]}]}
-    _forbid_live(monkeypatch)
+    _forbid_pair_record(monkeypatch)
     payload = _cost_route(cfg, {polymer: 1.0}, route, engine_mode="live", confirm_live_tea=True)
     assert payload.get("success") is not True and "below 100" in json.dumps(payload)
 

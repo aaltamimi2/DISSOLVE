@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from dissolve import agent, tea_tornado as tt, tea_tornado_plot as plot, waste_pathway_data as dl
+import standin_tea
+
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 
 def _toy_row(cfg, engine_mode="live"):

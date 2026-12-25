@@ -8,6 +8,9 @@ import pytest
 
 from dissolve import agent, waste_pathway as tool, waste_pathway_data as dl, waste_pathway_milp as wp
 from dissolve.cli import EXPECTED_REGISTRY_NAMES
+import standin_tea
+
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 FEED = wp.Feed(8000.0, {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1})
 ROW = {
@@ -1010,12 +1013,11 @@ def _worker_result(msp=0.192):
             "lca": {"gwp_kg_co2e_per_kg": 0.2003}}
 
 
-def test_the_shredder_is_a_stand_alone_job_with_its_own_crew_and_the_whole_throughput(monkeypatch):
+def test_the_shredder_is_a_stand_alone_job_with_its_own_crew_and_the_whole_throughput(tea_engine):
     dl.clear_shredder_rows()
-    seen = []
-    monkeypatch.setattr(dl.tea, "_live", lambda config, timeout: seen.append(config) or _worker_result())
+    tea_engine.run = lambda config, timeout: _worker_result()
     row = dl.run_shredder(8000.0, confirm_live_tea=True)
-    config = seen[0]
+    (config,) = tea_engine.sent
     assert config["_job"] == "shredder" and config["processing_capacity"] == 8000.0
     assert config["labor_cost"] == dl.SHREDDER_LABOR_USD_PER_YR == 480_000 and config["solvent_price"] == 0.0
     assert row["msp_usd_per_kg"] == 0.192 and row["tci_usd"] == 3130073.0 and row["total_energy_mj_per_kg"] == 0.659
@@ -1025,24 +1027,23 @@ def test_the_shredder_is_a_stand_alone_job_with_its_own_crew_and_the_whole_throu
     dl.clear_shredder_rows()
 
 
-def test_a_shredder_run_is_repeated_from_the_session_and_needs_confirmation_otherwise(monkeypatch):
+def test_a_shredder_run_is_repeated_from_the_session_and_needs_confirmation_otherwise(tea_engine):
     dl.clear_shredder_rows()
-    calls = []
-    monkeypatch.setattr(dl.tea, "_live", lambda config, timeout: calls.append(1) or _worker_result())
+    tea_engine.run = lambda config, timeout: _worker_result()
     with pytest.raises(dl.StageUnavailable) as stop:
         dl.run_shredder(8000.0, confirm_live_tea=False)
-    assert stop.value.kind == "live_tea_cost_confirmation_required" and not calls
+    assert stop.value.kind == "live_tea_cost_confirmation_required" and not tea_engine.sent
     first = dl.run_shredder(8000.0, confirm_live_tea=True)
     again = dl.run_shredder(8000.0, confirm_live_tea=False)  # a repeat needs no new confirmation: nothing is simulated
-    assert len(calls) == 1 and again == {**first, "session_reused": True}
+    assert len(tea_engine.sent) == 1 and again == {**first, "session_reused": True}
     dl.run_shredder(12000.0, confirm_live_tea=True)
-    assert len(calls) == 2  # another capacity is another shredder
+    assert len(tea_engine.sent) == 2  # another capacity is another shredder
     dl.clear_shredder_rows()
 
 
-def test_a_failed_shredder_run_is_reported_with_its_reason(monkeypatch):
+def test_a_failed_shredder_run_is_reported_with_its_reason(tea_engine):
     dl.clear_shredder_rows()
-    monkeypatch.setattr(dl.tea, "_live", lambda config, timeout: {"success": False, "error_type": "shredder_run_failed", "error": "no MSP"})
+    tea_engine.run = lambda config, timeout: {"success": False, "error_type": "shredder_run_failed", "error": "no MSP"}
     with pytest.raises(dl.StageUnavailable) as stop:
         dl.run_shredder(8000.0, confirm_live_tea=True)
     assert stop.value.kind == "shredder_run_failed" and "no MSP" in stop.value.detail

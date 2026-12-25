@@ -8,9 +8,11 @@ import json
 import threading
 from pathlib import Path
 
-import pytest
 
 from dissolve import tea, tea_sweep_store as sweep
+import standin_tea
+
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 FINGERPRINT = {"process_model_sha256": "a" * 64, "worker_source_sha256": "b" * 64,
                "runtime_versions": {"biosteam": "2.52.17", "thermosteam": "0.52.16", "biorefineries": "2.34.10"},
@@ -146,8 +148,7 @@ def test_the_tea_path_serves_a_grid_plant_without_a_live_child(tmp_path, monkeyp
     """With a store configured, an exact grid plant comes back as a stored result, labelled as the core grid, and the
     panel's check counts it as stored; a different plant still needs the live engine."""
     fingerprint = tea._sweep_engine_fingerprint()
-    if fingerprint is None:
-        pytest.skip("this checkout has no live engine files to fingerprint")
+    assert fingerprint["process_model_sha256"] and fingerprint["worker_source_sha256"]
     remote = tmp_path / "remote"
     remote.mkdir()
     config = _config(irr=0.123)

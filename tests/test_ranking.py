@@ -23,15 +23,11 @@ from dissolve.agent import (
 )
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session, store_handle
+import standin_tea
+from standin_tea import patch_everywhere
 
+tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
-@pytest.fixture(autouse=True)
-def _live_tea_works(monkeypatch, tmp_path):
-    """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
-    override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    monkeypatch.setattr(tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
 
 # --- from test_rank_campaign_handle.py: A campaign lookup handle is a process_rows rank source. Not a live child.
 _SEALED = tea_ranking.SHIPPED_CAMPAIGN
@@ -66,15 +62,6 @@ def _sealed_entry() -> dict:
         "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
         "append_log_aliases": [_APPEND_LOG],
     }
-
-
-def _forbid_live(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("campaign-handle rank must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
 
 
 def _count_jsonl(monkeypatch):
@@ -119,7 +106,6 @@ def _public_from_record(record: dict, **overrides) -> dict:
 def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
-    _forbid_live(monkeypatch)
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -151,7 +137,6 @@ def test_campaign_lookup_handle_ranks_without_rereading_jsonl(monkeypatch, tmp_p
 def test_campaign_handle_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
-    _forbid_live(monkeypatch)
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -198,7 +183,6 @@ def test_campaign_handle_held_mismatch_is_not_a_ranking(monkeypatch, tmp_path):
 def test_ldpe_campaign_lookup_handle_is_one_polymer_front(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
-    _forbid_live(monkeypatch)
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -231,7 +215,6 @@ def test_disagreeing_fingerprint_on_campaign_handle_mismatches(
 ):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         lookup = _data(tea.lookup_admitted_process_records(
@@ -254,10 +237,9 @@ def test_disagreeing_fingerprint_on_campaign_handle_mismatches(
     assert "landscape_points" not in payload
 
 
-def test_evaluate_handle_still_ignores_campaign_held_constraints(monkeypatch):
+def test_evaluate_handle_still_ignores_campaign_held_constraints():
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         first = _data(tea.evaluate_tea_lca_scenarios(
@@ -313,7 +295,6 @@ def test_campaign_lookup_basis_is_not_cache_exact():
 def test_dispatch_mints_a_campaign_lookup_handle(monkeypatch, tmp_path):
     registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
     monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry))
-    _forbid_live(monkeypatch)
     reads = _count_jsonl(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
@@ -459,14 +440,6 @@ def _rank(monkeypatch, registry_path: Path, **kwargs):
     return _data(tea.rank_landscape(**kwargs))
 
 
-def _forbid_live_rank_handle_inherit(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("rank inherit must not start live")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
 def test_compact_point_carries_the_executed_twelve():
     record = _route_c1()
     cfg = record["config"]
@@ -495,7 +468,6 @@ def test_compact_point_carries_the_executed_twelve():
 def test_rank_points_without_normalized_twelve_are_not_an_inherit_source(
     monkeypatch, tmp_path,
 ):
-    _forbid_live_rank_handle_inherit(monkeypatch)
     definition = _minimal_definition()
     canonical = tea_ranking.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
@@ -524,7 +496,6 @@ def test_rank_points_without_normalized_twelve_are_not_an_inherit_source(
 def test_tornado_inherits_from_a_ranked_cache_identity(monkeypatch, tmp_path):
     record = _route_c1()
     cfg = record["config"]
-    _forbid_live_rank_handle_inherit(monkeypatch)
     definition = _minimal_definition()
     canonical = tea_ranking.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
@@ -581,7 +552,6 @@ def test_tornado_inherits_from_a_ranked_cache_identity(monkeypatch, tmp_path):
 def test_grouped_fronts_flatten_for_inherit(monkeypatch, tmp_path):
     record = _route_c1()
     cfg = record["config"]
-    _forbid_live_rank_handle_inherit(monkeypatch)
     definition = _minimal_definition()
     canonical = tea_ranking.canonical_json_digest(definition)
     canonical, entry = _mini(tmp_path, [
@@ -1035,21 +1005,12 @@ _LEGAL = (
 )
 
 
-def _forbid_live_screen_to_economics_order(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("screen_to_economics_order must not start BioSTEAM")
-
-    monkeypatch.setattr(tea, "_live", forbidden)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea.tea_worker, "run", forbidden)
-
-
 def _forbid_safety(monkeypatch):
     def boom(*args, **kwargs):
         raise AssertionError("screen_to_economics_order must not call a safety tool")
 
-    monkeypatch.setattr(safety, "get_solvent_safety_card", boom)
-    monkeypatch.setattr(safety, "compare_solvent_safety_at_conditions", boom)
+    patch_everywhere(monkeypatch, safety, "get_solvent_safety_card", boom)
+    patch_everywhere(monkeypatch, safety, "compare_solvent_safety_at_conditions", boom)
 
 
 def _write_registry_screen_to_economics_order(tmp_path: Path, entries: dict) -> Path:
@@ -1129,7 +1090,6 @@ def test_schema_exposes_the_closed_choice():
 
 
 def test_omitted_and_explicit_independent_match(monkeypatch, tmp_path):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     _forbid_safety(monkeypatch)
     canonical, entry = _two_row_mini(tmp_path)
     registry = _write_registry_screen_to_economics_order(tmp_path, {canonical: entry})
@@ -1163,7 +1123,6 @@ def test_omitted_and_explicit_independent_match(monkeypatch, tmp_path):
 
 
 def test_thermo_and_safety_orders_echo_without_filtering(monkeypatch, tmp_path):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     _forbid_safety(monkeypatch)
     canonical, entry = _two_row_mini(tmp_path)
     registry = _write_registry_screen_to_economics_order(tmp_path, {canonical: entry})
@@ -1198,7 +1157,6 @@ def test_thermo_and_safety_orders_echo_without_filtering(monkeypatch, tmp_path):
 
 
 def test_sealed_campaign_omitted_order_is_independent(monkeypatch, tmp_path):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     _forbid_safety(monkeypatch)
     registry = _write_registry_screen_to_economics_order(tmp_path, {_CANONICAL: _sealed_entry()})
     omitted = _rank(monkeypatch, registry, campaign_fingerprint=_CANONICAL)
@@ -1218,7 +1176,6 @@ def test_sealed_campaign_omitted_order_is_independent(monkeypatch, tmp_path):
 
 
 def test_evaluate_process_stamps_the_payload_not_the_rows(monkeypatch):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     _forbid_safety(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
     omitted = _data(tea.evaluate_process(
@@ -1262,7 +1219,6 @@ def test_evaluate_process_stamps_the_payload_not_the_rows(monkeypatch):
 
 
 def test_invalid_order_is_named(monkeypatch, tmp_path):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     registry = _write_registry_screen_to_economics_order(tmp_path, {_CANONICAL: _sealed_entry()})
     ranked = _rank(
         monkeypatch,
@@ -1300,8 +1256,7 @@ def test_invalid_order_is_named(monkeypatch, tmp_path):
         assert "comparison_rows" not in payload
 
 
-def test_leftover_extra_still_wins_before_invalid_order(monkeypatch):
-    _forbid_live_screen_to_economics_order(monkeypatch)
+def test_leftover_extra_still_wins_before_invalid_order():
     payload = _data(tea.evaluate_process(
         mode="evaluate",
         leftover_xyz=1,
@@ -1325,7 +1280,6 @@ def test_leftover_extra_still_wins_before_invalid_order(monkeypatch):
 
 
 def test_exclude_safety_fail_stays_unknown_extra__screen_to_economics_order(monkeypatch, tmp_path):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     registry = _write_registry_screen_to_economics_order(tmp_path, {_CANONICAL: _sealed_entry()})
     payload = _rank(
         monkeypatch,
@@ -1340,7 +1294,6 @@ def test_exclude_safety_fail_stays_unknown_extra__screen_to_economics_order(monk
 
 
 def test_dispatch_evaluate_process_binds_the_token(monkeypatch):
-    _forbid_live_screen_to_economics_order(monkeypatch)
     _forbid_safety(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
     omitted = dispatch(
@@ -1371,8 +1324,7 @@ def test_dispatch_evaluate_process_binds_the_token(monkeypatch):
     assert refused.get("refusal") == "invalid_admitted_record_query"
 
 
-def test_lang_factor_present_is_invalid_scenario(monkeypatch):
-    _forbid_live_screen_to_economics_order(monkeypatch)
+def test_lang_factor_present_is_invalid_scenario():
     c1 = _record_by_label("ldpe-route-c1")
     payload = _data(tea.evaluate_process(
         mode="evaluate",
@@ -1433,17 +1385,8 @@ def _shortlist(*items, source="explicit"):
     return {"source": source, "items": list(items)}
 
 
-def _forbid_pair_fill(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("handoff must not pair-default")
-
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden)
-    monkeypatch.setattr(tea, "_live", forbidden)
-
-
-def test_shortlist_without_held_basis_lists_the_nine(monkeypatch):
+def test_shortlist_without_held_basis_lists_the_nine():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         screening_shortlist=_shortlist(_item_from_record(record)),
         engine_mode="auto",
@@ -1453,9 +1396,8 @@ def test_shortlist_without_held_basis_lists_the_nine(monkeypatch):
     assert "comparison_rows" not in payload
 
 
-def test_held_basis_missing_one_field_names_only_that_field(monkeypatch):
+def test_held_basis_missing_one_field_names_only_that_field():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     held = _held_from_record(record)
     held.pop("energy_case")
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
@@ -1467,9 +1409,8 @@ def test_held_basis_missing_one_field_names_only_that_field(monkeypatch):
     assert payload.get("missing") == ["energy_case"]
 
 
-def test_shortlist_item_missing_t_is_screening_shortlist_incomplete(monkeypatch):
+def test_shortlist_item_missing_t_is_screening_shortlist_incomplete():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     item = _item_from_record(record)
     item.pop("dissolution_temperature_c")
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
@@ -1482,15 +1423,10 @@ def test_shortlist_item_missing_t_is_screening_shortlist_incomplete(monkeypatch)
     assert payload.get("missing") == ["dissolution_temperature_c"]
 
 
-def test_temperature_c_on_shortlist_item_maps_and_hits_cache(monkeypatch):
+def test_temperature_c_on_shortlist_item_maps_and_hits_cache():
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("mapped handoff T must stay on cache")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
-    monkeypatch.setattr(tea, "_record_for_pair", forbidden_live)
     item = _item_from_record(record)
     t = item.pop("dissolution_temperature_c")
     item["temperature_c"] = t
@@ -1513,9 +1449,8 @@ def test_temperature_c_on_shortlist_item_maps_and_hits_cache(monkeypatch):
         assert origin[name] != "from_screen"
 
 
-def test_temperature_c_on_process_config_still_refuses(monkeypatch):
+def test_temperature_c_on_process_config_still_refuses():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     cfg = record["config"]
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         [{
@@ -1531,9 +1466,8 @@ def test_temperature_c_on_process_config_still_refuses(monkeypatch):
     assert "temperature_c" in list(payload.get("extra_keys") or [])
 
 
-def test_screening_shortlist_inside_process_config_is_unknown(monkeypatch):
+def test_screening_shortlist_inside_process_config_is_unknown():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         [{
             **_item_from_record(record),
@@ -1546,9 +1480,8 @@ def test_screening_shortlist_inside_process_config_is_unknown(monkeypatch):
     assert "screening_shortlist" in list(payload.get("extra_keys") or [])
 
 
-def test_scenarios_and_shortlist_together_conflict(monkeypatch):
+def test_scenarios_and_shortlist_together_conflict():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         [{**_item_from_record(record), **_held_from_record(record)}],
         screening_shortlist=_shortlist(_item_from_record(record)),
@@ -1558,9 +1491,8 @@ def test_scenarios_and_shortlist_together_conflict(monkeypatch):
     assert payload.get("error_code") == "conflicting_evaluate_composition"
 
 
-def test_expansion_cap_matches_evaluate(monkeypatch):
+def test_expansion_cap_matches_evaluate():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     items = [_item_from_record(record)] * 21
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         screening_shortlist=_shortlist(*items),
@@ -1570,14 +1502,10 @@ def test_expansion_cap_matches_evaluate(monkeypatch):
     assert payload.get("error_code") == "too_many_scenarios"
 
 
-def test_two_item_expansion_is_two_rows_not_one_fill(monkeypatch):
+def test_two_item_expansion_is_two_rows_not_one_fill(tea_engine):
     record = _record_with_energy("C1")
     recorded_msp = float(record["result"]["tea"]["msp_usd_per_kg"])
 
-    def forbidden_live(config, timeout_seconds):
-        raise AssertionError("an unconfirmed expansion must not start live")
-
-    monkeypatch.setattr(tea, "_live", forbidden_live)
     arguments = dict(
         screening_shortlist=_shortlist(
             _item_from_record(record),
@@ -1590,9 +1518,9 @@ def test_two_item_expansion_is_two_rows_not_one_fill(monkeypatch):
     # the stored row is one cache row, the unstored one a live child: two rows, not one row filled twice
     assert payload.get("error_code") == "live_tea_cost_confirmation_required"
     assert (payload.get("n_live"), payload.get("n_cache")) == (1, 1)
-    monkeypatch.setattr(tea, "_live", lambda config, timeout_seconds: {
+    tea_engine.run = lambda config, timeout: {
         "success": False, "error_type": "timeout", "error": "the live TEA run produced no result",
-    })
+    }
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(**arguments, confirm_live_tea=True))
     assert payload.get("success") is True
     assert payload.get("completed") == 1
@@ -1602,9 +1530,8 @@ def test_two_item_expansion_is_two_rows_not_one_fill(monkeypatch):
     assert payload["comparison_rows"][1]["msp_usd_per_kg"] is None
 
 
-def test_polymer_solvent_t_as_process_config_is_still_incomplete(monkeypatch):
+def test_polymer_solvent_t_as_process_config_is_still_incomplete():
     record = _record_with_energy("C1")
-    _forbid_pair_fill(monkeypatch)
     payload = _data_screening_handoff(tea.evaluate_tea_lca_scenarios(
         [_item_from_record(record)],
         engine_mode="auto",
@@ -1634,7 +1561,7 @@ def test_table_loads_and_digest_is_checked_not_trusted(monkeypatch):
     assert table["digest"] == tea._DENSITY_TABLE_CONTENT_DIGEST
     assert table["by_key"]["toluene"]["rho_effective_kg_m3"] == pytest.approx(862.3, abs=1.0)
     # MUST-FIRE: a wrong pinned constant must refuse, even though the file is unchanged
-    monkeypatch.setattr(tea, "_DENSITY_TABLE_CONTENT_DIGEST", "0" * 64)
+    patch_everywhere(monkeypatch, tea, "_DENSITY_TABLE_CONTENT_DIGEST", "0" * 64)
     tea._density_table.cache_clear()
     with pytest.raises(tea.DensityTableRefuse) as err:
         tea._density_table()
@@ -1655,7 +1582,7 @@ def test_aggregator_takes_worst_stage_and_refuses_unsupported_solvents():
     assert tea._planner_route_metric({"steps": [{"specific_volume_l_per_kg": 1.5}]}, KEY) == 1.5
 
 
-def test_unsupported_route_sorts_last_and_is_listed(monkeypatch):
+def test_unsupported_route_sorts_last_and_is_listed():
     """MUST-FIRE: without the None-sorts-last contract a solid-only route would lead."""
     tea._density_table.cache_clear()
     routes = [
@@ -1740,12 +1667,11 @@ def test_route_safety_rank_puts_unscored_routes_last_and_marks_ties():
     assert points[0]["tied_with_ranks"] == [] and points[3]["tied_with_ranks"] == []
 
 
-def test_route_safety_rank_needs_no_tea_but_economics_still_does(monkeypatch):
+def test_route_safety_rank_needs_no_tea_but_economics_still_does(tea_engine):
     """The hosted site runs without the TEA worker. Ranking a plan's routes by CHEM21 or G score uses no TEA, yet
     the ranker refused with live_tea_unavailable and the model ranked routes by hand, wrongly (validation,
     2026-09-25)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: {
-        "error": "Live TEA is not available", "live_tea_reason": "test", "remediation": "run dissolve doctor"})
+    tea_engine.take_down()
     session = new_session()
     routes = [{"rank": 1, "steps": [{"g_score": 5.4}, {"g_score": 7.4}]}, {"rank": 2, "steps": [{"g_score": 6.1}]}]
     with bind_tool_session(session):
