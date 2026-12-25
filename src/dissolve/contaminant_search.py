@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from . import contaminants as screens
 from .contracts import tool_error, tool_success
@@ -76,19 +76,32 @@ def _patterns() -> dict[str, Any]:
     return {name: Chem.MolFromSmarts(smarts) for name, (smarts, _what) in FUNCTIONAL_GROUPS.items()}
 
 
+_ELEMENT_ORDER = ("C", "H", "N", "O", "F", "Cl", "Br", "I", "S", "P", "Si", "B")
+
+
+def in_element_order(symbols: Iterable[str]) -> list[str]:
+    """Symbols in the usual order (C, H, N, O first), any other element last."""
+    return sorted(symbols, key=lambda e: (_ELEMENT_ORDER.index(e) if e in _ELEMENT_ORDER else 99, e))
+
+
+def elements_of(mol: Any) -> set[str]:
+    """The elements of one RDKit molecule, hydrogen included when any atom carries one."""
+    elements = {atom.GetSymbol() for atom in mol.GetAtoms()}
+    if any(atom.GetTotalNumHs() for atom in mol.GetAtoms()):
+        elements.add("H")
+    return elements
+
+
 def structure_of(smiles: Optional[str]) -> Optional[tuple[frozenset[str], frozenset[str]]]:
-    """(elements, functional groups) of one SMILES, hydrogen included when any atom carries one; None if it does
-    not parse."""
+    """(elements, functional groups) of one SMILES; None if it does not parse."""
     from rdkit import Chem
 
     patterns = _patterns()
     mol = Chem.MolFromSmiles(smiles) if smiles else None
     if mol is None:
         return None
-    elements = {atom.GetSymbol() for atom in mol.GetAtoms()}
-    if any(atom.GetTotalNumHs() for atom in mol.GetAtoms()):
-        elements.add("H")
-    return frozenset(elements), frozenset(name for name, pattern in patterns.items() if mol.HasSubstructMatch(pattern))
+    return (frozenset(elements_of(mol)),
+            frozenset(name for name, pattern in patterns.items() if mol.HasSubstructMatch(pattern)))
 
 
 @lru_cache(maxsize=2)
@@ -122,7 +135,7 @@ def paper_only_elements() -> list[str]:
     for cid, (elements, _groups, _weight, computed) in _features(asset).items():
         if computed:
             (paper if tiers.get(cid) == "publication" else rest).update(elements)
-    return sorted(paper - rest, key=lambda e: (_ELEMENT_ORDER.index(e) if e in _ELEMENT_ORDER else 99, e))
+    return in_element_order(paper - rest)
 
 
 @lru_cache(maxsize=1)
@@ -265,7 +278,6 @@ def _outside_release(filters: dict[str, Any]) -> list[str]:
     return missing
 
 
-_ELEMENT_ORDER = ("C", "H", "N", "O", "F", "Cl", "Br", "I", "S", "P", "Si", "B")
 # The curated workbook's 26 PFAS: every one has fluorine, the 11 sulfonates sulfur, and F-53B chlorine.
 _WORKBOOK_PFAS_ELEMENTS = {"F", "S", "Cl"}
 
@@ -279,7 +291,7 @@ def release_elements() -> list[str]:
     """The elements the release's compounds are built from, in the usual order (C, H, N, O first)."""
     asset = _asset_key()
     present = set().union(*(item[0] for item in _features(asset).values() if item[3])) if asset else set()
-    return sorted(present, key=lambda e: (_ELEMENT_ORDER.index(e) if e in _ELEMENT_ORDER else 99, e))
+    return in_element_order(present)
 
 
 def scope_note(filters: dict[str, Any]) -> Optional[str]:
@@ -319,8 +331,7 @@ def find_plastchem_contaminants(
     tool = "find_plastchem_contaminants"
     con = screens._plastchem()
     if con is None:
-        return tool_error(tool, "The PlastChem contaminant release has not been promoted into DISSOLVE yet.",
-                          error_code="plastchem_data_unavailable")
+        return screens._not_promoted(tool)
     filters, refusal = structure_filters(elements, exclude_elements, functional_groups, mw_min_g_mol, mw_max_g_mol)
     if refusal is not None:
         return tool_error(tool, refusal.get("detail") or refusal["error_code"].replace("_", " "), **refusal)
@@ -340,10 +351,10 @@ def find_plastchem_contaminants(
             "SELECT id, name, cas, inchikey, smiles, molecular_weight FROM contaminants WHERE id IN (SELECT unnest(?)) "
             "ORDER BY molecular_weight, lower(name)", [sorted(chosen)],
         ).fetchall():
-            elements_of, groups_of, _w, computed = features[int(cid)]
+            elements_held, groups_held, _w, computed = features[int(cid)]
             rows.append({"name": name, "cas": cas, "inchikey": inchikey, "smiles": smiles,
-                         "molecular_weight_g_mol": weight, "elements": sorted(elements_of),
-                         "functional_groups": sorted(groups_of), "partition_data": computed})
+                         "molecular_weight_g_mol": weight, "elements": sorted(elements_held),
+                         "functional_groups": sorted(groups_held), "partition_data": computed})
     reason = None if rows else empty_because(filters)
     note = scope_note(filters)
     paper_only = paper_only_elements()

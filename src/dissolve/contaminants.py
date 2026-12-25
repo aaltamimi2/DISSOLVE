@@ -1662,6 +1662,11 @@ def _plastchem() -> duckdb.DuckDBPyConnection | None:
     return connection
 
 
+def _not_promoted(tool: str) -> str:
+    return tool_error(tool, "The PlastChem contaminant release has not been promoted into DISSOLVE yet.",
+                      error_code="plastchem_data_unavailable")
+
+
 def _logp_temperature(tool: str, temperature_c: Any) -> tuple[int | None, str | None]:
     """The grid temperature logP is served at, or a refusal. logP is tabulated at 25-160 °C in 5 °C steps and is never
     interpolated: 37 °C names 35 and 40 °C, 20 °C names 25 °C, so the answer says which temperature it used."""
@@ -1957,8 +1962,7 @@ def lookup_plastchem_contaminants(contaminants: str | list[str], solvent: str | 
     tool = "lookup_plastchem_contaminants"
     con = _plastchem()
     if con is None:
-        return tool_error(tool, "The PlastChem contaminant release has not been promoted into DISSOLVE yet.",
-                          error_code="plastchem_data_unavailable")
+        return _not_promoted(tool)
     requested = _requested(contaminants)
     if not requested:
         return tool_error(tool, "Name at least one contaminant or family.", error_code="no_contaminants_named")
@@ -2311,8 +2315,7 @@ def screen_contaminant_partitioning(
     tool = "screen_contaminant_partitioning"
     con = _plastchem()
     if con is None:
-        return tool_error(tool, "The PlastChem contaminant release has not been promoted into DISSOLVE yet.",
-                          error_code="plastchem_data_unavailable")
+        return _not_promoted(tool)
     refusal = _require_atmospheric_refusal(tool, require_atmospheric)
     if refusal is not None:
         return refusal

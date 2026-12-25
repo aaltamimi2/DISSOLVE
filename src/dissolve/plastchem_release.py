@@ -31,6 +31,7 @@ from typing import Any
 
 import duckdb
 
+from .contaminant_search import elements_of, in_element_order
 from .contaminants import (
     _LOGP_GRID_C, _MISCIBLE_BASIS, _PLASTCHEM_ASSET, _PLASTCHEM_FAMILIES, _PLASTCHEM_TEMPERATURE_ASSET,
     _SERVED_CONVENTION, _key,
@@ -347,22 +348,16 @@ def _parent_aliases(release: Path, ids: dict[str, int], aliases: set[tuple[str, 
     return _release_labels(release / "parent-aliases.csv", "parent alias", ids, aliases, families, withheld)
 
 
-_ELEMENT_ORDER = ("C", "H", "N", "O", "F", "Cl", "Br", "I", "S", "P", "Si", "B")
-
-
 def _release_elements(smiles: Sequence[str]) -> list[str]:
     """The elements the computed compounds are built from, C, H, N and O first."""
     from rdkit import Chem, RDLogger
 
     RDLogger.DisableLog("rdApp.*")
     found: set[str] = set()
-    for text in smiles:
-        mol = Chem.MolFromSmiles(text)
+    for mol in map(Chem.MolFromSmiles, smiles):
         if mol is not None:
-            found |= {atom.GetSymbol() for atom in mol.GetAtoms()}
-            if any(atom.GetTotalNumHs() for atom in mol.GetAtoms()):
-                found.add("H")
-    return sorted(found, key=lambda e: (_ELEMENT_ORDER.index(e) if e in _ELEMENT_ORDER else 99, e))
+            found |= elements_of(mol)
+    return in_element_order(found)
 
 
 # --- Contaminant families. Nobody knows the names of thousands of contaminants, so a user can ask for a family by a plain

@@ -374,10 +374,13 @@ def detect_length_unit(atoms: Sequence[Atom]) -> str:
     return "bohr" if shortest > 2.2 else "angstrom"
 
 
+def _xyz_body(atoms: Sequence[Atom]) -> str:
+    return "".join(f"{a.element:<3}{a.x:14.6f}{a.y:14.6f}{a.z:14.6f}\n" for a in atoms)
+
+
 def write_xyz(atoms: Sequence[Atom], path: str | Path, comment: str = "") -> Path:
     out = Path(path)
-    body = "".join(f"{a.element:<3}{a.x:14.6f}{a.y:14.6f}{a.z:14.6f}\n" for a in atoms)
-    out.write_text(f"{len(atoms)}\n{comment}\n{body}")
+    out.write_text(f"{len(atoms)}\n{comment}\n{_xyz_body(atoms)}")
     return out
 
 
@@ -520,10 +523,9 @@ def orca_opt_input(atoms: Sequence[Atom], *, maxcore_mb: int = 1500) -> str:
     ``%maxcore`` is PER PROCESS. With 4 processes ``1500`` is ~6 GB, not 1.5 --
     a misreading that costs the machine, not the calculation.
     """
-    body = "".join(f"{a.element:<3}{a.x:14.6f}{a.y:14.6f}{a.z:14.6f}\n" for a in atoms)
     return (
         f"! OPT {DFT_FUNCTIONAL} {DFT_BASIS_OPT} TightSCF\n"
-        f"%maxcore {maxcore_mb}\n* xyz 0 1\n{body}*\n"
+        f"%maxcore {maxcore_mb}\n* xyz 0 1\n{_xyz_body(atoms)}*\n"
     )
 
 
@@ -534,8 +536,7 @@ def orca_cosmors_input(atoms: Sequence[Atom], *, solvent: str = "Water", maxcore
     it writes is what openCOSMO-RS consumes, and that surface does not depend on
     which solvent was named. One call per molecule is enough.
     """
-    body = "".join(f"{a.element:<3}{a.x:14.6f}{a.y:14.6f}{a.z:14.6f}\n" for a in atoms)
-    return f"! COSMORS({solvent})\n%maxcore {maxcore_mb}\n* xyz 0 1\n{body}*\n"
+    return f"! COSMORS({solvent})\n%maxcore {maxcore_mb}\n* xyz 0 1\n{_xyz_body(atoms)}*\n"
 
 
 def parse_orca_final_energy(output: str) -> float:
