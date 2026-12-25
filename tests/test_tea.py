@@ -2621,6 +2621,14 @@ def test_boundary_override_reaches_the_flowsheet_check(message, requested, field
     assert delta["requested_value"] == pytest.approx(requested)
 
 
+@pytest.mark.parametrize("aliases", [
+    tea._SENSITIVITY_AXIS_ALIASES, tea._LEVEL_SELECTOR_ALIASES, tea._RECORD_FORM_ALIASES, tea._ENERGY_CASE_ALIASES,
+])
+def test_no_spelling_names_two_things(aliases):
+    spellings = [*aliases] + [other for others in aliases.values() for other in others]
+    assert len({tea.normalize_tea_vocabulary(spelling) for spelling in spellings}) == len(spellings)
+
+
 def test_with_several_bad_coefficients_the_first_one_checked_is_the_one_reported():
     checked_in_this_order = [
         ("irr", 10), ("income_tax", 21), ("operating_days", 0), ("labor_burden", -1), ("finance_interest", 8),

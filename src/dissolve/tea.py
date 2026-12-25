@@ -18,12 +18,10 @@ import sys
 import textwrap
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
 
 from . import tea_polymer_parameters, tea_sweep_store, tea_worker
 from . import thermodynamics as thermo
@@ -41,239 +39,73 @@ def route_evidence_signature(route: Any) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
-@dataclass(frozen=True)
-class TeaSensitivityAxisContract:
-    """One admitted sensitivity axis and its model-facing aliases."""
+# The names the stored-record lookup and the energy case go by, each with the other spellings it is recognised by.
+_SENSITIVITY_AXIS_ALIASES = {
+    "solvent_price": ("price", "solvent_cost"),
+    "plant_scale": ("scale", "capacity", "processing_capacity", "plant capacity", "plant size"),
+    "solvent_loss": ("loss", "solvent_makeup"),
+    "dissolution_temperature": ("dissolution_temp", "dissolution"),
+    "precipitation_temperature": ("precipitation_temp", "precipitation"),
+    "feedstock_distance": ("distance", "transport_distance"),
+    "feed_composition": ("feed", "target_fraction", "target plastic fraction"),
+}
+_LEVEL_SELECTOR_ALIASES = {
+    "low_high": ("lows and highs", "low and high", "low high pair", "extremes"),
+}
+_RECORD_FORM_ALIASES = {
+    "per_record": ("individual records", "recordwise"),
+    "grouped_comparison": ("aggregate", "comparison", "aggregate comparison", "grouped"),
+}
+_ENERGY_CASE_ALIASES = {
+    "C1": ("case 1", "CHP", "onsite CHP", "on site boiler and turbogenerator", "combined heat and power"),
+    "C2": ("case 2", "grid electricity", "grid power", "grid only"),
+    "C3": ("case 3", "hybrid", "grid plus onsite boiler"),
+}
+# The word in a stored record's label that says which axis the record varies, and the levels a selector asks for.
+_SENSITIVITY_LABEL_TOKEN_BY_AXIS = {
+    "solvent_price": "price",
+    "plant_scale": "scale",
+    "solvent_loss": "loss",
+    "dissolution_temperature": "dissolution",
+    "precipitation_temperature": "precipitation",
+    "feedstock_distance": "distance",
+    "feed_composition": "feed",
+}
+_LEVELS_BY_SELECTOR = {"low_high": ("low", "high")}
+TeaSensitivityAxis = Literal[*_SENSITIVITY_AXIS_ALIASES]
+TeaSensitivityLevelSelector = Literal[*_LEVEL_SELECTOR_ALIASES]
+TeaRecordForm = Literal[*_RECORD_FORM_ALIASES]
 
-    name: str
-    aliases: tuple[str, ...]
-    cache_label_token: str
-
-
-@dataclass(frozen=True)
-class TeaSensitivityLevelSelectorContract:
-    """One bounded selection over sensitivity-record levels."""
-
-    name: str
-    aliases: tuple[str, ...]
-    levels: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class TeaRecordFormContract:
-    """One output cardinality form for admitted records."""
-
-    name: str
-    aliases: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class TeaRecordSelectorContract:
-    """One typed identity or record-coordinate selector."""
-
-    name: str
-    aliases: tuple[str, ...]
-    tool_argument: str
-
-
-@dataclass(frozen=True)
-class TeaEnergyCaseContract:
-    """One admitted energy case and its bounded model-facing aliases."""
-
-    name: str
-    aliases: tuple[str, ...]
-
-
-TEA_SENSITIVITY_AXIS_REGISTRY = (
-    TeaSensitivityAxisContract(
-        "solvent_price",
-        ("price", "solvent_cost"),
-        "price",
-    ),
-    TeaSensitivityAxisContract(
-        "plant_scale",
-        (
-            "scale", "capacity", "processing_capacity",
-            "plant capacity", "plant size",
-        ),
-        "scale",
-    ),
-    TeaSensitivityAxisContract(
-        "solvent_loss",
-        (
-            "loss", "solvent_makeup",
-        ),
-        "loss",
-    ),
-    TeaSensitivityAxisContract(
-        "dissolution_temperature",
-        (
-            "dissolution_temp", "dissolution",
-        ),
-        "dissolution",
-    ),
-    TeaSensitivityAxisContract(
-        "precipitation_temperature",
-        (
-            "precipitation_temp", "precipitation",
-        ),
-        "precipitation",
-    ),
-    TeaSensitivityAxisContract(
-        "feedstock_distance",
-        (
-            "distance", "transport_distance",
-        ),
-        "distance",
-    ),
-    TeaSensitivityAxisContract(
-        "feed_composition",
-        (
-            "feed", "target_fraction", "target plastic fraction",
-        ),
-        "feed",
-    ),
-)
-
-TEA_SENSITIVITY_LEVEL_SELECTOR_REGISTRY = (
-    TeaSensitivityLevelSelectorContract(
-        "low_high",
-        (
-            "lows and highs", "low and high", "low high pair",
-            "extremes",
-        ),
-        ("low", "high"),
-    ),
-)
-
-TEA_RECORD_FORM_REGISTRY = (
-    TeaRecordFormContract(
-        "per_record",
-        ("individual records", "recordwise"),
-    ),
-    TeaRecordFormContract(
-        "grouped_comparison",
-        (
-            "aggregate", "comparison", "aggregate comparison", "grouped",
-        ),
-    ),
-)
-
-TEA_ENERGY_CASE_REGISTRY = (
-    TeaEnergyCaseContract(
-        "C1",
-        (
-            "case 1",
-            "CHP",
-            "onsite CHP",
-            "on site boiler and turbogenerator",
-            "combined heat and power",
-        ),
-    ),
-    TeaEnergyCaseContract(
-        "C2",
-        (
-            "case 2",
-            "grid electricity",
-            "grid power",
-            "grid only",
-        ),
-    ),
-    TeaEnergyCaseContract(
-        "C3",
-        (
-            "case 3",
-            "hybrid",
-            "grid plus onsite boiler",
-        ),
-    ),
-)
 
 def normalize_tea_vocabulary(value: object) -> str:
     """Normalize case and separators without interpreting request prose."""
-    groups: list[str] = []
-    current: list[str] = []
-    for character in str(value or "").casefold():
-        if character.isalnum():
-            current.append(character)
-        elif current:
-            groups.append("".join(current))
-            current = []
-    if current:
-        groups.append("".join(current))
-    return "_".join(groups)
+    return "_".join(re.findall(r"[^\W_]+", str(value or "").casefold()))
 
 
-def _index(
-    contracts: Iterable[
-        TeaSensitivityAxisContract
-        | TeaSensitivityLevelSelectorContract
-        | TeaRecordFormContract
-        | TeaRecordSelectorContract
-    ],
-) -> MappingProxyType:
-    indexed = {}
-    for contract in contracts:
-        for value in (contract.name, *contract.aliases):
-            normalized = normalize_tea_vocabulary(value)
-            if not normalized or normalized in indexed:
-                raise ValueError(
-                    f"Duplicate TEA vocabulary value: {value!r}",
-                )
-            indexed[normalized] = contract
-    return MappingProxyType(indexed)
+def _name_by_spelling(aliases: Mapping[str, tuple[str, ...]]) -> dict[str, str]:
+    return {
+        normalize_tea_vocabulary(spelling): name
+        for name, others in aliases.items()
+        for spelling in (name, *others)
+    }
 
 
-_SENSITIVITY_LEVEL_SELECTOR_BY_NAME = _index(
-    TEA_SENSITIVITY_LEVEL_SELECTOR_REGISTRY,
-)
-_RECORD_FORM_BY_NAME = _index(TEA_RECORD_FORM_REGISTRY)
-_ENERGY_CASE_BY_NAME = _index(TEA_ENERGY_CASE_REGISTRY)
-
-CANONICAL_TEA_SENSITIVITY_AXES = tuple(
-    item.name for item in TEA_SENSITIVITY_AXIS_REGISTRY
-)
-CANONICAL_TEA_SENSITIVITY_LEVEL_SELECTORS = tuple(
-    item.name for item in TEA_SENSITIVITY_LEVEL_SELECTOR_REGISTRY
-)
-CANONICAL_TEA_RECORD_FORMS = tuple(
-    item.name for item in TEA_RECORD_FORM_REGISTRY
-)
-TEA_SENSITIVITY_CACHE_TOKEN_BY_AXIS = MappingProxyType({
-    item.name: item.cache_label_token
-    for item in TEA_SENSITIVITY_AXIS_REGISTRY
-})
+_AXIS_BY_SPELLING = _name_by_spelling(_SENSITIVITY_AXIS_ALIASES)
+_LEVEL_SELECTOR_BY_SPELLING = _name_by_spelling(_LEVEL_SELECTOR_ALIASES)
+_RECORD_FORM_BY_SPELLING = _name_by_spelling(_RECORD_FORM_ALIASES)
+_ENERGY_CASE_BY_SPELLING = _name_by_spelling(_ENERGY_CASE_ALIASES)
 
 
-def _canonical(value: object, indexed: MappingProxyType) -> str:
-    contract = indexed.get(normalize_tea_vocabulary(value))
-    return contract.name if contract is not None else str(value or "")
-
-
-def canonical_tea_sensitivity_level_selector(value: object) -> str:
-    return _canonical(value, _SENSITIVITY_LEVEL_SELECTOR_BY_NAME)
-
-
-def canonical_tea_record_form(value: object) -> str:
-    return _canonical(value, _RECORD_FORM_BY_NAME)
-
-
-def canonical_tea_energy_case(value: object) -> str:
-    return _canonical(value, _ENERGY_CASE_BY_NAME)
+def _canonical_name(value: object, name_by_spelling: Mapping[str, str]) -> str:
+    """The name for any of its spellings; other text comes back as it was given, for the caller to refuse."""
+    return name_by_spelling.get(normalize_tea_vocabulary(value), str(value or ""))
 
 
 def _energy_case_token(value: object) -> str:
     """C1, C2 or C3 for the case or any registered alias ("CHP", "grid electricity", "case 3"); other text is returned
     upper-cased for the caller's C1/C2/C3 check to refuse. The sheet, the serve key and evaluate all read it this way,
     so "CHP" is the C1 plant everywhere, not only in the stored-record lookup."""
-    return canonical_tea_energy_case(value).strip().upper()
-
-
-def tea_sensitivity_levels(value: object) -> tuple[str, ...]:
-    contract = _SENSITIVITY_LEVEL_SELECTOR_BY_NAME.get(
-        normalize_tea_vocabulary(value),
-    )
-    return contract.levels if contract is not None else ()
+    return _canonical_name(value, _ENERGY_CASE_BY_SPELLING).strip().upper()
 
 
 _ASSET = Path(str(files("dissolve").joinpath("data/tea_cache.json.gz")))
@@ -540,22 +372,6 @@ _ADMITTED_RECORD_METRIC_ALIASES = {
     "total_energy": "energy",
     "energy_per_kg": "energy",
 }
-_SENSITIVITY_AXIS_ALIASES = {
-    item.name: item.aliases
-    for item in TEA_SENSITIVITY_AXIS_REGISTRY
-}
-_SENSITIVITY_LABEL_TOKEN_BY_AXIS = dict(
-    TEA_SENSITIVITY_CACHE_TOKEN_BY_AXIS,
-)
-TeaSensitivityAxis = Literal.__getitem__(
-    CANONICAL_TEA_SENSITIVITY_AXES,
-)
-TeaSensitivityLevelSelector = Literal.__getitem__(
-    CANONICAL_TEA_SENSITIVITY_LEVEL_SELECTORS,
-)
-TeaRecordForm = Literal.__getitem__(
-    CANONICAL_TEA_RECORD_FORMS,
-)
 
 
 def _finite(value: Any, field: str) -> float:
@@ -4717,10 +4533,6 @@ def _process_details(label: str, result: dict[str, Any]) -> Optional[dict[str, A
     }
 
 
-def _lookup_token(value: Any) -> str:
-    return normalize_tea_vocabulary(value)
-
-
 def _sensitivity_axis_for_record(label: str) -> str | None:
     normalized = f"-{str(label).casefold().replace('_', '-')}-"
     return next((
@@ -4740,11 +4552,6 @@ def _normalize_sensitivity_labels(
         str(record.get("label") or "").casefold(): str(record.get("label") or "")
         for record in _records()
     }
-    alias_to_axis = {
-        _lookup_token(alias): axis
-        for axis, aliases in _SENSITIVITY_AXIS_ALIASES.items()
-        for alias in (axis, *aliases)
-    }
     for supplied in (*tuple(values or ()), *tuple(axes_values or ())):
         text = str(supplied or "").strip()
         if not text:
@@ -4752,12 +4559,12 @@ def _normalize_sensitivity_labels(
         if text.casefold() in available_labels:
             exact_labels.add(available_labels[text.casefold()])
             continue
-        normalized = _lookup_token(text)
-        axis = alias_to_axis.get(normalized)
+        normalized = normalize_tea_vocabulary(text)
+        axis = _AXIS_BY_SPELLING.get(normalized)
         if axis is None:
             axis = next((
                 candidate_axis
-                for alias, candidate_axis in alias_to_axis.items()
+                for alias, candidate_axis in _AXIS_BY_SPELLING.items()
                 if normalized in {
                     f"{alias}_low", f"{alias}_mid", f"{alias}_high",
                 }
@@ -5035,7 +4842,7 @@ def lookup_admitted_process_records(
         _ADMITTED_RECORD_METRIC_ALIASES.get(token, token)
         for value in requested_metrics or list(_ADMITTED_RECORD_METRICS)
         if (
-            token := _lookup_token(value)
+            token := normalize_tea_vocabulary(value)
         )
     ))
     invalid_metrics = sorted(
@@ -5050,7 +4857,7 @@ def lookup_admitted_process_records(
             available_metrics=list(_ADMITTED_RECORD_METRICS),
         )
     requested_cases = list(dict.fromkeys(
-        canonical_tea_energy_case(value)
+        _canonical_name(value, _ENERGY_CASE_BY_SPELLING)
         for value in energy_cases or []
         if str(value or "").strip()
     ))
@@ -5079,36 +4886,24 @@ def lookup_admitted_process_records(
                 )
             ),
         )
-    canonical_level_selector = (
-        canonical_tea_sensitivity_level_selector(
-            sensitivity_level_selector,
-        )
+    level_selector = (
+        _canonical_name(sensitivity_level_selector, _LEVEL_SELECTOR_BY_SPELLING)
         if sensitivity_level_selector is not None else None
     )
-    if (
-        canonical_level_selector is not None
-        and canonical_level_selector
-        not in CANONICAL_TEA_SENSITIVITY_LEVEL_SELECTORS
-    ):
+    if level_selector is not None and level_selector not in _LEVELS_BY_SELECTOR:
         return tool_error(
             tool,
             "Unknown sensitivity level selector.",
             error_code="unknown_sensitivity_level_selector",
-            available_sensitivity_level_selectors=list(
-                CANONICAL_TEA_SENSITIVITY_LEVEL_SELECTORS,
-            ),
+            available_sensitivity_level_selectors=list(_LEVELS_BY_SELECTOR),
         )
-    canonical_record_form = canonical_tea_record_form(
-        record_form,
-    )
-    if canonical_record_form not in CANONICAL_TEA_RECORD_FORMS:
+    canonical_record_form = _canonical_name(record_form, _RECORD_FORM_BY_SPELLING)
+    if canonical_record_form not in _RECORD_FORM_ALIASES:
         return tool_error(
             tool,
             "Unknown admitted-record output form.",
             error_code="unknown_admitted_record_form",
-            available_record_forms=list(
-                CANONICAL_TEA_RECORD_FORMS,
-            ),
+            available_record_forms=list(_RECORD_FORM_ALIASES),
         )
 
     pair_records = [
@@ -5151,9 +4946,7 @@ def lookup_admitted_process_records(
                 f"-route-{case.casefold()}" for case in cases
             ))
         ]
-    selected_levels = tea_sensitivity_levels(
-        canonical_level_selector,
-    )
+    selected_levels = _LEVELS_BY_SELECTOR.get(level_selector, ())
     if sensitivity_requested and selected_levels:
         by_axis: dict[str, list[dict[str, Any]]] = {}
         ungrouped: list[dict[str, Any]] = []
@@ -5166,7 +4959,7 @@ def lookup_admitted_process_records(
             else:
                 by_axis.setdefault(axis, []).append(record)
         selected = list(ungrouped)
-        for axis in CANONICAL_TEA_SENSITIVITY_AXES:
+        for axis in _SENSITIVITY_AXIS_ALIASES:
             records = by_axis.get(axis, [])
             endpoint_records = [
                 record for record in records
@@ -5308,10 +5101,10 @@ def lookup_admitted_process_records(
         requested_energy_cases=requested_cases or list(_ENERGY_CASES),
         selected_sensitivity_labels=[
             axis
-            for axis in CANONICAL_TEA_SENSITIVITY_AXES
+            for axis in _SENSITIVITY_AXIS_ALIASES
             if axis in axes
         ],
-        sensitivity_level_selector=canonical_level_selector,
+        sensitivity_level_selector=level_selector,
         record_form=canonical_record_form,
         record_count=len(normalized_records),
         baseline_record_id=(
@@ -5365,7 +5158,7 @@ _SCREEN_TO_ECONOMICS_ORDERS = (
     "thermo_then_economics",
     "safety_then_economics",
 )
-ScreenToEconomicsOrder = Literal.__getitem__(_SCREEN_TO_ECONOMICS_ORDERS)
+ScreenToEconomicsOrder = Literal[*_SCREEN_TO_ECONOMICS_ORDERS]
 _EVALUATE_PROCESS_MODE_SCALARS = frozenset({
     "parameter",
     "values",
