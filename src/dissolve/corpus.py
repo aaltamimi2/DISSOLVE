@@ -9,9 +9,9 @@ still records the abstention floor below, which the search applies only with DIS
 A release is a directory holding index.json.gz and manifest.json. The package ships one release
 (89 papers, 4,432 chunks) in data/corpus. The working release is DISSOLVE_CORPUS_DIR
 (default ~/.dissolve/corpus); it starts as a copy of the shipped one, ``add`` grows it, and the
-agent's ingest tool runs the same code. ``build`` starts a release from your papers alone.
-``verify`` compares a release with a reference chunk by chunk (paper, offsets, text hash), so
-anyone holding the same PDFs can confirm they reproduced it.
+agent's ingest tool runs the same code. ``build`` starts a release from your papers alone, in a
+directory that holds none yet. ``verify`` compares a release with a reference chunk by chunk
+(paper, offsets, text hash), so anyone holding the same PDFs can confirm they reproduced it.
 
     python -m dissolve.corpus add PAPER.pdf ...          [--corpus DIR]
     python -m dissolve.corpus build PAPER.pdf ...        [--corpus DIR]
@@ -220,13 +220,17 @@ def add(sources: Sequence[Path], corpus: Path | None = None) -> dict[str, Any]:
 
 
 def build(sources: Sequence[Path], corpus: Path) -> dict[str, Any]:
-    """Write a new release holding only ``sources``, one paper per embedding batch."""
+    """Write a new release holding only ``sources``, one paper per embedding batch. A directory with a release in it is
+    refused: it may be the working release, with the papers that ``add`` and the ingest tool have grown it by."""
+    directory = Path(corpus)
+    if (directory / RELEASE_MANIFEST).exists():
+        raise ValueError(f"{directory} already holds a release; use add to grow it, or --corpus to build elsewhere")
     index: dict[str, Any] | None = None
     for sha, canonical in _papers(sources, set()):
         index = build_index([(sha, canonical)], BASE_KB, previous=index)
     if index is None:
         raise ValueError("no document was indexed")
-    return write_release(Path(corpus), index)
+    return write_release(directory, index)
 
 
 def write_release(directory: Path, index: Mapping[str, Any]) -> dict[str, Any]:
@@ -342,6 +346,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if bool(args.paths) != (args.command in ("add", "build", "verify")):
         parser.error("prefetch and papers take no paths; add, build and verify need at least one")
+    if args.command == "verify" and len(args.paths) > 1:
+        parser.error("verify compares with one reference directory")
     corpus = args.corpus or research._corpus_dir()
     if args.command == "papers":
         from . import corpus_papers

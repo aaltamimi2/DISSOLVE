@@ -957,6 +957,25 @@ def test_add_seeds_the_working_release_and_skips_papers_it_holds(tmp_path, monke
     assert len(_release_shas(shipped)) == 1, "the shipped release is never written"
 
 
+def test_build_never_replaces_a_release(tmp_path, monkeypatch, embeds, pdfs):
+    working = tmp_path / "working"
+    monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(working))
+    assert corpus.main(["build", str(pdfs[0])]) == 0  # without --corpus: the working release, if there is none yet
+    corpus.add([pdfs[1]], working)
+    held = {path.name: path.read_bytes() for path in working.iterdir()}
+    embeds.clear()
+    for arguments in ([str(pdfs[2])], [str(pdfs[2]), "--corpus", str(working)]):
+        with pytest.raises(ValueError, match="already holds a release"):
+            corpus.main(["build", *arguments])
+    assert {path.name: path.read_bytes() for path in working.iterdir()} == held and embeds == []
+
+
+def test_verify_takes_one_reference(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        corpus.main(["verify", str(tmp_path / "one"), str(tmp_path / "two")])
+    assert "one reference directory" in capsys.readouterr().err
+
+
 def test_verify_compares_releases_chunk_by_chunk(tmp_path, embeds, pdfs):
     corpus.build(pdfs[:2], tmp_path / "ours")
     corpus.build(pdfs[:2], tmp_path / "theirs")
