@@ -25,7 +25,7 @@ import gzip
 import hashlib
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -541,6 +541,68 @@ def _outside_reason(row: dict[str, Any], mol: Any, held: frozenset[str] = frozen
     return "not computed yet"
 
 
+_ENTRY_FLAGS = ("inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures")
+
+
+def _marked(cell: Any) -> bool:
+    """Whether a yes/no cell of the workbook says yes."""
+    return cell not in (None, 0, "0")
+
+
+def _workbook_entries(workbook: Path) -> Iterator[tuple[dict[str, Any], str, Any]]:
+    """Each PlastChem entry of the workbook: its row by column name, its PlastChem ID, and its molecule (None for a salt,
+    a mixture, or no structure RDKit reads)."""
+    import openpyxl
+    from rdkit import Chem
+
+    sheet = openpyxl.load_workbook(workbook, read_only=True)["Full database"].iter_rows(values_only=True)
+    next(sheet)  # section headers
+    columns = next(sheet)
+    for values in sheet:
+        if not values or values[0] is None:
+            continue
+        row = {name: value for name, value in zip(columns, values) if name}
+        row.update({name: _marked(row.get(name)) for name in _ENTRY_FLAGS})
+        row["smiles"] = row.get("isomeric_smiles") or row.get("canonical_smiles") or ""
+        mol = Chem.MolFromSmiles(row["smiles"]) if row["smiles"] and "." not in row["smiles"] else None
+        entry_id = row.get("plastchem_ID")
+        entry_id = str(int(entry_id)) if isinstance(entry_id, (int, float)) else str(entry_id or "").split(".")[0]
+        yield row, entry_id, mol
+
+
+def _is_member(spec: dict[str, Any], row: dict[str, Any], structure: Any, patterns: dict[str, Any]) -> bool:
+    """Whether an entry belongs to a family. A rule on the structure fails when there is none to look at."""
+    def matches(names: Sequence[str]) -> list[bool]:
+        return [structure.HasSubstructMatch(patterns[name]) for name in names]
+
+    if "group" in spec and not _marked(row.get(spec["group"])):
+        if structure is None or not any(matches(spec.get("or_any", ()))):
+            return False
+    if not spec.keys() & {"any", "all", "none", "min_carbons", "elements"}:
+        return True
+    if structure is None:
+        return False
+    symbols = [atom.GetSymbol() for atom in structure.GetAtoms()]
+    return (("any" not in spec or any(matches(spec["any"])))
+            and all(matches(spec.get("all", ())))
+            and not any(matches(spec.get("none", ())))
+            and symbols.count("C") >= spec.get("min_carbons", 0)
+            and set(spec.get("elements", ())) <= set(symbols))
+
+
+def _check_names(spec: dict[str, Any], members: set[int], aliases: dict[str, int], taken: dict[str, str]) -> None:
+    """Refuse a family name that a contaminant or another family (`taken`, added to here) already has, and an example
+    that is not one of its members."""
+    for alias in map(_key, (spec["name"], spec["term"], *spec["aliases"])):
+        if alias in aliases:
+            raise ValueError(f"family alias {alias!r} of {spec['name']} names a contaminant")
+        if taken.setdefault(alias, spec["name"]) != spec["name"]:
+            raise ValueError(f"family alias {alias!r} names both {taken[alias]} and {spec['name']}")
+    for example in spec["examples"]:
+        if aliases.get(_key(example)) not in members:
+            raise ValueError(f"{spec['name']} example {example!r} does not resolve to a family member")
+
+
 def build_families(workbook: str | Path, out: str | Path | None = None, *, asset: str | Path | None = None,
                    specs: Sequence[dict[str, Any]] = _FAMILY_SPECS) -> dict:
     """Write data/plastchem_families.json from the PlastChem workbook: each family's members by InChIKey (the screens
@@ -548,80 +610,43 @@ def build_families(workbook: str | Path, out: str | Path | None = None, *, asset
     through the row that serves it: its own InChIKey, or a row whose plastchem_id lists it (a salt served through its
     neutral parent, A-13), whose structure the patterns are then matched on. Refuses an alias that names a contaminant
     or another family, and an example that does not resolve to one of the family's members."""
-    import openpyxl
     from rdkit import Chem, RDLogger
 
     RDLogger.DisableLog("rdApp.*")
     workbook, target = Path(workbook), Path(out or _PLASTCHEM_FAMILIES)
-    con = duckdb.connect(str(asset or _PLASTCHEM_ASSET), read_only=True)
-    released = {key for (key,) in con.execute("SELECT inchikey FROM contaminants").fetchall()}
-    held = frozenset((dict(con.execute("SELECT key, value FROM metadata").fetchall()).get("elements") or "C,H,N,O").split(","))
-    aliases = {alias: cid for alias, cid in con.execute("SELECT alias, id FROM aliases").fetchall()}
-    ids = {key: cid for cid, key in con.execute("SELECT id, inchikey FROM contaminants").fetchall()}
-    by_id, smiles_of = {}, {}
-    for key, pid, smiles in con.execute("SELECT inchikey, plastchem_id, smiles FROM contaminants").fetchall():
-        smiles_of[key] = smiles
+    with duckdb.connect(str(asset or _PLASTCHEM_ASSET), read_only=True) as con:
+        released = con.execute("SELECT id, inchikey, plastchem_id, smiles FROM contaminants").fetchall()
+        aliases = dict(con.execute("SELECT alias, id FROM aliases").fetchall())
+        meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
+    held = frozenset((meta.get("elements") or "C,H,N,O").split(","))
+    ids = {key: cid for cid, key, _, _ in released}
+    smiles_of = {key: smiles for _, key, _, smiles in released}
+    by_id: dict[str, str] = {}
+    for _, key, pid, _ in released:
         for entry_id in _ids(pid):
             by_id.setdefault(entry_id, key)
     patterns = {name: Chem.MolFromSmarts(smarts) for name, smarts in _SMARTS.items()}
-    sheet = openpyxl.load_workbook(workbook, read_only=True)["Full database"].iter_rows(values_only=True)
-    next(sheet)  # section headers
-    columns = [name for name in next(sheet)]
     entries = []
-    for values in sheet:
-        if not values or values[0] is None:
-            continue
-        row = {name: value for name, value in zip(columns, values) if name}
-        row = {**row, **{name: row.get(name) not in (None, 0, "0") for name in
-                         ("inorganic_compounds", "organometallics", "UVCBs", "polymers", "mixtures")}}
-        row["smiles"] = row.get("isomeric_smiles") or row.get("canonical_smiles") or ""
-        mol = Chem.MolFromSmiles(row["smiles"]) if row["smiles"] and "." not in row["smiles"] else None
-        entry_id = row.get("plastchem_ID")
-        entry_id = str(int(entry_id)) if isinstance(entry_id, (int, float)) else str(entry_id or "").split(".")[0]
-        own = row.get("inchikey") in released
-        served = row.get("inchikey") if own else by_id.get(entry_id)
+    for row, entry_id, mol in _workbook_entries(workbook):
+        own = row.get("inchikey")
+        served = own if own in ids else by_id.get(entry_id)
         # an entry served through another row (a salt through its parent) is matched on the structure served
-        structure = mol if own or not served or not smiles_of.get(served) else Chem.MolFromSmiles(smiles_of[served])
+        structure = mol if served in (None, own) or not smiles_of[served] else Chem.MolFromSmiles(smiles_of[served])
         entries.append((row, mol, served, structure))
-    folded = {}
+    taken: dict[str, str] = {}
     families = []
     for spec in specs:
         members, outside = set(), {}
         for row, mol, served, structure in entries:
-            if "group" in spec and row.get(spec["group"]) in (None, 0, "0") and not (structure is not None and any(
-                    structure.HasSubstructMatch(patterns[name]) for name in spec.get("or_any", ()))):
-                continue
-            if any(key in spec for key in ("any", "all", "none")) and structure is None:
-                continue
-            matches = lambda names: [structure.HasSubstructMatch(patterns[name]) for name in names]
-            if "any" in spec and not any(matches(spec["any"])):
-                continue
-            if "all" in spec and not all(matches(spec["all"])):
-                continue
-            if "none" in spec and any(matches(spec["none"])):
-                continue
-            if "min_carbons" in spec and (structure is None or sum(atom.GetSymbol() == "C" for atom in structure.GetAtoms())
-                                          < spec["min_carbons"]):
-                continue
-            if "elements" in spec and (structure is None or not set(spec["elements"]) <= {
-                    atom.GetSymbol() for atom in structure.GetAtoms()}):
+            if not _is_member(spec, row, structure, patterns):
                 continue
             if served:
                 members.add(served)
             else:
-                key = row.get("inchikey")
                 name = str(row.get("pubchem_name") or row.get("cas") or row.get("plastchem_ID"))
-                outside.setdefault(name, {"name": name, "inchikey": key or None, "reason": _outside_reason(row, mol, held)})
-        names = [spec["name"], spec["term"], *spec["aliases"]]
-        for alias in map(_key, names):
-            if alias in aliases:
-                raise ValueError(f"family alias {alias!r} of {spec['name']} names a contaminant")
-            if folded.setdefault(alias, spec["name"]) != spec["name"]:
-                raise ValueError(f"family alias {alias!r} names both {folded[alias]} and {spec['name']}")
-        member_ids = {ids[key] for key in members}
-        for example in spec["examples"]:
-            if aliases.get(_key(example)) not in member_ids:
-                raise ValueError(f"{spec['name']} example {example!r} does not resolve to a family member")
+                outside.setdefault(name, {"name": name, "inchikey": row.get("inchikey") or None,
+                                          "reason": _outside_reason(row, mol, held)})
+        _check_names(spec, {ids[key] for key in members}, aliases, taken)
         families.append({
             "name": spec["name"], "term": spec["term"], "aliases": list(spec["aliases"]),
             "description": spec["description"], "basis": _family_basis(spec), "examples": list(spec["examples"]),
@@ -629,8 +654,7 @@ def build_families(workbook: str | Path, out: str | Path | None = None, *, asset
         })
     payload = {
         "source": {"workbook": workbook.name, "sha256": hashlib.sha256(workbook.read_bytes()).hexdigest()},
-        "checked_against_manifest_sha256": dict(con.execute("SELECT key, value FROM metadata").fetchall()).get(
-            "manifest_sha256"),
+        "checked_against_manifest_sha256": meta.get("manifest_sha256"),
         "families": families,
     }
     target.write_text(json.dumps(payload, indent=1, ensure_ascii=False) + "\n")
