@@ -10,7 +10,7 @@ import re
 from collections import Counter
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import tea
 from . import thermodynamics as thermo
@@ -236,6 +236,17 @@ def project_campaign_basis_v1(run_definition: Mapping[str, Any]) -> dict[str, An
     }
 
 
+def _rerun_quote(n_pairs: int | None, seconds_per_pair: float | None) -> dict[str, Any]:
+    """How long running every pair of a campaign again would take; empty when its run times are not on record."""
+    if n_pairs is None or seconds_per_pair is None:
+        return {}
+    return {"live_rerun_quote": {
+        "n_pairs": n_pairs,
+        "seconds_per_pair": seconds_per_pair,
+        "estimated_wall_seconds": float(n_pairs) * float(seconds_per_pair),
+    }}
+
+
 def held_field_mismatches(
     basis: Mapping[str, Any],
     requested: Mapping[str, Any] | None,
@@ -266,13 +277,7 @@ def held_field_mismatches(
     }
     if mismatches:
         payload["error_code"] = "campaign_basis_mismatch"
-        n_pairs = campaign_basis.get("n_pairs")
-        if seconds_per_pair is not None and n_pairs is not None:
-            payload["live_rerun_quote"] = {
-                "n_pairs": n_pairs,
-                "seconds_per_pair": seconds_per_pair,
-                "estimated_wall_seconds": float(n_pairs) * float(seconds_per_pair),
-            }
+        payload.update(_rerun_quote(campaign_basis.get("n_pairs"), seconds_per_pair))
     return payload
 
 
@@ -683,26 +688,22 @@ def publicize_requested_fields(requested: Mapping[str, Any] | None) -> dict[str,
 def _derived_temperature_mismatch(
     run_definition: Mapping[str, Any], requested_t: Any,
 ) -> dict[str, Any] | None:
-    try:
-        want = round(float(requested_t), 10)
-    except (TypeError, ValueError):
-        return {
-            "field": "dissolution_temperature_c",
-            "campaign_value": "setpoint_rule",
-            "requested_value": requested_t,
-            "delta": {"campaign": "setpoint_rule", "requested": requested_t},
-        }
+    """A requested temperature that none of the campaign's rows was run at. The rows' temperatures follow a rule, so it
+    has no single campaign value."""
+    if requested_t is None:
+        return None
     produced: set[float] = set()
     for pair in run_definition.get("pair_definitions") or []:
         config = dict(pair.get("config_sent") or {})
-        if "dissolution_temperature_c" not in config:
-            continue
         try:
-            produced.add(round(float(config["dissolution_temperature_c"]), 10))
+            produced.add(round(float(config.get("dissolution_temperature_c")), 10))
         except (TypeError, ValueError):
             continue
-    if want in produced:
-        return None
+    try:
+        if round(float(requested_t), 10) in produced:
+            return None
+    except (TypeError, ValueError):
+        pass
     return {
         "field": "dissolution_temperature_c",
         "campaign_value": "setpoint_rule",
@@ -730,92 +731,51 @@ def _solvent_matcher(requested: str | None) -> Callable[[str], bool] | None:
     return functools.cache(lambda public_identity: bool(wanted & _solvent_identities(public_identity)))
 
 
-def _row_without_engine_envelope(row: Mapping[str, Any]) -> dict[str, Any]:
-    copied = dict(row)
-    copied.pop("engine_envelope", None)
-    return copied
+def _row_filter(polymers: Sequence[str] | None, solvent: str | None) -> Callable[[Any, Any], bool] | None:
+    """A test of a row's polymer and solvent against the ones asked for, or None when neither was asked for."""
+    wanted_polymers = {_key(item) for item in (polymers or []) if item}
+    same_solvent = _solvent_matcher(solvent)
+    if not wanted_polymers and same_solvent is None:
+        return None
+    return lambda row_polymer, row_solvent: (
+        (not wanted_polymers or _key(row_polymer) in wanted_polymers)
+        and (same_solvent is None or same_solvent(str(row_solvent or "")))
+    )
 
 
-def consume_process_rows(
+def _campaign_rows(path: Path, canonical: str) -> Iterator[dict[str, Any]]:
+    """Every process row of a campaign; refuses at the first row that names another campaign."""
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            fingerprint = str(row.get("campaign_fingerprint") or "").strip().casefold()
+            if fingerprint != canonical:
+                raise CampaignConsumeError(
+                    "process_rows.jsonl campaign_fingerprint disagrees",
+                    error_code="campaign_fingerprint_mismatch",
+                    supplied=canonical,
+                    computed=fingerprint or None,
+                    pair_id=row.get("pair_id"),
+                )
+            yield row
+
+
+def load_filtered_rows(
     path: Path,
     canonical: str,
     *,
     polymers: list[str] | None = None,
     solvent: str | None = None,
-) -> tuple[int, int | None, list[dict[str, Any]]]:
-    wanted_polymers = {_key(item) for item in (polymers or []) if item}
-    same_solvent = _solvent_matcher(solvent)
-    filter_active = bool(wanted_polymers or same_solvent)
-    n_rows = 0
-    matched = 0
-    dumped: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            text = line.strip()
-            if not text:
-                continue
-            row = json.loads(text)
-            n_rows += 1
-            row_fp = str(row.get("campaign_fingerprint") or "").strip().casefold()
-            if row_fp != canonical:
-                raise CampaignConsumeError(
-                    "process_rows.jsonl campaign_fingerprint disagrees",
-                    error_code="campaign_fingerprint_mismatch",
-                    supplied=canonical,
-                    computed=row_fp or None,
-                    pair_id=row.get("pair_id"),
-                )
-            polymer = str(row.get("polymer") or "").strip()
-            if wanted_polymers and _key(polymer) not in wanted_polymers:
-                continue
-            public_solvent = str(row.get("solvent_public_identity") or "")
-            if same_solvent and not same_solvent(public_solvent):
-                continue
-            dumped.append(_row_without_engine_envelope(row))
-            if filter_active:
-                matched += 1
-    return n_rows, (matched if filter_active else None), dumped
+) -> list[dict[str, Any]]:
+    keep = _row_filter(polymers, solvent)
+    return [row for row in _campaign_rows(path, canonical)
+            if keep is None or keep(row.get("polymer"), row.get("solvent_public_identity"))]
 
 
 def _key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
-
-
-def _held_mismatch_payload(
-    projected: Mapping[str, Any],
-    public_requested: Mapping[str, Any],
-    *,
-    run_definition: Mapping[str, Any],
-    seconds_per_pair: float | None,
-) -> dict[str, Any] | None:
-    mismatch = held_field_mismatches(
-        projected,
-        public_requested,
-        seconds_per_pair=seconds_per_pair,
-    )
-    derived_t = public_requested.get("dissolution_temperature_c")
-    if derived_t is not None:
-        derived = _derived_temperature_mismatch(run_definition, derived_t)
-        if derived is not None:
-            mismatch.setdefault("mismatches", []).append(derived)
-            mismatch["n_held_mismatches"] = len(mismatch["mismatches"])
-            mismatch["error_code"] = "campaign_basis_mismatch"
-            if (
-                seconds_per_pair is not None
-                and "live_rerun_quote" not in mismatch
-            ):
-                n_pairs = projected.get("campaign_basis", {}).get("n_pairs")
-                if n_pairs is not None:
-                    mismatch["live_rerun_quote"] = {
-                        "n_pairs": n_pairs,
-                        "seconds_per_pair": seconds_per_pair,
-                        "estimated_wall_seconds": (
-                            float(n_pairs) * float(seconds_per_pair)
-                        ),
-                    }
-    if mismatch.get("error_code") != "campaign_basis_mismatch":
-        return None
-    return mismatch
 
 
 def prepare_registered_campaign(
@@ -840,22 +800,19 @@ def prepare_registered_campaign(
         allow_partial=allow_partial,
     )
     public_requested = publicize_requested_fields(requested)
-    mismatch = _held_mismatch_payload(
-        bound["projected"],
-        public_requested,
-        run_definition=bound["run_definition"],
-        seconds_per_pair=bound["seconds_per_pair"],
+    mismatches = held_field_mismatches(bound["projected"], public_requested)["mismatches"]
+    derived = _derived_temperature_mismatch(
+        bound["run_definition"], public_requested.get("dissolution_temperature_c"),
     )
-    if mismatch is not None:
+    if derived is not None:
+        mismatches.append(derived)
+    if mismatches:
         raise CampaignConsumeError(
             "requested held fields disagree with the campaign basis",
             error_code="campaign_basis_mismatch",
-            mismatches=mismatch["mismatches"],
-            n_held_mismatches=mismatch["n_held_mismatches"],
-            **(
-                {"live_rerun_quote": mismatch["live_rerun_quote"]}
-                if mismatch.get("live_rerun_quote") else {}
-            ),
+            mismatches=mismatches,
+            n_held_mismatches=len(mismatches),
+            **_rerun_quote(bound["projected"]["campaign_basis"]["n_pairs"], bound["seconds_per_pair"]),
         )
     return bound
 
@@ -875,24 +832,25 @@ def consume_campaign_lookup(
         registry_path=registry_path,
         allow_partial=allow_partial,
     )
-    n_rows, matching, dumped = consume_process_rows(
-        bound["process_rows_path"],
-        bound["canonical"],
-        polymers=polymers,
-        solvent=solvent,
-    )
+    rows = list(_campaign_rows(bound["process_rows_path"], bound["canonical"]))
+    keep = _row_filter(polymers, solvent)
+    matching = rows if keep is None else [
+        row for row in rows if keep(row.get("polymer"), row.get("solvent_public_identity"))
+    ]
     payload = {
         "source": "campaign",
         "campaign_fingerprint": bound["canonical"],
         "append_log_fingerprint": bound["append_log_fingerprint"],
         "campaign_definition_schema": CAMPAIGN_DEFINITION_SCHEMA_V2,
         **bound["projected"],
-        "n_rows_consumed": n_rows,
-        "comparison_rows": dumped,
+        "n_rows_consumed": len(rows),
+        "comparison_rows": [
+            {field: value for field, value in row.items() if field != "engine_envelope"} for row in matching
+        ],
         "ingested_into_admitted_cache": False,
     }
-    if matching is not None:
-        payload["matching_row_count"] = matching
+    if keep is not None:
+        payload["matching_row_count"] = len(matching)
     return payload
 
 
@@ -1226,69 +1184,6 @@ def project_usable(
             "outcome": point.get("outcome"),
         })
     return usable, excluded, dict(by_type)
-
-
-def load_filtered_rows(
-    path: Path,
-    canonical: str,
-    *,
-    polymers: list[str] | None = None,
-    solvent: str | None = None,
-) -> list[dict[str, Any]]:
-    wanted_polymers = {
-        _key(item) for item in (polymers or []) if item
-    }
-    same_solvent = _solvent_matcher(solvent)
-    rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            text = line.strip()
-            if not text:
-                continue
-            row = json.loads(text)
-            row_fp = str(row.get("campaign_fingerprint") or "").strip().casefold()
-            if row_fp != canonical:
-                raise CampaignConsumeError(
-                    "process_rows.jsonl campaign_fingerprint disagrees",
-                    error_code="campaign_fingerprint_mismatch",
-                    supplied=canonical,
-                    computed=row_fp or None,
-                    pair_id=row.get("pair_id"),
-                )
-            polymer = str(row.get("polymer") or "").strip()
-            if wanted_polymers and _key(polymer) not in wanted_polymers:
-                continue
-            public_solvent = str(row.get("solvent_public_identity") or "")
-            if same_solvent and not same_solvent(public_solvent):
-                continue
-            rows.append(row)
-    return rows
-
-
-def _filter_process_rows(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    polymers: list[str] | None = None,
-    solvent: str | None = None,
-) -> list[Mapping[str, Any]]:
-    wanted_polymers = {
-        _key(item) for item in (polymers or []) if item
-    }
-    same_solvent = _solvent_matcher(solvent)
-    filtered: list[Mapping[str, Any]] = []
-    for row in rows:
-        polymer = str(
-            row.get("polymer") or row.get("target_polymer") or "",
-        ).strip()
-        if wanted_polymers and _key(polymer) not in wanted_polymers:
-            continue
-        public_solvent = str(
-            row.get("solvent_public_identity") or row.get("solvent") or "",
-        )
-        if same_solvent and not same_solvent(public_solvent):
-            continue
-        filtered.append(row)
-    return filtered
 
 
 def _pair_id_for_economics_row(row: Mapping[str, Any], index: int) -> str:
@@ -1632,9 +1527,12 @@ def rank_handle_process_rows(
             n_rows_read=len(converted),
             ingested_into_admitted_cache=False,
         )
-    filtered = _filter_process_rows(
-        converted, polymers=polymers, solvent=solvent,
-    )
+    keep = _row_filter(polymers, solvent)
+    filtered = converted if keep is None else [
+        row for row in converted
+        if keep(row.get("polymer") or row.get("target_polymer"),
+                row.get("solvent_public_identity") or row.get("solvent"))
+    ]
     usable, excluded, by_type = project_usable(
         filtered,
         canonical=canonical,
