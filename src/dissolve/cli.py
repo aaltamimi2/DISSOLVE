@@ -1170,9 +1170,42 @@ submit. abort / q discards this buffer and does not run.[/]
 _BOOL_PROCESS_FIELDS = frozenset({
     "sell_leftover_plastic", "burn_leftover_plastic",
 })
+_TEXT_PROCESS_FIELDS = frozenset({
+    "precipitation_temperature_format", "precipitation_configuration",
+    "target_polymer", "solvent", "depreciation", "steam_power_depreciation",
+})
+# Fields entered as a fraction, with the example their refusal gives.
+_FRACTION_EXAMPLES = {
+    "irr": "0.10 is 10 percent",
+    "income_tax": "0.21 is 21 percent",
+    "finance_interest": "0.08 is 8 percent",
+    "finance_fraction": "0.4 is 40 percent",
+    "startup_FOCfrac": "1 is 100 percent",
+    "startup_VOCfrac": "0.75 is 75 percent",
+    "startup_salesfrac": "0.5 is 50 percent",
+    "WC_over_FCI": "0.05 is 5 percent",
+    "warehouse": "0.04 is 4 percent",
+    "site_development": "0.09 is 9 percent",
+    "additional_piping": "0.045 is 4.5 percent",
+    "proratable_costs": "0.10 is 10 percent",
+    "field_expenses": "0.10 is 10 percent",
+    "construction": "0.20 is 20 percent",
+    "contingency": "0.4 is 40 percent",
+    "other_indirect_costs": "0.10 is 10 percent",
+    "property_insurance": "0.007 is 0.7 percent",
+    "maintenance": "0.03 is 3 percent",
+}
+_BELOW_ONE_FIELDS = frozenset({"irr", "income_tax", "finance_interest"})  # for these 1 itself is refused too
 
 
-def _coerce_process_sheet_value(field: str, raw: str, current: Any) -> Any:
+def _typed_list(text: str) -> list[Any]:
+    """The items of a list typed as JSON, or with commas or semicolons between them."""
+    if text.startswith("["):
+        return json.loads(text)
+    return [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
+
+
+def _coerce_process_sheet_value(field: str, raw: str) -> Any:
     text = str(raw).strip()
     if field in _BOOL_PROCESS_FIELDS:
         token = text.casefold()
@@ -1187,115 +1220,22 @@ def _coerce_process_sheet_value(field: str, raw: str, current: Any) -> Any:
             raise ValueError("energy_case must be C1, C2, or C3")
         return case
     if field == "duration":
-        token = text.strip()
-        if token.startswith("["):
-            parsed = json.loads(token)
-        else:
-            parsed = [
-                part.strip()
-                for part in token.replace(";", ",").split(",")
-                if part.strip()
-            ]
-        if not isinstance(parsed, (list, tuple)) or len(parsed) != 2:
-            raise ValueError(
-                "duration must be two years, for example 2025, 2055"
-            )
-        return (int(parsed[0]), int(parsed[1]))
+        years = _typed_list(text)
+        if len(years) != 2:
+            raise ValueError("duration must be two years, for example 2025, 2055")
+        return (int(years[0]), int(years[1]))
     if field == "construction_schedule":
-        token = text.strip()
-        if token.startswith("["):
-            parsed = json.loads(token)
-        else:
-            parsed = [
-                part.strip()
-                for part in token.replace(";", ",").split(",")
-                if part.strip()
-            ]
-        if not isinstance(parsed, (list, tuple)) or len(parsed) < 1:
-            raise ValueError(
-                "construction_schedule must be investment fractions, "
-                "for example 0.08, 0.60, 0.32"
-            )
-        return tuple(float(item) for item in parsed)
-    if field == "lang_factor":
-        if not text:
-            return None
-        return float(text)
-    if field in {
-        "precipitation_temperature_format", "precipitation_configuration",
-        "target_polymer", "solvent", "depreciation",
-        "steam_power_depreciation",
-    }:
+        fractions = _typed_list(text)
+        if not fractions:
+            raise ValueError("construction_schedule must be investment fractions, for example 0.08, 0.60, 0.32")
+        return tuple(float(item) for item in fractions)
+    if field in _TEXT_PROCESS_FIELDS:
         return text
+    if field == "lang_factor" and not text:
+        return None
     number = float(text)
-    if field == "irr" and number >= 1:
-        raise ValueError("irr is a fraction (0.10 is 10 percent)")
-    if field == "income_tax" and number >= 1:
-        raise ValueError("income_tax is a fraction (0.21 is 21 percent)")
-    if field == "finance_interest" and number >= 1:
-        raise ValueError(
-            "finance_interest is a fraction (0.08 is 8 percent)"
-        )
-    if field == "finance_fraction" and number > 1:
-        raise ValueError(
-            "finance_fraction is a fraction (0.4 is 40 percent)"
-        )
-    if field == "startup_FOCfrac" and number > 1:
-        raise ValueError(
-            "startup_FOCfrac is a fraction (1 is 100 percent)"
-        )
-    if field == "startup_VOCfrac" and number > 1:
-        raise ValueError(
-            "startup_VOCfrac is a fraction (0.75 is 75 percent)"
-        )
-    if field == "startup_salesfrac" and number > 1:
-        raise ValueError(
-            "startup_salesfrac is a fraction (0.5 is 50 percent)"
-        )
-    if field == "WC_over_FCI" and number > 1:
-        raise ValueError(
-            "WC_over_FCI is a fraction (0.05 is 5 percent)"
-        )
-    if field == "warehouse" and number > 1:
-        raise ValueError(
-            "warehouse is a fraction (0.04 is 4 percent)"
-        )
-    if field == "site_development" and number > 1:
-        raise ValueError(
-            "site_development is a fraction (0.09 is 9 percent)"
-        )
-    if field == "additional_piping" and number > 1:
-        raise ValueError(
-            "additional_piping is a fraction (0.045 is 4.5 percent)"
-        )
-    if field == "proratable_costs" and number > 1:
-        raise ValueError(
-            "proratable_costs is a fraction (0.10 is 10 percent)"
-        )
-    if field == "field_expenses" and number > 1:
-        raise ValueError(
-            "field_expenses is a fraction (0.10 is 10 percent)"
-        )
-    if field == "construction" and number > 1:
-        raise ValueError(
-            "construction is a fraction (0.20 is 20 percent)"
-        )
-    if field == "contingency" and number > 1:
-        raise ValueError(
-            "contingency is a fraction (0.4 is 40 percent)"
-        )
-    if field == "other_indirect_costs" and number > 1:
-        raise ValueError(
-            "other_indirect_costs is a fraction (0.10 is 10 percent)"
-        )
-    if field == "property_insurance" and number > 1:
-        raise ValueError(
-            "property_insurance is a fraction (0.007 is 0.7 percent)"
-        )
-    if field == "maintenance" and number > 1:
-        raise ValueError(
-            "maintenance is a fraction (0.03 is 3 percent)"
-        )
+    if field in _FRACTION_EXAMPLES and (number > 1 or (number == 1 and field in _BELOW_ONE_FIELDS)):
+        raise ValueError(f"{field} is a fraction ({_FRACTION_EXAMPLES[field]})")
     return number
 
 
@@ -2114,8 +2054,7 @@ class CliApp:
         energy = str(buffer.get("energy_case") or "C1")
         fields = tea.public_process_field_names(energy_case=energy)
         for field in fields:
-            current = buffer.get(field)
-            default = _format_sheet_value(current)
+            default = _format_sheet_value(buffer.get(field))
             try:
                 raw = str(ask(f"{field}", default=default) or "").strip()
             except (EOFError, KeyboardInterrupt):
@@ -2127,7 +2066,7 @@ class CliApp:
             if raw.casefold() == "run":
                 break
             try:
-                buffer[field] = _coerce_process_sheet_value(field, raw, current)
+                buffer[field] = _coerce_process_sheet_value(field, raw)
             except ValueError as error:
                 self.console.print(f"[red]{error}[/]")
             if field == "energy_case":
@@ -2174,9 +2113,7 @@ class CliApp:
                 self.console.print(f"[yellow]unknown_process_field:[/] {field}")
                 continue
             try:
-                buffer[field] = _coerce_process_sheet_value(
-                    field, raw, buffer.get(field),
-                )
+                buffer[field] = _coerce_process_sheet_value(field, raw)
             except ValueError as error:
                 self.console.print(f"[red]{error}[/]")
 
