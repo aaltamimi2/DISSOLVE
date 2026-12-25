@@ -1228,10 +1228,9 @@ def test_schemas_handle_only_on_consumer_and_omit_injected():
     assert "target_dissolution" in rm["enum"]
     mt = schemas["lookup_hansen_parameters"]["parameters"]["properties"]["material_type"]
     assert set(mt["enum"]) == {"polymer", "solvent"}
-    assert "ingest_literature_graph" not in schemas
     assert "ingest_literature_documents" not in schemas
-    paths = tool_schema_for("ingest_literature_graph")["parameters"]["properties"]["paths"]
-    assert paths["type"] == "array" and _nonnull(paths["items"]) == "string"
+    paths = tool_schema_for("ingest_literature_documents")["parameters"]["properties"]["paths"]
+    assert _nonnull(paths) == "array" and _nonnull(paths["items"]) == "string"
     empty = []
     for spec in tool_schemas():
         props = spec["parameters"]["properties"]
@@ -2344,9 +2343,9 @@ def test_doctor_checks_key_assets_registry_duckdb(tmp_path, monkeypatch):
     assert "duckdb" in names
     by_name = {c["name"]: c for c in report["checks"]}
     assert by_name["Tool registry"]["status"] == "pass"
-    assert by_name["Tool registry"]["detail"] == "35 registered names"
+    assert by_name["Tool registry"]["detail"] == "34 registered names"
     assert by_name["Tool registry"]["registered"] == len(EXPECTED_REGISTRY_NAMES)
-    assert len(EXPECTED_REGISTRY_NAMES) == 35  # find_plastchem_contaminants 2026-10-05, tea_tornado 2026-10-07
+    assert len(EXPECTED_REGISTRY_NAMES) == 34  # find_plastchem_contaminants 2026-10-05, tea_tornado 2026-10-07
     assert "fetch_solvent_safety_by_cid" in EXPECTED_REGISTRY_NAMES
     assert "estimate_thermal_properties" not in EXPECTED_REGISTRY_NAMES
     assert "normalize_feed_composition" not in EXPECTED_REGISTRY_NAMES
@@ -2358,14 +2357,14 @@ def test_doctor_checks_key_assets_registry_duckdb(tmp_path, monkeypatch):
 
 def test_doctor_fails_when_a_declared_tool_is_missing(tmp_path, monkeypatch):
 
-    shortened = tuple(t for t in agent.REGISTRY if t.name != "ingest_literature_graph")
+    shortened = tuple(t for t in agent.REGISTRY if t.name != "ingest_literature_documents")
     monkeypatch.setattr(agent, "REGISTRY", shortened)
     monkeypatch.setattr(agent, "BY_NAME", {t.name: t for t in shortened})
     monkeypatch.delenv("META_MUSE_API_KEY", raising=False)
     report = doctor_report(tmp_path, model_alias="muse-spark")
     check = next(c for c in report["checks"] if c["name"] == "Tool registry")
     assert check["status"] == "fail"
-    assert "missing ingest_literature_graph" in check["detail"]
+    assert "missing ingest_literature_documents" in check["detail"]
     assert "registered names" in check["detail"]
 
 
@@ -6874,14 +6873,13 @@ def test_parse_rejects_on_and_unknown():
     )
 
 
-def test_off_default_six_literature_tools_absent_from_agent_list():
+def test_off_default_five_literature_tools_absent_from_agent_list():
     names = _literature_names()
     assert names == set()
     assert LITERATURE_AGENT_TOOLS.isdisjoint(offered_tool_names())
     assert "ingest_literature_documents" in agent.BY_NAME
-    assert "ingest_literature_graph" in agent.BY_NAME
-    assert len(EXPECTED_REGISTRY_NAMES) == 35
-    assert len(agent.REGISTRY) == 35
+    assert len(EXPECTED_REGISTRY_NAMES) == 34
+    assert len(agent.REGISTRY) == 34
 
 
 def test_corpus_offers_exactly_two_local_tools_and_network_does_not_fire(monkeypatch, tmp_path):
@@ -6955,11 +6953,8 @@ def test_dispatch_ingest_refuses_in_every_mode():
             record["literature_mode"] = stored
         with bind_tool_session(record):
             ingest = dispatch("ingest_literature_documents", paths=["/tmp/nope.pdf"])
-            graph = dispatch("ingest_literature_graph", paths=["/tmp/nope.json"])
         assert ingest["available"] is False
         assert ingest["refusal"] == "literature_tools_not_offered"
-        assert graph["available"] is False
-        assert graph["refusal"] == "literature_tools_not_offered"
 
 
 def test_strict_mode_offers_the_corpus_tools_and_hides_the_verifier_parameters():
@@ -7069,7 +7064,6 @@ def test_emptying_ingest_tools_does_not_put_ingest_on_scholarly(monkeypatch):
     scholarly = {"literature_mode": {"mode": "scholarly"}}
     offered = {item["name"] for item in tools.tool_schemas(scholarly)}
     assert "ingest_literature_documents" not in offered
-    assert "ingest_literature_graph" not in offered
     assert "promote_ingested_paper" not in offered
     assert tools.LITERATURE_MODE_SURFACE["scholarly"] == tools.LITERATURE_SCHOLARLY_TOOLS
 

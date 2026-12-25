@@ -761,15 +761,15 @@ def _result(raw: str) -> dict:
     return payload["result"]
 
 
-def test_a1_exactly_one_removal_by_identity_against_parent_30():
+def test_a1_two_removals_by_identity_against_parent_30():
     now = frozenset(agent.BY_NAME)
-    assert (_PARENT_REGISTRY_NAMES - now) == frozenset({"estimate_thermal_properties"})
+    assert (_PARENT_REGISTRY_NAMES - now) == frozenset({"estimate_thermal_properties", "ingest_literature_graph"})
     assert (now - _PARENT_REGISTRY_NAMES) == frozenset({
         "screen_contaminant_partitioning", "lookup_plastchem_contaminants",
         "optimize_waste_pathway", "tea_tornado", "find_plastchem_contaminants", "calculate"})  # added 2026-09-24, 2026-09-25, 2026-10-03, 2026-10-05, 2026-10-07 and 2026-10-13
-    assert len(now) == 35
+    assert len(now) == 34
     assert now == EXPECTED_REGISTRY_NAMES
-    assert len(agent.REGISTRY) == 35
+    assert len(agent.REGISTRY) == 34
     assert len(tool_schemas()) == 30
     assert "fetch_solvent_safety_by_cid" in now
     assert "estimate_thermal_properties" not in now

@@ -144,7 +144,6 @@ REGISTRY: tuple[Tool, ...] = tuple([
     _t(research.ingest_literature_documents, "research"),
     _t(research.search_literature_corpus, "research"),
     _t(research.inspect_literature_corpus, "research"),
-    _t(research.ingest_literature_graph, "research"),
 ])
 
 BY_NAME: dict[str, Tool] = {t.name: t for t in REGISTRY}
@@ -182,7 +181,6 @@ _OMIT = frozenset({"temperature_step_c", "save_to_corpus", "strict_question", "s
 # spec with an owner decision and a floor re-derive; it does not widen scholarly.
 LITERATURE_INGEST_TOOLS = frozenset({
     "ingest_literature_documents",
-    "ingest_literature_graph",
 })
 LITERATURE_CORPUS_TOOLS = frozenset({
     "search_literature_corpus",

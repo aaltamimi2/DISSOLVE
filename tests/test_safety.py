@@ -703,8 +703,8 @@ def _empty_payload(_url: str) -> dict:
 
 def test_registry_keeps_cid_tool_after_thermal_estimator_retirement():
     names = {tool.name for tool in agent.REGISTRY}
-    assert len(agent.REGISTRY) == 35  # find_plastchem_contaminants 2026-10-05, optimize_waste_pathway 2026-10-03, tea_tornado 2026-10-07
-    assert len(EXPECTED_REGISTRY_NAMES) == 35
+    assert len(agent.REGISTRY) == 34  # find_plastchem_contaminants 2026-10-05, optimize_waste_pathway 2026-10-03, tea_tornado 2026-10-07
+    assert len(EXPECTED_REGISTRY_NAMES) == 34
     assert names == EXPECTED_REGISTRY_NAMES
     assert "fetch_solvent_safety_by_cid" in names
     assert "estimate_thermal_properties" not in names
@@ -961,7 +961,7 @@ def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
     by_name = {c["name"]: c for c in report["checks"]}
     assert by_name["Scientific assets"]["checked"] == 5
     assert by_name["Scientific assets"]["detail"] == "5 checksums verified"
-    assert by_name["Tool registry"]["detail"] == "35 registered names"
+    assert by_name["Tool registry"]["detail"] == "34 registered names"
     snap = by_name["PubChem safety snapshot"]
     assert snap["status"] == "pass"
     assert snap["digest"] == _SNAPSHOT_SHA256

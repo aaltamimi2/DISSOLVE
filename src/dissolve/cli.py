@@ -753,7 +753,6 @@ EXPECTED_REGISTRY_NAMES: frozenset[str] = frozenset((
     "ingest_literature_documents",
     "search_literature_corpus",
     "inspect_literature_corpus",
-    "ingest_literature_graph",
 ))
 
 
