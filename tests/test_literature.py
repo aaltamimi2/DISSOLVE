@@ -16,6 +16,7 @@ import statistics
 import struct
 import threading
 import time
+from array import array
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -46,6 +47,31 @@ FIXTURE_KB = "fixture-lib"
 def _no_reranker_snapshot():
     """Tests never download the reranker; a test that needs it installs one."""
     raise OSError("no reranker snapshot in tests")
+
+
+@pytest.fixture
+def isolated(monkeypatch, tmp_path) -> Path:
+    """Nothing this machine holds is read: no working release, no library, no reranker."""
+    monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
+    monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+    monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
+    monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
+    return tmp_path
+
+
+@pytest.fixture
+def no_encoder(monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise RuntimeError("model forbidden")
+
+    monkeypatch.setattr(research, "_dense_vectors", forbidden)
+
+
+@pytest.fixture
+def ranking_only(isolated, no_encoder, monkeypatch):
+    """The ranking alone: no encoder, no reranker, no library and no query expansion."""
+    monkeypatch.setattr(research, "_research_root", lambda: isolated / "research-home")
+    monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
 
 
 def _unit(first: float) -> list[float]:
@@ -84,9 +110,12 @@ def _index(chunks: list[dict]) -> dict:
     }
 
 
-def _fake_encoder():
+def _fake_encoder(seen=None, model_id=FIXTURE_ENCODER):
+    """An encoder that gives every text the same vector, and adds what it was asked to `seen`."""
     def fake(texts, model_name=None):
-        return FIXTURE_ENCODER, [_unit(1.0) for _ in texts]
+        if seen is not None:
+            seen.extend(texts)
+        return model_id, [_unit(1.0) for _ in texts]
 
     return fake
 
@@ -580,62 +609,44 @@ def test_canonical_build_refuses_a_block_without_its_heading_stamp():
 # --- from test_canonical_ingest.py: C7: canonical documents reach the portable index. Not C3. Not C8.
 
 
+def _canonical(sha: str, blocks: list[tuple[str, dict]]) -> dict:
+    """Blocks joined by blank lines, with offsets into the joined text (as canonical documents are)."""
+    text, rows = "", []
+    for index, (body, extra) in enumerate(blocks):
+        if text:
+            text += "\n\n"
+        rows.append({"block_id": f"b{index}", "char_start": len(text), "char_end": len(text) + len(body), **extra})
+        text += body
+    return {"source_pdf_sha256": sha, "canonical_text": text, "blocks": rows, "tables": []}
+
+
+def _with_a_table(sha: str, blocks: list[tuple[str, dict]], **table) -> dict:
+    """A canonical document file, whose blocks carry their text; block T1 is its one table."""
+    doc = _canonical(sha, [(text, {"text": text, **extra}) for text, extra in blocks])
+    (block,) = [row for row in doc["blocks"] if row["block_id"] == "T1"]
+    record = {"table_id": "T1", "page": 5, "char_start": block["char_start"], "char_end": block["char_end"], **table}
+    return {**doc, "schema": "dissolve.canonical-document.v1", "tables": [record]}
+
+
 def _canon() -> dict:
-    caption = "Table 1 synthetic grid"
-    basis = "1 g for each polymer and 30 g of the corresponding solvent"
-    table = "[TABLE T1 page=4]\n| ZZ9 | keep |\n[/TABLE]"
-    heading = "Methods"
-    parts = [
-        ("H1", "heading", heading, "parser_supplied"),
-        ("B0", "paragraph", basis, "inherited_from_stack"),
-        ("C1", "caption", caption, "inherited_from_stack"),
-        ("T1", "table", table, "inherited_from_stack"),
-        ("B1", "paragraph", "Following prose.", "inherited_from_stack"),
-    ]
-    blocks = []
-    texts = []
-    cursor = 0
-    heading_path = []
-    for block_id, kind, text, origin in parts:
-        if texts:
-            cursor += 2
-        start = cursor
-        end = start + len(text)
-        if kind == "heading":
-            heading_path = [text]
-        blocks.append({
-            "block_id": block_id, "kind": kind, "text": text,
-            "char_start": start, "char_end": end, "page": 5 if kind == "table" else 1,
-            "nearest_preceding_heading": list(heading_path),
-            "nearest_preceding_heading_origin": origin,
-            "caption_ref": "C1" if block_id == "T1" else None,
-        })
-        texts.append(text)
-        cursor = end
-    body = "\n\n".join(texts)
-    table_block = next(b for b in blocks if b["kind"] == "table")
-    return {
-        "schema": "dissolve.canonical-document.v1",
-        "source_pdf_sha256": "cd" * 32,
-        "parser_backend": "docling",
-        "parser_version": "2.121.0",
-        "fallback_reason": None,
-        "canonical_text": body,
-        "blocks": blocks,
-        "tables": [{
-            "table_id": "T1", "page": 5,
-            "char_start": table_block["char_start"], "char_end": table_block["char_end"],
-            "caption_block_id": "C1",
-        }],
-        "pages": 5,
-    }
+    def block(block_id, kind, text, page=1, origin="inherited_from_stack", caption_ref=None):
+        return text, {"block_id": block_id, "kind": kind, "page": page, "nearest_preceding_heading": ["Methods"],
+                      "nearest_preceding_heading_origin": origin, "caption_ref": caption_ref}
+
+    return _with_a_table("cd" * 32, [
+        block("H1", "heading", "Methods", origin="parser_supplied"),
+        block("B0", "paragraph", "1 g for each polymer and 30 g of the corresponding solvent"),
+        block("C1", "caption", "Table 1 synthetic grid"),
+        block("T1", "table", "[TABLE T1 page=4]\n| ZZ9 | keep |\n[/TABLE]", page=5, caption_ref="C1"),
+        block("B1", "paragraph", "Following prose."),
+    ], caption_block_id="C1")
 
 
 def _ingest_canonical(monkeypatch, tmp_path, canonical: dict, knowledgebase: str = "c7-join"):
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
     # the chunk plumbing is under test, not the encoder: a stand-in that answers as the pinned BGE model
     monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: (
-        BGE_MODEL, [_unit_embedding_recipe(BGE_DIM, 0) for _ in texts]))
+        BGE_MODEL, [_axis_unit(BGE_DIM, 0) for _ in texts]))
     path = tmp_path / "canonical_document.v1.json"
     path.write_text(json.dumps(canonical), encoding="utf-8")
     return research._ingest_inputs([str(path)], [], knowledgebase, 4)
@@ -664,17 +675,6 @@ def test_parser_supplied_section_may_be_served(monkeypatch, tmp_path):
 # --- from test_chunk_strategies.py: C6: S0–S5 chunkers and the one-paper scorer. Tiny fixtures. Not C3.
 # --- from test_corpus.py: corpus.py: the T5 build-and-grow path, on synthetic canonical documents (no papers needed).
 SHA_A, SHA_B, SHA_C = "a" * 64, "b" * 64, "c" * 64
-
-
-def _canonical(sha: str, blocks: list[tuple[str, dict]]) -> dict:
-    """Blocks joined by blank lines, with offsets into the joined text (as canonical documents are)."""
-    text, rows = "", []
-    for index, (body, extra) in enumerate(blocks):
-        if text:
-            text += "\n\n"
-        rows.append({"block_id": f"b{index}", "char_start": len(text), "char_end": len(text) + len(body), **extra})
-        text += body
-    return {"source_pdf_sha256": sha, "canonical_text": text, "blocks": rows, "tables": []}
 
 
 def _paper(sha: str, token: str) -> dict:
@@ -1074,93 +1074,39 @@ PLANT = "PLANTZXQTOKEN"
 ABSENT_SUBJECT = "ZXQKRYPTONITE ZXUNOBTAINIUM ZXREGOLITHQ"
 
 
-def _index_dense_retrieval_d1(*, chunk_ids: list[str] | None = None, dense_ids: list[str] | None = None) -> dict:
-    ids = chunk_ids or ["c-0001", "c-0002"]
-    recorded = dense_ids if dense_ids is not None else list(ids)
-    return {
-        "schema": research._INDEX_SCHEMA,
-        "knowledgebase": FIXTURE_KB,
-        "documents": [{"document_id": "d1", "sha256": PAPER, "title": "Fixture"}],
-        "chunks": [
-            {
-                "chunk_id": ids[0],
-                "document_id": "d1",
-                "paper_sha256": PAPER,
-                "title": "Fixture",
-                "body": f"alpha {PLANT} methods",
-                "text": f"alpha {PLANT} methods",
-                "section": "methods",
-                "section_origin": "parser_supplied",
-                "char_start": 0,
-                "char_end": 20,
-                "page": 1,
-            },
-            {
-                "chunk_id": ids[1],
-                "document_id": "d1",
-                "paper_sha256": PAPER,
-                "title": "Fixture",
-                "body": "beta other token",
-                "text": "beta other token",
-                "section": "intro",
-                "section_origin": "parser_supplied",
-                "char_start": 20,
-                "char_end": 36,
-                "page": 1,
-            },
-        ],
-        "dense": {
-            "model": FIXTURE_ENCODER,
-            "dim": 384,
-            "chunk_ids": recorded,
-            "vectors": [_unit(1.0), _unit(0.0)],
-            "refuse_rule": "sparse_gated",
-        },
-    }
-
-
-def _fake_encoder_dense_retrieval_d1(seen, model_id=FIXTURE_ENCODER):
-    def fake(texts, model_name=None):
-        seen.extend(list(texts))
-        return model_id, [_unit(1.0) for _ in texts]
-
-    return fake
+def _index_d1() -> dict:
+    index = _index([_chunk("c-0001", f"alpha {PLANT} methods"), _chunk("c-0002", "beta other token", section="intro")])
+    index["dense"]["vectors"] = [_unit(1.0), _unit(0.0)]
+    return index
 
 
 def test_d1_hybrid_does_not_raise_dense_unavailable(monkeypatch):
     seen = []
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1(seen))
-    rows = research._search_index(_index_dense_retrieval_d1(), PLANT, 5, "hybrid")
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder(seen))
+    rows = research._search_index(_index_d1(), PLANT, 5, "hybrid")
     assert rows
     assert rows[0]["chunk_id"] == "c-0001"
     assert seen == [PLANT]
 
 
 def test_d1_chunk_id_set_identity_not_count(monkeypatch):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([]))
-    broken = _index_dense_retrieval_d1(dense_ids=["c-0001", "c-OTHER"])
-    try:
-        research._search_index(broken, PLANT, 5, "hybrid")
-    except ValueError as error:
-        assert str(error) == "dense_index_unavailable"
-    else:
-        raise AssertionError("count-matched wrong chunk_id set must fail")
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
+    index = _index_d1()
+    index["dense"]["chunk_ids"] = ["c-0001", "c-OTHER"]
+    with pytest.raises(ValueError, match="^dense_index_unavailable$"):
+        research._search_index(index, PLANT, 5, "hybrid")
 
 
 def test_d1_loaded_model_must_match_index(monkeypatch):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([], model_id="not-the-index-model"))
-    try:
-        research._search_index(_index_dense_retrieval_d1(), PLANT, 5, "hybrid")
-    except ValueError as error:
-        assert str(error) == "dense_index_unavailable"
-    else:
-        raise AssertionError("model id mismatch must fail")
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder(model_id="not-the-index-model"))
+    with pytest.raises(ValueError, match="^dense_index_unavailable$"):
+        research._search_index(_index_d1(), PLANT, 5, "hybrid")
 
 
 def test_d1_tool_records_sparse_gated_refuse(monkeypatch, tmp_path):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([]))
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
-    research._save_index(_index_dense_retrieval_d1())
+    research._save_index(_index_d1())
     payload = parse_tool_result(research.search_literature_corpus(
         PLANT, knowledgebase=FIXTURE_KB, retrieval_mode="hybrid",
     ))
@@ -1187,7 +1133,7 @@ def test_d1_hybrid_does_not_admit_zero_sparse_cosine_hit(monkeypatch):
         return FIXTURE_ENCODER, [aligned for _ in texts]
 
     monkeypatch.setattr(research, "_dense_vectors", fake)
-    index = _index_dense_retrieval_d1()
+    index = _index_d1()
     index["dense"]["vectors"] = [_unit(1.0), aligned]
     rows = research._search_index(index, PLANT, 5, "hybrid")
     assert [row["chunk_id"] for row in rows] == ["c-0001"]
@@ -1197,15 +1143,12 @@ def test_d1_hybrid_does_not_admit_zero_sparse_cosine_hit(monkeypatch):
 
 
 def test_d1_missing_chunk_ids_is_unavailable(monkeypatch):
-    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder_dense_retrieval_d1([]))
-    index = _index_dense_retrieval_d1()
+    """Without chunk ids the vectors must not be matched by position."""
+    monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
+    index = _index_d1()
     del index["dense"]["chunk_ids"]
-    try:
+    with pytest.raises(ValueError, match="^dense_index_unavailable$"):
         research._search_index(index, PLANT, 5, "hybrid")
-    except ValueError as error:
-        assert str(error) == "dense_index_unavailable"
-    else:
-        raise AssertionError("missing chunk_ids must not fall back to position")
 
 
 # --- from test_docling_bridge.py: Docling bridge must put tables on the text item list, not only in tables[].
@@ -1268,22 +1211,39 @@ def _bridge(items: list) -> dict:
     return document_parse._docling_bridge(_Document(items), version="2.121.0")
 
 
-def _acquire(sha: str = "ab" * 32) -> dict:
+def _acquire(packed_path: Path = Path("bridge-probe.pdf")) -> dict:
     return {
         "schema": "dissolve.acquire.v1",
         "library_id": "bridge-probe",
         "document": {
             "document_id": "DOC-BRIDGE",
             "library_id": "bridge-probe",
-            "content_sha256": sha,
+            "content_sha256": "ab" * 32,
             "document_kind": "paper",
         },
-        "artifacts": [{
-            "artifact_id": "ART-1",
-            "sha256": sha,
-            "packed_path": "/tmp/bridge-probe.pdf",
-        }],
+        "artifacts": [{"artifact_id": "ART-1", "sha256": "ab" * 32, "packed_path": str(packed_path)}],
     }
+
+
+@pytest.fixture
+def pdf(tmp_path) -> Path:
+    path = tmp_path / "probe.pdf"
+    path.write_bytes(b"not a real pdf")
+    return path
+
+
+@pytest.fixture
+def no_pypdf(monkeypatch):
+    """pypdf must never stand in for a Docling parse."""
+    calls = []
+
+    def count_pypdf(*args, **_kwargs):
+        calls.append(args)
+        raise AssertionError("pypdf must not run on a Docling parse")
+
+    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
+    yield
+    assert calls == []
 
 
 def test_table_with_empty_item_text_still_enters_items():
@@ -1395,24 +1355,6 @@ def test_normalize_keeps_table_kind_not_other():
 
 
 # --- from test_experiment_parse.py: Experiment parses name a backend. Docling failure must raise, not pypdf.
-def _acquire_experiment_parse(packed_path: Path, sha: str = "ab" * 32) -> dict:
-    return {
-        "schema": "dissolve.acquire.v1",
-        "library_id": "bridge-probe",
-        "document": {
-            "document_id": "DOC-BRIDGE",
-            "library_id": "bridge-probe",
-            "content_sha256": sha,
-            "document_kind": "paper",
-        },
-        "artifacts": [{
-            "artifact_id": "ART-1",
-            "sha256": sha,
-            "packed_path": str(packed_path),
-        }],
-    }
-
-
 def _pypdf_bridge_stub(path, fallback_reason):
     return {
         "backend": "pypdf",
@@ -1427,10 +1369,7 @@ def _pypdf_bridge_stub(path, fallback_reason):
     }
 
 
-def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4 control-arm")
-
+def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, pdf):
     def boom(path):
         raise AssertionError("Docling must not run on the named pypdf control arm")
 
@@ -1438,7 +1377,7 @@ def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path
     monkeypatch.setattr(document_parse, "_pypdf_bridge", _pypdf_bridge_stub)
 
     parsed = document_parse.parse_experiment_document(
-        _acquire_experiment_parse(pdf), backend="pypdf", parsed_at="2026-08-20T00:00:00+00:00",
+        _acquire(pdf), backend="pypdf", parsed_at="2026-08-20T00:00:00+00:00",
     )
     assert parsed["parser_backend"] == "pypdf"
     assert parsed["parser_version"] == "6.6.0"
@@ -1446,11 +1385,9 @@ def test_pypdf_control_arm_is_named_not_a_docling_fallback(monkeypatch, tmp_path
     assert parsed["blocks"][0]["text"] == "control-arm prose"
 
 
-def test_unknown_experiment_backend_raises(tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
+def test_unknown_experiment_backend_raises(pdf):
     with pytest.raises(document_parse.LiteratureContractError) as caught:
-        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="deepdoc")
+        document_parse.parse_experiment_document(_acquire(pdf), backend="deepdoc")
     assert caught.value.code == "unknown_experiment_backend"
 
 
@@ -1466,24 +1403,8 @@ def test_docling_payload_with_fallback_reason_is_a_lie():
         "quality_flags": [],
         "fallback_reason": "docling_parser_backend_failed;deepdoc_parser_backend_unavailable",
     }
-    pdf_sha = "ab" * 32
-    acquisition = {
-        "schema": "dissolve.acquire.v1",
-        "library_id": "bridge-probe",
-        "document": {
-            "document_id": "DOC-BRIDGE",
-            "library_id": "bridge-probe",
-            "content_sha256": pdf_sha,
-            "document_kind": "paper",
-        },
-        "artifacts": [{
-            "artifact_id": "ART-1",
-            "sha256": pdf_sha,
-            "packed_path": "/tmp/bridge-probe.pdf",
-        }],
-    }
     with pytest.raises(document_parse.LiteratureContractError) as caught:
-        document_parse._normalize_parser_bridge(acquisition, payload, parsed_at="2026-08-20T00:00:00+00:00")
+        document_parse._normalize_parser_bridge(_acquire(), payload, parsed_at="2026-08-20T00:00:00+00:00")
     assert caught.value.code == "parser_identity_lie"
 
 
@@ -1502,11 +1423,7 @@ def _docling_bridge():
     }
 
 
-def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, tmp_path):
-    pdf = tmp_path / "corrupt.pdf"
-    pdf.write_bytes(b"not-a-pdf")
-    calls = {"pypdf": 0}
-
+def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, pdf, no_pypdf):
     class _FailingConverter:
         def convert(self, path):
             raise RuntimeError("invalid PDF header")
@@ -1520,71 +1437,27 @@ def test_corrupt_pdf_failure_is_loud_and_names_docling(monkeypatch, tmp_path):
             return SimpleNamespace(__version__="2.121.0")
         return orig_import(name, *args, **kwargs)
 
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run on a corrupt PDF")
-
-
     monkeypatch.setattr(research.importlib, "import_module", fake_import)
-    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
-
     with pytest.raises(document_parse.LiteratureContractError) as caught:
-        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+        document_parse.parse_experiment_document(_acquire(pdf), backend="docling")
     assert caught.value.code == "parser_backend_failed"
     assert caught.value.details.get("backend") == "docling"
-    assert calls == {"pypdf": 0}
 
 
-def test_docling_parse_refuses_a_non_docling_bridge(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-    calls = {"pypdf": 0}
-
-    def lie(_path):
-        return {
-            "backend": "pypdf",
-            "version": "6.6.0",
-            "items": [{
-                "id": "PDF-P0001-B00001", "label": "paragraph", "order": 0,
-                "page": 1, "text": "fallback prose", "confidence": 0.75,
-            }],
-            "tables": [],
-            "quality_flags": ["layout_degraded"],
-            "fallback_reason": "docling_parser_backend_failed",
-        }
-
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf bridge must not be the Docling fallback")
-
-
-    monkeypatch.setattr(document_parse, "_run_docling", lie)
-    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
-
+def test_docling_parse_refuses_a_non_docling_bridge(monkeypatch, pdf, no_pypdf):
+    monkeypatch.setattr(document_parse, "_run_docling",
+                        lambda _path: _pypdf_bridge_stub(_path, "docling_parser_backend_failed"))
     with pytest.raises(document_parse.LiteratureContractError) as caught:
-        document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+        document_parse.parse_experiment_document(_acquire(pdf), backend="docling")
     assert caught.value.code in {"parser_identity_lie", "undisclosed_parser_fallback"}
-    assert calls["pypdf"] == 0
 
 
-def test_docling_parse_keeps_a_named_docling_success(monkeypatch, tmp_path):
-    pdf = tmp_path / "probe.pdf"
-    pdf.write_bytes(b"%PDF-1.4 ok")
-    calls = {"pypdf": 0}
-
-    def count_pypdf(*_args, **_kwargs):
-        calls["pypdf"] += 1
-        raise AssertionError("pypdf must not run on a Docling success")
-
-
+def test_docling_parse_keeps_a_named_docling_success(monkeypatch, pdf, no_pypdf):
     monkeypatch.setattr(document_parse, "_run_docling", lambda _path: _docling_bridge())
-    monkeypatch.setattr(document_parse, "_pypdf_bridge", count_pypdf)
-
-    parsed = document_parse.parse_experiment_document(_acquire_experiment_parse(pdf), backend="docling")
+    parsed = document_parse.parse_experiment_document(_acquire(pdf), backend="docling")
     assert parsed["parser_backend"] == "docling"
     assert parsed["fallback_reason"] is None
     assert parsed["blocks"][0]["text"] == "docling prose"
-    assert calls == {"pypdf": 0}
 
 
 # --- from test_table_rebind.py: C7b: footnote-and-caption re-attachment. Constructed fixtures. Gold v1 unmoved.
@@ -1597,56 +1470,20 @@ TOKEN_BASIS = "BASISLINE"
 TOKEN_NOTE = "FOOTNOTEZXQ"
 
 
-def _block_table_rebind(block_id, kind, text, start, end, heading=None, caption_ref=None):
-    return {
-        "block_id": block_id, "kind": kind, "text": text,
-        "char_start": start, "char_end": end, "page": 5,
-        "nearest_preceding_heading": list(heading or ["3.2. Mixture"]),
-        "caption_ref": caption_ref,
-        "caption_ref_origin": "bound" if caption_ref else "unbound",
-        "bbox": None, "confidence": 1.0, "footnote_refs": [],
-    }
-
-
 def _fixture():
     """Stub caption, orphan continuation, table with TOKEN_V, then following footnote."""
-    parts = [
-        ("C1", "caption", "Table 2"),
-        ("B1", "paragraph", TOKEN_BASIS),
-        ("T1", "table", f"[TABLE T1 page=5]\n| poly | {TOKEN_V} |\n[/TABLE]"),
-        ("M1", "paragraph", "*"),
-        ("F1", "footnote", TOKEN_NOTE),
-        ("B2", "paragraph", "Unrelated following prose."),
-    ]
-    blocks = []
-    texts = []
-    cursor = 0
-    heading = ["3.2. Mixture"]
-    for block_id, kind, text in parts:
-        if texts:
-            cursor += 2
-        start = cursor
-        end = start + len(text)
-        blocks.append(_block_table_rebind(block_id, kind, text, start, end, heading=heading))
-        texts.append(text)
-        cursor = end
-    table_block = next(block for block in blocks if block["kind"] == "table")
-    return {
-        "schema": "dissolve.canonical-document.v1",
-        "source_pdf_sha256": "ee" * 32,
-        "parser_backend": "docling",
-        "parser_version": "2.121.0",
-        "fallback_reason": None,
-        "canonical_text": "\n\n".join(texts),
-        "blocks": blocks,
-        "tables": [{
-            "table_id": "T1", "page": 5,
-            "char_start": table_block["char_start"], "char_end": table_block["char_end"],
-            "caption_block_id": None, "row_count": 1, "column_count": 2,
-            "cells": [], "grid_complete": True,
-        }],
-        "pages": 5,
-    }
+    def block(block_id, kind, text):
+        return text, {"block_id": block_id, "kind": kind, "page": 5, "nearest_preceding_heading": ["3.2. Mixture"],
+                      "caption_ref": None, "caption_ref_origin": "unbound", "footnote_refs": []}
+
+    return _with_a_table("ee" * 32, [
+        block("C1", "caption", "Table 2"),
+        block("B1", "paragraph", TOKEN_BASIS),
+        block("T1", "table", f"[TABLE T1 page=5]\n| poly | {TOKEN_V} |\n[/TABLE]"),
+        block("M1", "paragraph", "*"),
+        block("F1", "footnote", TOKEN_NOTE),
+        block("B2", "paragraph", "Unrelated following prose."),
+    ], caption_block_id=None)
 
 
 def _t5_table_fixture() -> dict:
@@ -1752,24 +1589,26 @@ def _zscores(values: list[float]) -> list[float]:
     return [(value - mean) / scale for value in sequence]
 
 
-def _chunk_bge_fusion(
-    chunk_id: str,
-    *,
-    title: str = "",
-    section: str = "",
-    text: str = MATCH_TEXT,
-) -> dict:
+def _bge_chunk(chunk_id: str, *, text: str = MATCH_TEXT, body: str | None = None, title: str = "", section: str = "", **more) -> dict:
     return {
         "chunk_id": chunk_id,
         "title": title,
         "section": section,
         "text": text,
-        "body": text,
+        "body": text if body is None else body,
         "source": "synthetic-local",
+        **more,
     }
 
 
+def _axis_unit(dim: int, axis: int) -> list[float]:
+    row = [0.0] * dim
+    row[axis] = 1.0
+    return row
+
+
 def _bge_dense(chunk_ids: list[str]) -> dict:
+    """Vectors of the pinned recipe, each along its own axis."""
     return {
         "model": research._BGE_MODEL_ID,
         "dim": research._BGE_DIM,
@@ -1777,7 +1616,7 @@ def _bge_dense(chunk_ids: list[str]) -> dict:
         "passage_instruction": research._BGE_PASSAGE_INSTRUCTION,
         "encoder_revision": research._BGE_ENCODER_REVISION,
         "chunk_ids": list(chunk_ids),
-        "vectors": [[0.0] * research._BGE_DIM for _ in chunk_ids],
+        "vectors": [_axis_unit(research._BGE_DIM, axis) for axis, _ in enumerate(chunk_ids)],
     }
 
 
@@ -1790,7 +1629,17 @@ def _minilm_dense(chunk_ids: list[str]) -> dict:
     }
 
 
-def _index_bge_fusion(
+def _abstention(floor: float) -> dict:
+    return {
+        "statistic": "query_idf_coverage",
+        "percentile": 5,
+        "floor": floor,
+        "calibrated_at": "2020-01-01T00:00:00+00:00",
+        "note": "synthetic-gate",
+    }
+
+
+def _bge_index(
     chunks: list[dict],
     *,
     knowledgebase: str = PRODUCT_KB,
@@ -1806,13 +1655,7 @@ def _index_bge_fusion(
         "dense": _bge_dense(ids) if identity == "bge" else _minilm_dense(ids),
     }
     if floor is not None:
-        payload["abstention"] = {
-            "statistic": "query_idf_coverage",
-            "percentile": 5,
-            "floor": floor,
-            "calibrated_at": "2020-01-01T00:00:00+00:00",
-            "note": "synthetic-gate",
-        }
+        payload["abstention"] = _abstention(floor)
     return payload
 
 
@@ -1820,7 +1663,8 @@ def _ids(rows: list[dict]) -> list[str]:
     return [str(row["chunk_id"]) for row in rows]
 
 
-def _install_scores(monkeypatch, dense, sparse):
+def _install_scores(monkeypatch, dense, sparse, *, rerank=False):
+    """Scores given by hand. The calls of the three channels are listed; reranking keeps the order unless `rerank`."""
     dense_calls: list[str] = []
     sparse_calls: list[str] = []
     rerank_captures: list[list[str]] = []
@@ -1839,7 +1683,8 @@ def _install_scores(monkeypatch, dense, sparse):
 
     monkeypatch.setattr(research, "_dense_query_scores", fake_dense)
     monkeypatch.setattr(passage_ranking, "_query_sparse_raw", fake_sparse)
-    monkeypatch.setattr(research, "reorder_window", fake_reorder)
+    if not rerank:
+        monkeypatch.setattr(research, "reorder_window", fake_reorder)
     return dense_calls, sparse_calls, rerank_captures
 
 
@@ -1868,7 +1713,7 @@ def _three(*, abstract=False, ids=None, titles=None, texts=None):
     chunks = []
     for i, chunk_id in enumerate(ids):
         section = "abstract" if abstract and i == 0 else ""
-        chunks.append(_chunk_bge_fusion(chunk_id, title=titles[i], section=section, text=texts[i]))
+        chunks.append(_bge_chunk(chunk_id, title=titles[i], section=section, text=texts[i]))
     return chunks
 
 
@@ -1906,7 +1751,7 @@ def test_a_host_without_torch_encodes_queries_with_the_pinned_int8_model(monkeyp
     monkeypatch.setattr(research, "_dense_vectors",
                         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("the torch encoder was used")))
     chunks = _three()
-    index = _index_bge_fusion(chunks)
+    index = _bge_index(chunks)
     index["dense"]["vectors"] = [[1.0 if i == axis else 0.0 for i in range(research._BGE_DIM)] for axis in range(3)]
     assert research._dense_query_scores(index, chunks, "polystyrene")[0] == [0.0, 1.0, 0.0]
     research._dense_query_scores(index, chunks, "polypropylene")
@@ -1970,26 +1815,12 @@ def test_queries_are_encoded_one_at_a_time(monkeypatch, tmp_path):
     assert len(most) == 4 and max(most) == 1
 
 
+@pytest.mark.usefixtures("ranking_only")
 class TestBgeFusion:
     """Synthetic BGE10 fusion and public retrieval-diagnostic tests. No real corpus."""
 
-    @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
-        monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
-        monkeypatch.setattr(
-            research,
-            "_dense_vectors",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
-        )
-        yield tmp_path
-
     def test_section_removal_uses_zscore_not_boost(self, monkeypatch):
-        index = _index_bge_fusion(_three(abstract=True))
+        index = _bge_index(_three(abstract=True))
         rows, counters = _search(index, monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c2", "c1", "c0"]
         assert [row["section_boost"] for row in rows] == [0.0, 0.0, 0.0]
@@ -1999,14 +1830,14 @@ class TestBgeFusion:
         assert counters[0] and counters[2]
 
     def test_zscore_order_keeps_the_negative_fused_tail(self, monkeypatch):
-        index = _index_bge_fusion(_three())
+        index = _bge_index(_three())
         rows, _counters = _search(index, monkeypatch, [0.1, 0.2, 0.3], [3.0, 2.0, 1.0], top_k=3)
         assert _ids(rows) == ["c2", "c1", "c0"]
         assert rows[2]["final_score"] < 0.0
 
     def test_population_excludes_ineligible_sparse_zero(self, monkeypatch):
-        chunks = _three() + [_chunk_bge_fusion("c3")]
-        index = _index_bge_fusion(chunks)
+        chunks = _three() + [_bge_chunk("c3")]
+        index = _bge_index(chunks)
         rows, _counters = _search(
             index,
             monkeypatch,
@@ -2021,7 +1852,7 @@ class TestBgeFusion:
         assert rows[0]["sparse_score"] == round(eligible_sparse[0], 6)
 
     def test_constant_channels_lexicographic_chunk_id(self, monkeypatch):
-        index = _index_bge_fusion(_three(ids=["c2", "c1", "c0"]))
+        index = _bge_index(_three(ids=["c2", "c1", "c0"]))
         rows, _counters = _search(index, monkeypatch, [0.4, 0.4, 0.4], [2.0, 2.0, 2.0])
         assert _ids(rows) == ["c0", "c1", "c2"]
         assert [row["dense_score"] for row in rows] == [0.0, 0.0, 0.0]
@@ -2029,7 +1860,7 @@ class TestBgeFusion:
 
     def test_gate_first_below_unchanged_floor(self, monkeypatch):
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")  # the gate as the paper's served R3 applied it
-        index = _index_bge_fusion(
+        index = _bge_index(
             _three(texts=[NOMATCH_TEXT, NOMATCH_TEXT, NOMATCH_TEXT]),
             floor=UNCHANGED_FLOOR,
         )
@@ -2049,7 +1880,7 @@ class TestBgeFusion:
         image on one CPU, hybrid alone is 0.26 s and 0.8 GB per search, against 14.6 s and 2.1 GB with the reranker.
         With DISSOLVE_PAIR_RERANK=off no pair rerank runs, and every result says which reranker served: none."""
         monkeypatch.delenv("DISSOLVE_PAIR_RERANK", raising=False)
-        index = _index_bge_fusion(_three())
+        index = _bge_index(_three())
         _install_scores(monkeypatch, [0.9, 0.8, 0.7], [1.0, 2.0, 3.0])
         modes: list[str] = []
         monkeypatch.setattr(research, "reorder_window",
@@ -2064,7 +1895,7 @@ class TestBgeFusion:
         assert _ids(hosted["results"]) == _ids(served["results"])  # the stand-in reranker keeps the order
 
     def test_singleton_zero_standardized_components(self, monkeypatch):
-        index = _index_bge_fusion([_chunk_bge_fusion("c0")])
+        index = _bge_index([_bge_chunk("c0")])
         rows, _counters = _search(index, monkeypatch, [0.77], [4.2], top_k=5)
         assert _ids(rows) == ["c0"]
         assert rows[0]["dense_score"] == 0.0
@@ -2091,7 +1922,7 @@ class TestBgeFusion:
         assert sparse_calls == []
 
     def test_no_sparse_match_without_floor(self, monkeypatch):
-        index = _index_bge_fusion(_three())
+        index = _bge_index(_three())
         rows, counters = _search(index, monkeypatch, [0.9, 0.8, 0.7], [0.0, 0.0, 0.0])
         assert rows == []
         assert counters[0] == []
@@ -2106,14 +1937,14 @@ class TestBgeFusion:
 
     def test_gate_first_when_floor_and_no_sparse_coincide(self, monkeypatch):
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")  # the gate as the paper's served R3 applied it
-        index = _index_bge_fusion(_three(), floor=UNCHANGED_FLOOR)
+        index = _bge_index(_three(), floor=UNCHANGED_FLOOR)
         _install_scores(monkeypatch, [0.9, 0.8, 0.7], [0.0, 0.0, 0.0])
         parsed = _public(monkeypatch, index)
         assert parsed["data"]["reason"] == "abstained_below_floor"
         assert parsed["data"]["result_count"] == 0
 
     def test_dense_clip_before_standardization_changes_order(self, monkeypatch):
-        index = _index_bge_fusion(_three())
+        index = _bge_index(_three())
         along_first = [1.0] + [0.0] * (research._BGE_DIM - 1)
         index["dense"]["vectors"] = [[cosine * value for value in along_first] for cosine in (-1.0, 0.0, 0.2)]
         monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: (model_name, [along_first]))
@@ -2124,13 +1955,13 @@ class TestBgeFusion:
         assert rows[0]["dense_score"] == round(clipped[2], 6)
 
     def test_title_secondary_key_on_tied_scores(self, monkeypatch):
-        index = _index_bge_fusion(_three(titles=["m", "a", "z"]))
+        index = _bge_index(_three(titles=["m", "a", "z"]))
         rows, _counters = _search(index, monkeypatch, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c1", "c0", "c2"]
 
     def test_population_includes_outlier_outside_top_twenty(self, monkeypatch):
-        chunks = [_chunk_bge_fusion(f"c{i:02d}") for i in range(21)]
-        index = _index_bge_fusion(chunks)
+        chunks = [_bge_chunk(f"c{i:02d}") for i in range(21)]
+        index = _bge_index(chunks)
         dense = [float(i) for i in range(21)]
         sparse = [1.0] * 21
         rows, counters = _search(index, monkeypatch, dense, sparse, top_k=20)
@@ -2144,11 +1975,11 @@ class TestBgeFusion:
 
     def test_gate_equality_is_not_abstention(self, monkeypatch):
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")  # the gate as the paper's served R3 applied it
-        equal = _index_bge_fusion(_three(), floor=1.0)
+        equal = _bge_index(_three(), floor=1.0)
         rows, counters = _search(equal, monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c0", "c1", "c2"]
         assert counters[0]
-        strict = _index_bge_fusion(_three(), floor=1.0000001)
+        strict = _bge_index(_three(), floor=1.0000001)
         empty, counters_strict = _search(
             strict, monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0],
         )
@@ -2160,7 +1991,7 @@ class TestBgeFusion:
     def test_served_search_returns_passages_below_the_floor_with_the_answer_rule(self, monkeypatch):
         """Below the floor the passages still come back, with the rule that makes the agent decline when they do not
         answer. The gated tool (DISSOLVE_LITERATURE_GATE=on, the paper's R3) returns nothing for the same query."""
-        index = _index_bge_fusion(_three(texts=[NOMATCH_TEXT, NOMATCH_TEXT, NOMATCH_TEXT]), floor=UNCHANGED_FLOOR)
+        index = _bge_index(_three(texts=[NOMATCH_TEXT, NOMATCH_TEXT, NOMATCH_TEXT]), floor=UNCHANGED_FLOOR)
         _install_scores(monkeypatch, [0.9, 0.8, 0.7], [1.0, 1.0, 1.0])
         data = _public(monkeypatch, index)["data"]
         assert data["result_count"] == 3 and "reason" not in data
@@ -2173,13 +2004,13 @@ class TestBgeFusion:
         assert gated["literature_gate"] == "on" and "answer_rule" not in gated
 
     def test_no_shared_word_still_returns_nothing_without_the_gate(self, monkeypatch):
-        index = _index_bge_fusion(_three(), floor=UNCHANGED_FLOOR)
+        index = _bge_index(_three(), floor=UNCHANGED_FLOOR)
         _install_scores(monkeypatch, [0.9, 0.8, 0.7], [0.0, 0.0, 0.0])
         data = _public(monkeypatch, index)["data"]
         assert data["result_count"] == 0 and data["reason"] == "no_sparse_match"
 
     def test_the_inspect_tool_follows_the_served_gate(self, monkeypatch):
-        index = _index_bge_fusion(_three(texts=[NOMATCH_TEXT, NOMATCH_TEXT, NOMATCH_TEXT]), floor=UNCHANGED_FLOOR)
+        index = _bge_index(_three(texts=[NOMATCH_TEXT, NOMATCH_TEXT, NOMATCH_TEXT]), floor=UNCHANGED_FLOOR)
         rows, _counters = _search(index, monkeypatch, [0.9, 0.8, 0.7], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c0", "c1", "c2"]
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")
@@ -2192,7 +2023,7 @@ class TestBgeFusion:
                                         for n, ids in enumerate(ids_per_element)]})
 
     def _strict(self, monkeypatch, replies, *, count=8, question="Which zympoly solvent dissolves it at 120 C?"):
-        index = _index_bge_fusion([_chunk_bge_fusion(f"s{n}", text=MATCH_TEXT) for n in range(count)],
+        index = _bge_index([_bge_chunk(f"s{n}", text=MATCH_TEXT) for n in range(count)],
                                   floor=UNCHANGED_FLOOR)
         _install_scores(monkeypatch, [0.9 - 0.01 * n for n in range(count)], [float(count - n) for n in range(count)])
         monkeypatch.setattr(research, "_load_index", lambda kb: index)
@@ -2221,8 +2052,8 @@ class TestBgeFusion:
         assert data["answer_rule"] == research.ANSWER_RULE
 
     def test_the_verifier_reads_each_passage_under_its_papers_title(self, monkeypatch):
-        chunks = [_chunk_bge_fusion(f"s{n}", text=MATCH_TEXT) for n in range(3)]
-        index = _index_bge_fusion(chunks, floor=UNCHANGED_FLOOR)
+        chunks = [_bge_chunk(f"s{n}", text=MATCH_TEXT) for n in range(3)]
+        index = _bge_index(chunks, floor=UNCHANGED_FLOOR)
         for chunk, sha in zip(index["chunks"], (SHA_A, SHA_B, SHA_C)):
             chunk.update(title="", paper_sha256=sha, page=7)
         index["chunks"][2]["title"] = "Its own title"
@@ -2284,8 +2115,8 @@ class TestBgeFusion:
             assert strict_check.strict_verdict(reply, 5) is None
 
     def test_bge_recipe_library_is_fused_like_the_product(self, monkeypatch):
-        product = _index_bge_fusion(_three(abstract=True))
-        library = _index_bge_fusion(_three(abstract=True), knowledgebase=INDEPENDENT_KB)
+        product = _bge_index(_three(abstract=True))
+        library = _bge_index(_three(abstract=True), knowledgebase=INDEPENDENT_KB)
         fused, _counters = _search(product, monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0])
         rows, _counters = _search(library, monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0])
         assert _ids(rows) == _ids(fused)
@@ -2293,14 +2124,14 @@ class TestBgeFusion:
         assert rows[0]["section_boost"] == 0.0
 
     def test_non_bge_vectors_keep_the_generic_ranker(self, monkeypatch):
-        index = _index_bge_fusion(_three(abstract=True), identity="minilm")
+        index = _bge_index(_three(abstract=True), identity="minilm")
         rows, _counters = _search(index, monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0])
         assert _ids(rows) == ["c0", "c2", "c1"]
         assert rows[0]["section_boost"] == 0.05
 
     def test_legacy_sparse_mode_keeps_section_boost_on_bge_identity(self, monkeypatch):
-        chunks = [_chunk_bge_fusion("c0"), _chunk_bge_fusion("c1"), _chunk_bge_fusion("c2", section="abstract")]
-        index = _index_bge_fusion(chunks)
+        chunks = [_bge_chunk("c0"), _bge_chunk("c1"), _bge_chunk("c2", section="abstract")]
+        index = _bge_index(chunks)
         rows, counters = _search(
             index, monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0], mode="sparse",
         )
@@ -2309,7 +2140,7 @@ class TestBgeFusion:
         assert counters[0] == []
 
     def test_explicit_weights_still_apply_on_bge_path(self, monkeypatch):
-        index = _index_bge_fusion(_three())
+        index = _bge_index(_three())
         rows, _counters = _search(
             index,
             monkeypatch,
@@ -2335,58 +2166,8 @@ def _rrf(rank_before: int, rank_pair: int) -> float:
     return 1.0 / (60 + rank_before) + 1.0 / (60 + rank_pair)
 
 
-def _chunk_bge_reranker(
-    chunk_id: str,
-    *,
-    title: str = "",
-    section: str = "",
-    text: str = MATCH_TEXT,
-    body: str | None = None,
-    caption: str = "",
-    body_plus_rebound: str = "",
-) -> dict:
-    payload = {
-        "chunk_id": chunk_id,
-        "title": title,
-        "section": section,
-        "text": text,
-        "body": MATCH_TEXT if body is None else body,
-        "caption": caption,
-        "source": "synthetic-local",
-    }
-    if body_plus_rebound:
-        payload["body_plus_rebound"] = body_plus_rebound
-    return payload
-
-
 def _row(chunk_id: str, **chunk_fields) -> passage_ranking.Candidate:
-    return passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, _chunk_bge_reranker(chunk_id, **chunk_fields), 0.0)
-
-
-def _index_bge_reranker(
-    chunks: list[dict],
-    *,
-    knowledgebase: str = PRODUCT_KB,
-    identity: str = "bge",
-    floor: float | None = None,
-) -> dict:
-    ids = [str(chunk["chunk_id"]) for chunk in chunks]
-    payload = {
-        "schema": "dissolve.literature-index.v1",
-        "knowledgebase": knowledgebase,
-        "documents": [],
-        "chunks": chunks,
-        "dense": _bge_dense(ids) if identity == "bge" else _minilm_dense(ids),
-    }
-    if floor is not None:
-        payload["abstention"] = {
-            "statistic": "query_idf_coverage",
-            "percentile": 5,
-            "floor": floor,
-            "calibrated_at": "2020-01-01T00:00:00+00:00",
-            "note": "synthetic-gate",
-        }
-    return payload
+    return passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, _bge_chunk(chunk_id, **chunk_fields), 0.0)
 
 
 def _ranked_ids(ranked: list[passage_ranking.Candidate]) -> list[str]:
@@ -2530,6 +2311,23 @@ def _reset_pair_state():
     pair_reranker._PAIR_BACKEND = None
 
 
+def _rerank(ranked):
+    return pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+
+
+def _spy_rrf(monkeypatch) -> list[tuple[list[str], list[str]]]:
+    """The two orders each fusion was given: the search's own, and the reranker's."""
+    calls = []
+    real_fuse = passage_ranking.fuse_rrf60
+
+    def spy_fuse(before, pair):
+        calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
+        return real_fuse(before, pair)
+
+    monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
+    return calls
+
+
 def _touch_pair_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     for name in pair_reranker.PAIR_RERANKER_FILE_SHA256:
@@ -2562,42 +2360,14 @@ def _install_backend(monkeypatch, tmp_path, backend: PairBackend) -> PairBackend
     return backend
 
 
-def _install_scores_bge_reranker(monkeypatch, dense, sparse):
-    dense_calls: list[str] = []
-    sparse_calls: list[str] = []
-
-    def fake_dense(index, chunks, query):
-        dense_calls.append(query)
-        return [float(value) for value in dense], None
-
-    def fake_sparse(query, rows):
-        sparse_calls.append(query)
-        return [float(value) for value in sparse]
-
-    monkeypatch.setattr(research, "_dense_query_scores", fake_dense)
-    monkeypatch.setattr(passage_ranking, "_query_sparse_raw", fake_sparse)
-    return dense_calls, sparse_calls
-
-
 class TestBgeReranker:
     """Synthetic BGE pair-reranker and RRF60 tests. No real model or cache."""
 
     @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        _reset_pair_state()
-        monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
+    def _no_pair_backend(self, ranking_only, monkeypatch):
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
-        monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
-        monkeypatch.setattr(
-            research,
-            "_dense_vectors",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
-        )
-        yield tmp_path
+        _reset_pair_state()
+        yield
         _reset_pair_state()
 
     def test_rrf_empty_and_known_orders(self):
@@ -2632,14 +2402,14 @@ class TestBgeReranker:
         backend = PairBackend(logits_by_passage={"zb": 0.5, "aa": 0.5})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("z", body="zb"), _row("a", body="aa")]
-        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        out = _rerank(ranked)
         assert _ranked_ids(out) == ["z", "a"]
 
     def test_pair_tiny_logit_delta_beats_rounding(self, monkeypatch, tmp_path):
         backend = PairBackend(logits_by_passage={"left": 1.0, "right": 1.0 + 1e-8})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("m", body="left"), _row("a", body="right")]
-        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        out = _rerank(ranked)
         assert _ranked_ids(out) == ["a", "m"]
         assert out[0][0] - out[1][0] == pytest.approx(1e-8)
 
@@ -2655,82 +2425,37 @@ class TestBgeReranker:
         backend = PairBackend(logit_batches=[rows])
         _install_backend(monkeypatch, tmp_path, backend)
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a"), _row("b")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a"), _row("b")])
 
-    def test_pair_wrong_logit_shapes_fail_closed(self, monkeypatch, tmp_path):
-        ranked = [_row("a"), _row("b")]
-
-        class WideModel(FakeModel):
-            def __call__(self, **kwargs):
-                return SimpleNamespace(
-                    logits=FakeTensor([[0.0, 1.0], [0.0, 1.0]], self.owner.torch.float32)
-                )
-
+    @pytest.mark.parametrize("wrong_shape", [(2, 2), (2,), (2, 1, 1)])
+    def test_pair_wrong_logit_shapes_fail_closed(self, monkeypatch, tmp_path, wrong_shape):
         backend = _install_backend(monkeypatch, tmp_path, PairBackend())
-        backend.transformers.AutoModelForSequenceClassification = type(
-            "Wide",
-            (WideModel,),
-            {"owner_ref": backend},
-        )
-        with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
 
-        _reset_pair_state()
-
-        class FlatTensor:
-            shape = (2,)
+        class Logits:
+            shape = wrong_shape
             dtype = backend.torch.float32
 
             def __getitem__(self, idx):
-                raise AssertionError("1d logits must fail before scoring")
+                return FakeScalar(0.0)
 
-        class FlatModel(FakeModel):
+        class MisshapenModel(FakeModel):
             def __call__(self, **kwargs):
-                return SimpleNamespace(logits=FlatTensor())
+                return SimpleNamespace(logits=Logits())
 
-        backend.transformers.AutoModelForSequenceClassification = type(
-            "Flat",
-            (FlatModel,),
-            {"owner_ref": backend},
-        )
+        backend.transformers.AutoModelForSequenceClassification = MisshapenModel
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
-
-        _reset_pair_state()
-
-        class CubeTensor:
-            shape = (2, 1, 1)
-            dtype = backend.torch.float32
-
-        class CubeModel(FakeModel):
-            def __call__(self, **kwargs):
-                return SimpleNamespace(logits=CubeTensor())
-
-        backend.transformers.AutoModelForSequenceClassification = type(
-            "Cube",
-            (CubeModel,),
-            {"owner_ref": backend},
-        )
-        with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a"), _row("b")])
 
     def test_window_twenty_batches_and_rest_excluded(self, monkeypatch, tmp_path):
-        chunks = [_chunk_bge_reranker(f"c{i:02d}", body=f"p{i:02d}") for i in range(25)]
-        index = _index_bge_reranker(chunks)
+        chunks = [_bge_chunk(f"c{i:02d}", body=f"p{i:02d}") for i in range(25)]
+        index = _bge_index(chunks)
         dense = [float(i) for i in range(25)]
         sparse = [1.0] * 25
-        _install_scores_bge_reranker(monkeypatch, dense, sparse)
+        _install_scores(monkeypatch, dense, sparse, rerank=True)
         logits = {f"p{i:02d}": float(i) for i in range(25)}
         backend = PairBackend(logits_by_passage=logits)
         _install_backend(monkeypatch, tmp_path, backend)
-        rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = passage_ranking.fuse_rrf60
-
-        def spy_fuse(before, pair):
-            rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
-            return real_fuse(before, pair)
-
-        monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
+        rrf_calls = _spy_rrf(monkeypatch)
         rows = research._search_index(
             index, QUERY, 5, "hybrid", rerank_mode=pair_reranker.PAIR_RERANK_MODE,
         )
@@ -2758,8 +2483,8 @@ class TestBgeReranker:
 
         monkeypatch.setattr(pair_reranker, "_sha256_file", counted_hash)
         ranked = [_row("c0"), _row("c1")]
-        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
-        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        _rerank(ranked)
+        _rerank(ranked)
         tokenizer_loads = [call for call in backend.load_calls if call[0] == "tokenizer"]
         model_loads = [call for call in backend.load_calls if call[0] == "model"]
         assert len(tokenizer_loads) == 1
@@ -2805,7 +2530,7 @@ class TestBgeReranker:
         monkeypatch.setattr(research.importlib, "import_module", fail_import)
         ranked = [_row("a")]
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+            _rerank(ranked)
         assert pair_reranker._PAIR_BACKEND is None
         assert hash_calls == list(pair_reranker.PAIR_RERANKER_FILE_SHA256)
         assert import_calls == ["torch"]
@@ -2813,7 +2538,7 @@ class TestBgeReranker:
         hash_calls.clear()
         import_calls.clear()
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+            _rerank(ranked)
         assert hash_calls == ["config.json"]
         assert import_calls == []
         assert pair_reranker._PAIR_BACKEND is None
@@ -2823,7 +2548,7 @@ class TestBgeReranker:
         pair_dir = _touch_pair_dir(tmp_path / "pair-reranker")
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("c0")]
-        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        _rerank(ranked)
         assert pair_reranker._PAIR_BACKEND is not None
         loads = len(backend.load_calls)
         encodes = len(FakeTokenizer.encode_calls)
@@ -2839,21 +2564,21 @@ class TestBgeReranker:
         monkeypatch.setattr(pair_reranker, "_sha256_file", selective_hash)
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(other))
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+            _rerank(ranked)
         assert hashed_roots and hashed_roots[0] == str(other.resolve())
         assert len(backend.load_calls) == loads
         assert len(FakeTokenizer.encode_calls) == encodes
         assert pair_reranker._PAIR_BACKEND is None
 
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(pair_dir))
-        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        _rerank(ranked)
         assert pair_reranker._PAIR_BACKEND is not None
         recached_loads = len(backend.load_calls)
         recached_encodes = len(FakeTokenizer.encode_calls)
         assert recached_loads > loads
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+            _rerank(ranked)
         assert len(backend.load_calls) == recached_loads
         assert len(FakeTokenizer.encode_calls) == recached_encodes
         assert pair_reranker._PAIR_BACKEND is None
@@ -2863,48 +2588,41 @@ class TestBgeReranker:
         missing.mkdir()
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(missing))
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a")])
         pair_dir = _touch_pair_dir(tmp_path / "bad-hash")
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(pair_dir))
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a")])
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a")])
 
     def test_incompatible_config_blocks_and_no_other_reranker_exists(self, monkeypatch, tmp_path):
         backend = PairBackend(model_spec={"model_type": "bert", "num_labels": 1})
         _install_backend(monkeypatch, tmp_path, backend)
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a")])
         assert pair_reranker._PAIR_BACKEND is None
         _reset_pair_state()
         backend = PairBackend(model_spec={"model_type": "xlm-roberta", "num_labels": 2})
         _install_backend(monkeypatch, tmp_path, backend)
         with pytest.raises(pair_reranker.RerankBlocked):
-            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+            _rerank([_row("a")])
         with pytest.raises(ValueError, match="unknown_rerank_mode"):
             pair_reranker.reorder_window(QUERY, [_row("a")], "cross_encoder")
 
     @pytest.mark.parametrize("knowledgebase", [PRODUCT_KB, INDEPENDENT_KB])
     def test_product_and_bge_library_invoke_pair_and_rrf(self, monkeypatch, tmp_path, knowledgebase):
         chunks = [
-            _chunk_bge_reranker("a", body="pa"),
-            _chunk_bge_reranker("b", body="pb"),
-            _chunk_bge_reranker("c", body="pc"),
+            _bge_chunk("a", body="pa"),
+            _bge_chunk("b", body="pb"),
+            _bge_chunk("c", body="pc"),
         ]
-        index = _index_bge_reranker(chunks, knowledgebase=knowledgebase)
-        _install_scores_bge_reranker(monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0])
+        index = _bge_index(chunks, knowledgebase=knowledgebase)
+        _install_scores(monkeypatch, [0.3, 0.2, 0.1], [1.0, 1.0, 1.0], rerank=True)
         backend = PairBackend(logits_by_passage={"pa": 0.0, "pb": 1.0, "pc": 2.0})
         _install_backend(monkeypatch, tmp_path, backend)
-        rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = passage_ranking.fuse_rrf60
-
-        def spy_fuse(before, pair):
-            rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
-            return real_fuse(before, pair)
-
-        monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
+        rrf_calls = _spy_rrf(monkeypatch)
         parsed = _public(monkeypatch, index, top_k=3, knowledgebase=knowledgebase)
         data = parsed["data"]
         assert data["success"] is True
@@ -2941,13 +2659,13 @@ class TestBgeReranker:
             lambda *args, **kwargs: rrf_calls.append(args) or (_ for _ in ()).throw(AssertionError("rrf")),
         )
 
-        gated = _index_bge_reranker(
-            [_chunk_bge_reranker("c0", text=NOMATCH_TEXT, body=NOMATCH_TEXT),
-             _chunk_bge_reranker("c1", text=NOMATCH_TEXT, body=NOMATCH_TEXT),
-             _chunk_bge_reranker("c2", text=NOMATCH_TEXT, body=NOMATCH_TEXT)],
+        gated = _bge_index(
+            [_bge_chunk("c0", text=NOMATCH_TEXT, body=NOMATCH_TEXT),
+             _bge_chunk("c1", text=NOMATCH_TEXT, body=NOMATCH_TEXT),
+             _bge_chunk("c2", text=NOMATCH_TEXT, body=NOMATCH_TEXT)],
             floor=UNCHANGED_FLOOR,
         )
-        _install_scores_bge_reranker(monkeypatch, [0.9, 0.8, 0.7], [1.0, 1.0, 1.0])
+        _install_scores(monkeypatch, [0.9, 0.8, 0.7], [1.0, 1.0, 1.0], rerank=True)
         parsed = _public(monkeypatch, gated)
         assert parsed["data"]["reason"] == "abstained_below_floor"
         assert parsed["data"]["result_count"] == 0
@@ -2955,19 +2673,19 @@ class TestBgeReranker:
         assert rrf_calls == []
         assert backend.load_calls == []
 
-        other = _index_bge_reranker([_chunk_bge_reranker("c0"), _chunk_bge_reranker("c1"), _chunk_bge_reranker("c2")], knowledgebase=INDEPENDENT_KB, identity="minilm")
-        _install_scores_bge_reranker(monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0])
+        other = _bge_index([_bge_chunk("c0"), _bge_chunk("c1"), _bge_chunk("c2")], knowledgebase=INDEPENDENT_KB, identity="minilm")
+        _install_scores(monkeypatch, [0.10, 0.11, 0.12], [1.0, 1.0, 1.0], rerank=True)
         parsed = _public(monkeypatch, other, top_k=3, knowledgebase=INDEPENDENT_KB)
         assert parsed["data"]["success"] is True
         assert FakeTokenizer.encode_calls == []
         assert rrf_calls == []
 
     def test_public_depths_and_no_sparse_reason(self, monkeypatch, tmp_path):
-        chunks = [_chunk_bge_reranker(f"c{i:02d}", body=f"p{i:02d}") for i in range(25)]
-        index = _index_bge_reranker(chunks)
+        chunks = [_bge_chunk(f"c{i:02d}", body=f"p{i:02d}") for i in range(25)]
+        index = _bge_index(chunks)
         dense = [float(i) for i in range(25)]
         sparse = [1.0] * 25
-        _install_scores_bge_reranker(monkeypatch, dense, sparse)
+        _install_scores(monkeypatch, dense, sparse, rerank=True)
         backend = PairBackend(logits_by_passage={f"p{i:02d}": 0.0 for i in range(25)})
         _install_backend(monkeypatch, tmp_path, backend)
         for depth in (5, 10, 20):
@@ -2980,15 +2698,15 @@ class TestBgeReranker:
             assert "reason" not in data
             scored = [p for _q, passages, _kw in FakeTokenizer.encode_calls for p in passages]
             assert len(scored) == 20
-        empty_sparse = _index_bge_reranker([_chunk_bge_reranker("c0"), _chunk_bge_reranker("c1"), _chunk_bge_reranker("c2")])
-        _install_scores_bge_reranker(monkeypatch, [0.9, 0.8, 0.7], [0.0, 0.0, 0.0])
+        empty_sparse = _bge_index([_bge_chunk("c0"), _bge_chunk("c1"), _bge_chunk("c2")])
+        _install_scores(monkeypatch, [0.9, 0.8, 0.7], [0.0, 0.0, 0.0], rerank=True)
         FakeTokenizer.encode_calls.clear()
         parsed = _public(monkeypatch, empty_sparse)
         assert parsed["data"]["reason"] == "no_sparse_match"
         assert FakeTokenizer.encode_calls == []
 
     def test_canonical_passage_and_query_has_no_prefix(self, monkeypatch, tmp_path):
-        chunk = _chunk_bge_reranker(
+        chunk = _bge_chunk(
             "disc",
             text="TEXT-ONLY",
             body="BODY-ONLY",
@@ -3001,7 +2719,7 @@ class TestBgeReranker:
         backend = PairBackend(logits_by_passage={expected: 1.5, "BODY-ONLY": 9.0, "TEXT-ONLY": 8.0})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, chunk, 0.0)]
-        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        out = _rerank(ranked)
         assert FakeTokenizer.encode_calls
         queries, passages, _kwargs = FakeTokenizer.encode_calls[0]
         assert passages == [expected]
@@ -3012,9 +2730,6 @@ class TestBgeReranker:
 
 
 # --- from test_embedding_recipe.py: Synthetic encoder identity and in-memory embedding tests. No real model.
-MINILM_DIM = 384
-
-
 BGE_MODEL = research._BGE_MODEL_ID
 
 
@@ -3027,12 +2742,6 @@ BGE_REVISION = research._BGE_ENCODER_REVISION
 BGE_QUERY = research._BGE_QUERY_INSTRUCTION
 
 
-CHUNK_A = "synth-embed-a"
-
-
-CHUNK_B = "synth-embed-b"
-
-
 TEXT_A = "zympoly passage solventblend"
 
 
@@ -3040,38 +2749,6 @@ TEXT_B = "helioxane passage solventblend"
 
 
 KB = "synth-embed-lib"
-
-
-def _unit_embedding_recipe(dim: int, axis: int) -> list[float]:
-    row = [0.0] * dim
-    row[axis] = 1.0
-    return row
-
-
-def _chunk_embedding_recipe(chunk_id: str, text: str) -> dict:
-    return {
-        "chunk_id": chunk_id,
-        "text": text,
-        "body": text,
-        "sha256": f"sha-{chunk_id}",
-        "document_id": "D-synth",
-        "title": "Synthetic embed",
-        "source": "synthetic-local",
-    }
-
-
-def _index_embedding_recipe() -> dict:
-    return {
-        "schema": "dissolve.literature-index.v1",
-        "knowledgebase": KB,
-        "documents": [{"document_id": "D-synth", "sha256": "doc-synth", "title": "Synthetic embed"}],
-        "chunks": [_chunk_embedding_recipe(CHUNK_A, TEXT_A), _chunk_embedding_recipe(CHUNK_B, TEXT_B)],
-        "dense": None,
-    }
-
-
-def _prepared() -> list[str]:
-    return [passage_ranking.chunk_sparse_corpus(chunk) for chunk in _index_embedding_recipe()["chunks"]]
 
 
 class FakeSentenceTransformer:
@@ -3159,11 +2836,11 @@ def _run_ingest(monkeypatch, tmp_path, *, model_id, vectors, save_calls):
 
 
 def _fault_vectors(kind: str, dim: int) -> list[list[float]]:
-    good = [_unit_embedding_recipe(dim, 0), _unit_embedding_recipe(dim, 1)]
+    good = [_axis_unit(dim, 0), _axis_unit(dim, 1)]
     if kind == "too_few":
         return [good[0]]
     if kind == "too_many":
-        return [good[0], good[1], _unit_embedding_recipe(dim, 2 % dim)]
+        return [good[0], good[1], _axis_unit(dim, 2 % dim)]
     if kind == "ragged":
         return [good[0], good[1][:-1]]
     if kind == "zero":
@@ -3183,20 +2860,13 @@ def _fault_vectors(kind: str, dim: int) -> list[list[float]]:
     raise AssertionError(kind)
 
 
+@pytest.mark.usefixtures("isolated")
 class TestEmbeddingRecipe:
     """Synthetic encoder identity and in-memory embedding tests. No real model."""
 
-    @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
-        yield {"tmp_path": tmp_path}
-
     def test_bge_constructor_pins_revision_and_cpu(self, monkeypatch):
-        prepared = list(_prepared())
-        fake = _install_fake_st(monkeypatch, output=[_unit_embedding_recipe(BGE_DIM, 0), _unit_embedding_recipe(BGE_DIM, 1)])
+        prepared = [TEXT_A, TEXT_B]
+        fake = _install_fake_st(monkeypatch, output=[_axis_unit(BGE_DIM, 0), _axis_unit(BGE_DIM, 1)])
         model_id, vectors = research._dense_vectors(prepared, BGE_MODEL)
         inits = _init_calls(fake)
         encodes = _encode_calls(fake)
@@ -3209,7 +2879,7 @@ class TestEmbeddingRecipe:
         assert [item.encode("utf-8") for item in received] == [item.encode("utf-8") for item in prepared]
         assert encodes[0][2] == {"normalize_embeddings": True, "show_progress_bar": False}
         assert all(not item.startswith(BGE_QUERY) for item in received)
-        assert vectors == [_unit_embedding_recipe(BGE_DIM, 0), _unit_embedding_recipe(BGE_DIM, 1)]
+        assert vectors == [_axis_unit(BGE_DIM, 0), _axis_unit(BGE_DIM, 1)]
         assert inits[0][1][0] != MINILM_MODEL
 
     def test_output_rounds_to_eight_decimals(self, monkeypatch):
@@ -3220,7 +2890,7 @@ class TestEmbeddingRecipe:
         assert vectors[0][0] == 0.12345679
 
     def test_no_argument_selects_the_pinned_bge_encoder(self, monkeypatch):
-        fake = _install_fake_st(monkeypatch, output=[_unit_embedding_recipe(BGE_DIM, 0)])
+        fake = _install_fake_st(monkeypatch, output=[_axis_unit(BGE_DIM, 0)])
         model_id, _vectors = research._dense_vectors(["alpha"])
         inits = _init_calls(fake)
         assert model_id == BGE_MODEL
@@ -3246,7 +2916,7 @@ class TestEmbeddingRecipe:
         """Every search built a new SentenceTransformer, and each copy stayed in memory until the garbage collector
         ran (with the index re-read, BGE10 serving measured 5.4 GB instead of 3.0 GB, 2026-09-28). Two queries now share
         one encoder."""
-        fake = _install_fake_st(monkeypatch, output=[_unit_embedding_recipe(BGE_DIM, 0)])
+        fake = _install_fake_st(monkeypatch, output=[_axis_unit(BGE_DIM, 0)])
         research._dense_vectors(["alpha"], BGE_MODEL)
         research._dense_vectors(["beta"], BGE_MODEL)
         assert (len(_init_calls(fake)), len(_encode_calls(fake))) == (1, 2)
@@ -3255,7 +2925,7 @@ class TestEmbeddingRecipe:
         saves: list[dict] = []
         result, seen_texts, canonical = _run_ingest(
             monkeypatch, tmp_path, model_id=BGE_MODEL,
-            vectors=[_unit_embedding_recipe(BGE_DIM, 0), _unit_embedding_recipe(BGE_DIM, 1)], save_calls=saves,
+            vectors=[_axis_unit(BGE_DIM, 0), _axis_unit(BGE_DIM, 1)], save_calls=saves,
         )
         assert result["encoder"] == BGE_MODEL and result["documents_added"] == 1
         assert seen_texts == [[PASSAGE_A, PASSAGE_B]], "one batch per paper; passages carry no query instruction"
@@ -3293,9 +2963,6 @@ class TestEmbeddingRecipe:
 
 
 # --- from test_manifest_failclosed.py: Synthetic fail-closed tests for canonical product manifest and sidecar load.
-_OMIT = object()
-
-
 SIDECAR_KB = "t5-promoted-unsealed"
 
 
@@ -3351,16 +3018,6 @@ def _write_gzip_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(path, "wt", encoding="utf-8") as handle:
         json.dump(payload, handle)
-
-
-def _abstention(floor: float) -> dict:
-    return {
-        "statistic": "query_idf_coverage",
-        "percentile": 5,
-        "floor": floor,
-        "calibrated_at": "2020-01-01T00:00:00+00:00",
-        "note": "synthetic-gate",
-    }
 
 
 def _public_search(query: str = QUERY, knowledgebase: str = PRODUCT_KB) -> dict:
@@ -3421,168 +3078,84 @@ BGE_TEXT_B = "helioxane bge solventblend"
 BGE_FLOOR = 0.3698406656908355
 
 
-BGE_QUERY_INSTRUCTION = research._BGE_QUERY_INSTRUCTION
+def _release_index(knowledgebase: str, chunks: list[tuple[str, str]], *, dense: dict | None = None) -> dict:
+    """An index of one-chunk documents, each given as (chunk id, text)."""
+    index = {"schema": INDEX_SCHEMA, "knowledgebase": knowledgebase, "documents": [], "chunks": [], "dense": dense}
+    for chunk_id, text in chunks:
+        document = {"document_id": f"D-{chunk_id}", "title": f"Synthetic {chunk_id}", "source": "synthetic-local"}
+        index["documents"].append({**document, "sha256": hashlib.sha256(chunk_id.encode("utf-8")).hexdigest()})
+        index["chunks"].append({**document, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                                "chunk_id": chunk_id, "text": text, "body": text})
+    return index
 
 
-BGE_PASSAGE_INSTRUCTION = research._BGE_PASSAGE_INSTRUCTION
-
-
-def _unit_profile_routing(dim: int, axis: int) -> list[float]:
-    row = [0.0] * dim
-    row[axis] = 1.0
-    return row
-
-
-def _doc(doc_key: str) -> dict:
-    return {
-        "document_id": f"D-{doc_key}",
-        "sha256": hashlib.sha256(doc_key.encode("utf-8")).hexdigest(),
-        "title": f"Synthetic {doc_key}",
-        "source": "synthetic-local",
-    }
-
-
-def _chunk_profile_routing(chunk_id: str, text: str, doc_key: str) -> dict:
-    return {
-        "chunk_id": chunk_id,
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "document_id": f"D-{doc_key}",
-        "title": f"Synthetic {doc_key}",
-        "source": "synthetic-local",
-        "text": text,
-        "body": text,
-    }
-
-
-def _make_index_profile_routing(
-    knowledgebase: str,
-    chunks: list[tuple[str, str, str]],
-    *,
-    dense: dict | None = None,
-    abstention: object = _OMIT,
-) -> dict:
-    payload: dict = {
-        "schema": INDEX_SCHEMA,
-        "knowledgebase": knowledgebase,
-        "documents": [_doc(doc_key) for _, _, doc_key in chunks],
-        "chunks": [_chunk_profile_routing(chunk_id, text, doc_key) for chunk_id, text, doc_key in chunks],
-        "dense": dense,
-    }
-    if abstention is not _OMIT:
-        payload["abstention"] = abstention
-    return payload
-
-
-def _dense(
-    chunk_ids: list[str],
-    vectors: list[list[float]],
-    *,
-    model: str | None = MINILM_MODEL,
-    dim: int | None = MINILM_DIM,
-    **meta: object,
-) -> dict:
-    block: dict = {
-        "chunk_ids": list(chunk_ids),
-        "vectors": vectors,
-    }
-    if model is not None:
-        block["model"] = model
-    if dim is not None:
-        block["dim"] = dim
-    block.update(meta)
-    return block
-
-
-def _bge_dense_profile_routing(chunk_ids: list[str], axes: list[int], **meta: object) -> dict:
-    meta.setdefault("query_instruction", BGE_QUERY_INSTRUCTION)
-    meta.setdefault("passage_instruction", BGE_PASSAGE_INSTRUCTION)
-    meta.setdefault("encoder_revision", BGE_REVISION)
-    return _dense(
-        chunk_ids,
-        [_unit_profile_routing(BGE_DIM, axis) for axis in axes],
-        model=BGE_MODEL,
-        dim=BGE_DIM,
-        **meta,
-    )
-
-
-def _chunk_ids_profile_routing(index: dict) -> list[str]:
+def _chunk_ids(index: dict) -> list[str]:
     return [str(chunk.get("chunk_id") or "") for chunk in (index.get("chunks") or [])]
 
 
-def _assert_helper_refusal_profile_routing(knowledgebase: str, query: str, paths: list[Path]) -> None:
-    with pytest.raises(document_parse.LiteratureContractError) as caught:
-        research._load_index(knowledgebase)
-    _assert_no_leak(str(caught.value), query, paths)
+#: An index of another paper, put where a careless loader would find it.
+DECOY = [(INDEPENDENT_CHUNK, INDEPENDENT_TEXT)]
 
 
-def _bge_index_payload() -> dict:
-    return _make_index_profile_routing(
-        PRODUCT_KB,
-        [
-            (BGE_CHUNK_A, BGE_TEXT_A, "bge-a"),
-            (BGE_CHUNK_B, BGE_TEXT_B, "bge-b"),
-        ],
-        dense=_bge_dense_profile_routing([BGE_CHUNK_A, BGE_CHUNK_B], [0, 1]),
-    )
-
-
-def _seed_bge(paths: dict, *, relative: bool = False, mutate_manifest=None, mutate_index=None) -> dict:
-    root = paths["tmp_path"] / "bge"
-    index_path = root / "indexes" / "bge.json.gz"
-    payload = _bge_index_payload()
+def _seed_bge(tmp_path: Path, *, relative: bool = False, mutate_manifest=None, mutate_index=None) -> list[Path]:
+    """Write a two-chunk release; the paths of its index and its manifest."""
+    root = tmp_path / "bge"
+    index_path, manifest_path = root / "indexes" / "bge.json.gz", root / "BGE10.manifest.json"
+    dense = _bge_dense([BGE_CHUNK_A, BGE_CHUNK_B])
+    payload = _release_index(PRODUCT_KB, [(BGE_CHUNK_A, BGE_TEXT_A), (BGE_CHUNK_B, BGE_TEXT_B)], dense=dense)
     if mutate_index is not None:
-        payload = mutate_index(payload)
+        mutate_index(payload)
     _write_gzip_json(index_path, payload)
-    manifest_path = root / "BGE10.manifest.json"
-    declared_index = "indexes/bge.json.gz" if relative else str(index_path)
     manifest = {
         "knowledgebase": PRODUCT_KB,
-        "index_path": declared_index,
+        "index_path": "indexes/bge.json.gz" if relative else str(index_path),
         "gzip_sha256": _sha256(index_path),
-        "dense": {
-            "model": BGE_MODEL,
-            "dim": BGE_DIM,
-            "query_instruction": BGE_QUERY_INSTRUCTION,
-            "passage_instruction": BGE_PASSAGE_INSTRUCTION,
-            "encoder_revision": BGE_REVISION,
-            "chunk_ids": [BGE_CHUNK_A, BGE_CHUNK_B],
-        },
+        "dense": {key: value for key, value in _bge_dense([BGE_CHUNK_A, BGE_CHUNK_B]).items() if key != "vectors"},
         "abstention": _abstention(BGE_FLOOR),
     }
     if mutate_manifest is not None:
-        manifest = mutate_manifest(manifest, index_path)
+        mutate_manifest(manifest)
     _write_json(manifest_path, manifest)
-    return {
-        "manifest_path": manifest_path,
-        "index_path": index_path,
-        "payload": payload,
-    }
+    return [index_path, manifest_path]
 
 
+def _assert_release_refused(paths: list[Path]) -> None:
+    """The loader and the public tool refuse, the message gives nothing away, and no file is changed."""
+    before = _snapshot(paths)
+    with pytest.raises(document_parse.LiteratureContractError) as caught:
+        research._load_index(PRODUCT_KB)
+    _assert_no_leak(str(caught.value), QUERY, paths)
+    _assert_public_failure(_public_search(), QUERY, paths)
+    assert _snapshot(paths) == before
+
+
+def _other_recipe(**fields):
+    return lambda payload: payload["dense"].update(fields)
+
+
+def _other_chunk_ids(chunk_ids):
+    return lambda manifest: manifest["dense"].update(chunk_ids=chunk_ids)
+
+
+@pytest.mark.usefixtures("isolated", "no_encoder")
 class TestProfileRouting:
     """Synthetic profile-routing and compatible-dense-union tests. No real corpus."""
 
-    @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
-        monkeypatch.setattr(
-            research,
-            "_dense_vectors",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
-        )
-        yield {"tmp_path": tmp_path}
+    @pytest.fixture
+    def serve(self, isolated, monkeypatch):
+        """Write a release and point the served manifest at it."""
+        def write(**changes) -> list[Path]:
+            paths = _seed_bge(isolated, **changes)
+            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(paths[1]))
+            return paths
 
-    def test_explicit_bge10_selects_manifest_only(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate, relative=True)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        tracked = [bge["index_path"], bge["manifest_path"]]
-        before = _snapshot(tracked)
+        return write
+
+    def test_the_manifest_named_is_the_release_served(self, serve):
+        paths = serve(relative=True)
+        before = _snapshot(paths)
         loaded = research._load_index(PRODUCT_KB)
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
+        assert _chunk_ids(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert loaded["dense"]["chunk_ids"] == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert loaded["dense"]["model"] == BGE_MODEL
         assert loaded["dense"]["dim"] == BGE_DIM
@@ -3592,182 +3165,107 @@ class TestProfileRouting:
         assert parsed["data"]["success"] is True
         assert parsed["data"]["floor"] == round(BGE_FLOOR, 6)
         assert {row["chunk_id"] for row in parsed["data"]["results"]} == {BGE_CHUNK_A}
-        assert _snapshot(tracked) == before
+        assert _snapshot(paths) == before
 
-    @pytest.mark.parametrize(
-        "case",
-        [
-            "empty_env",
-            "missing_file",
-            "malformed",
-            "unreadable",
-            "wrong_digest",
-            "wrong_knowledgebase",
-            "missing_floor",
-            "model_mismatch",
-            "dimension_mismatch",
-            "revision_mismatch",
-            "instruction_mismatch",
-            "index_model_mismatch",
-            "index_dimension_mismatch",
-            "index_revision_mismatch",
-            "index_instruction_mismatch",
-        ],
-    )
-    def test_bge10_manifest_and_recipe_faults(self, case, _isolate, forbid_ranking, monkeypatch):
-        def mutate_manifest(manifest, index_path):
-            if case == "wrong_digest":
-                manifest["gzip_sha256"] = "0" * 64
-                return manifest
-            if case == "wrong_knowledgebase":
-                manifest["knowledgebase"] = SIDECAR_KB
-            elif case == "missing_floor":
-                del manifest["abstention"]
-            elif case == "model_mismatch":
-                manifest["dense"]["model"] = MINILM_MODEL
-            elif case == "dimension_mismatch":
-                manifest["dense"]["dim"] = MINILM_DIM
-            elif case == "revision_mismatch":
-                manifest["dense"]["encoder_revision"] = "deadbeef" * 8
-            elif case == "instruction_mismatch":
-                manifest["dense"]["query_instruction"] = "other instruction: "
-            return manifest
-
-        def mutate_index(payload):
-            if case == "index_model_mismatch":
-                payload["dense"]["model"] = MINILM_MODEL
-            elif case == "index_dimension_mismatch":
-                payload["dense"]["dim"] = MINILM_DIM
-            elif case == "index_revision_mismatch":
-                payload["dense"]["encoder_revision"] = "c" * 40
-            elif case == "index_instruction_mismatch":
-                payload["dense"]["query_instruction"] = "other instruction: "
-            return payload
-
-        index_cases = {
-            "index_model_mismatch",
-            "index_dimension_mismatch",
-            "index_revision_mismatch",
-            "index_instruction_mismatch",
-        }
-        skip_manifest = {
-            "empty_env",
-            "missing_file",
-            "malformed",
-            "unreadable",
-            *index_cases,
-        }
-        bge = _seed_bge(
-            _isolate,
-            relative=True,
-            mutate_manifest=None if case in skip_manifest else mutate_manifest,
-            mutate_index=mutate_index if case in index_cases else None,
-        )
+    @pytest.mark.parametrize("case", ["empty_env", "missing_file", "malformed", "unreadable"])
+    def test_a_manifest_that_cannot_be_read_is_refused(self, case, serve, forbid_ranking, monkeypatch):
+        index_path, manifest_path = serve(relative=True)
         if case == "empty_env":
             monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", "  ")
         elif case == "missing_file":
-            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"].with_name("absent.json")))
+            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(manifest_path.with_name("absent.json")))
         elif case == "malformed":
-            bge["manifest_path"].write_text("{", encoding="utf-8")
-            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        elif case == "unreadable":
-            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
+            manifest_path.write_text("{", encoding="utf-8")
+        else:
             real = Path.read_text
 
             def fake_read(self, *args, **kwargs):
-                if self.resolve() == bge["manifest_path"].resolve():
+                if self.resolve() == manifest_path.resolve():
                     raise OSError("injected")
                 return real(self, *args, **kwargs)
 
             monkeypatch.setattr(Path, "read_text", fake_read)
-        else:
-            monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        tracked = [bge["index_path"], bge["manifest_path"]]
-        before = _snapshot(tracked)
-        _assert_helper_refusal_profile_routing(PRODUCT_KB, QUERY, tracked)
-        _assert_public_failure(_public_search(), QUERY, tracked)
-        assert _snapshot(tracked) == before
+        _assert_release_refused([index_path, manifest_path])
 
-    def test_relative_index_path_ignores_cwd(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate, relative=True)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        cwd = _isolate["tmp_path"] / "other-cwd"
+    @pytest.mark.parametrize("mutate", [
+        pytest.param(lambda manifest: manifest.update(gzip_sha256="0" * 64), id="wrong_digest"),
+        pytest.param(lambda manifest: manifest.update(knowledgebase=SIDECAR_KB), id="wrong_knowledgebase"),
+        pytest.param(lambda manifest: manifest.pop("abstention"), id="missing_floor"),
+        pytest.param(_other_recipe(model=MINILM_MODEL), id="model"),
+        pytest.param(_other_recipe(dim=384), id="dimension"),
+        pytest.param(_other_recipe(encoder_revision="deadbeef" * 8), id="revision"),
+        pytest.param(_other_recipe(query_instruction="other instruction: "), id="instruction"),
+        pytest.param(lambda manifest: manifest["dense"].pop("chunk_ids"), id="chunk_ids_missing"),
+        pytest.param(_other_chunk_ids(None), id="chunk_ids_null"),
+        pytest.param(_other_chunk_ids(BGE_CHUNK_A), id="chunk_ids_wrong_type"),
+        pytest.param(_other_chunk_ids([BGE_CHUNK_A, BGE_CHUNK_B, BGE_CHUNK_A]), id="chunk_ids_duplicate"),
+        pytest.param(_other_chunk_ids([BGE_CHUNK_A]), id="chunk_ids_missing_member"),
+        pytest.param(_other_chunk_ids([BGE_CHUNK_A, BGE_CHUNK_B, INDEPENDENT_CHUNK]), id="chunk_ids_extra_member"),
+        pytest.param(_other_chunk_ids([BGE_CHUNK_B, BGE_CHUNK_A]), id="chunk_ids_reordered"),
+    ])
+    def test_a_manifest_that_does_not_fit_its_index_is_refused(self, mutate, serve, forbid_ranking):
+        _assert_release_refused(serve(relative=True, mutate_manifest=mutate))
+
+    @pytest.mark.parametrize("fields", [
+        {"model": MINILM_MODEL}, {"dim": 384}, {"encoder_revision": "c" * 40}, {"query_instruction": "other instruction: "},
+    ])
+    def test_an_index_of_another_recipe_is_refused(self, fields, serve, forbid_ranking):
+        _assert_release_refused(serve(relative=True, mutate_index=_other_recipe(**fields)))
+
+    def test_relative_index_path_ignores_cwd(self, serve, isolated, monkeypatch):
+        cwd = isolated / "other-cwd"
         decoy = cwd / "indexes" / "bge.json.gz"
-        _write_gzip_json(
-            decoy,
-            _make_index_profile_routing(PRODUCT_KB, [(INDEPENDENT_CHUNK, INDEPENDENT_TEXT, "decoy")]),
-        )
+        _write_gzip_json(decoy, _release_index(PRODUCT_KB, DECOY))
+        tracked = [*serve(relative=True), decoy]
         monkeypatch.chdir(cwd)
-        tracked = [bge["index_path"], bge["manifest_path"], decoy]
         before = _snapshot(tracked)
-        loaded = research._load_index(PRODUCT_KB)
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert INDEPENDENT_CHUNK not in _chunk_ids_profile_routing(loaded)
+        assert _chunk_ids(research._load_index(PRODUCT_KB)) == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert _snapshot(tracked) == before
 
-    def test_alias_save_protection_on_the_served_release(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        alias_dir = _isolate["tmp_path"] / "aliases"
-        alias_dir.mkdir()
-        selected_alias = alias_dir / "selected.json.gz"
-        selected_alias.symlink_to(bge["index_path"].resolve())
-        payload = _make_index_profile_routing(INDEPENDENT_KB, [(INDEPENDENT_CHUNK, INDEPENDENT_TEXT, "independent")])
-        tracked = [bge["index_path"], selected_alias]
-        before = _snapshot(tracked)
-        monkeypatch.setattr(research, "_index_path", lambda knowledgebase: selected_alias)
+    def test_alias_save_protection_on_the_served_release(self, serve, isolated, monkeypatch):
+        index_path, _manifest_path = serve()
+        alias = isolated / "selected.json.gz"
+        alias.symlink_to(index_path.resolve())
+        before = _snapshot([index_path, alias])
+        monkeypatch.setattr(research, "_index_path", lambda knowledgebase: alias)
         with pytest.raises(document_parse.LiteratureContractError) as selected:
-            research._save_index(payload)
+            research._save_index(_release_index(INDEPENDENT_KB, DECOY))
         assert selected.value.code == "protected_serving_index"
-        assert _snapshot(tracked) == before
+        assert _snapshot([index_path, alias]) == before
 
-    def test_unset_manifest_serves_the_working_release_else_the_shipped_one(self, _isolate, monkeypatch):
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
+    def test_unset_manifest_serves_the_working_release_else_the_shipped_one(self, isolated):
         assert research._declared_bge10_manifest_path() == research._SHIPPED_CORPUS_DIR / "manifest.json"
-        bge = _seed_bge(_isolate, relative=True)
-        working = _isolate["tmp_path"] / "working-corpus"
-        shutil.copytree(bge["manifest_path"].parent, working)
-        (working / bge["manifest_path"].name).rename(working / "manifest.json")
+        _index_path, manifest_path = _seed_bge(isolated, relative=True)
+        working = isolated / "working-corpus"
+        shutil.copytree(manifest_path.parent, working)
+        (working / manifest_path.name).rename(working / "manifest.json")
         assert research._declared_bge10_manifest_path() == working / "manifest.json"
-        assert _chunk_ids_profile_routing(research._load_index(PRODUCT_KB)) == [BGE_CHUNK_A, BGE_CHUNK_B]
+        assert _chunk_ids(research._load_index(PRODUCT_KB)) == [BGE_CHUNK_A, BGE_CHUNK_B]
 
-    def test_the_shipped_release_loads_and_validates(self, monkeypatch):
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
+    def test_the_shipped_release_loads_and_validates(self):
         index = research._load_index(PRODUCT_KB)
         assert (len(index["documents"]), len(index["chunks"])) == (89, 4432)
         assert research._is_bge_recipe(index["dense"])
         assert index["abstention"]["floor"] == corpus.ABSTENTION["floor"]
 
-    def test_bge10_does_not_fallback_to_research_home(self, _isolate, monkeypatch):
-        home = _isolate["tmp_path"] / "research-home"
-        decoy = home / f"{PRODUCT_KB}.json.gz"
-        _write_gzip_json(
-            decoy,
-            _make_index_profile_routing(PRODUCT_KB, [(INDEPENDENT_CHUNK, INDEPENDENT_TEXT, "decoy")]),
-        )
-        bge = _seed_bge(_isolate)
+    def test_bge10_does_not_fallback_to_research_home(self, serve, isolated, monkeypatch):
+        home = isolated / "research-home"
+        _write_gzip_json(home / f"{PRODUCT_KB}.json.gz", _release_index(PRODUCT_KB, DECOY))
         monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(home))
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        loaded = research._load_index(PRODUCT_KB)
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert INDEPENDENT_CHUNK not in _chunk_ids_profile_routing(loaded)
+        serve()
+        assert _chunk_ids(research._load_index(PRODUCT_KB)) == [BGE_CHUNK_A, BGE_CHUNK_B]
 
-    def test_bge10_digest_read_swap_never_returns_replacement(self, _isolate, monkeypatch):
-        bge = _seed_bge(_isolate)
-        replacement = _make_index_profile_routing(
-            PRODUCT_KB,
-            [(INDEPENDENT_CHUNK, INDEPENDENT_TEXT, "swap")],
-            dense=_bge_dense_profile_routing([INDEPENDENT_CHUNK], [5]),
-        )
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
+    def test_bge10_digest_read_swap_never_returns_replacement(self, serve, monkeypatch):
+        index_path, _manifest_path = serve()
+        replacement = _release_index(PRODUCT_KB, DECOY, dense=_bge_dense([INDEPENDENT_CHUNK]))
         real_read = Path.read_bytes
-        swapped = {"done": False}
+        swapped = []
 
         def fake_read(self, *args, **kwargs):
             data = real_read(self, *args, **kwargs)
-            if self.resolve() == bge["index_path"].resolve() and not swapped["done"]:
-                swapped["done"] = True
-                _write_gzip_json(bge["index_path"], replacement)
+            if self.resolve() == index_path.resolve() and not swapped:
+                swapped.append(self)
+                _write_gzip_json(index_path, replacement)
             return data
 
         monkeypatch.setattr(Path, "read_bytes", fake_read)
@@ -3775,91 +3273,40 @@ class TestProfileRouting:
             loaded = research._load_index(PRODUCT_KB)
         except document_parse.LiteratureContractError:
             return
-        assert _chunk_ids_profile_routing(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
-        assert INDEPENDENT_CHUNK not in _chunk_ids_profile_routing(loaded)
+        assert _chunk_ids(loaded) == [BGE_CHUNK_A, BGE_CHUNK_B]
         assert loaded["dense"]["chunk_ids"] == [BGE_CHUNK_A, BGE_CHUNK_B]
 
-    def test_bge10_corrupt_compression_refuses(self, _isolate, forbid_ranking, monkeypatch):
-        bge = _seed_bge(_isolate)
-        bge["index_path"].write_bytes(b"not-gzip")
-        manifest = json.loads(bge["manifest_path"].read_text(encoding="utf-8"))
-        manifest["gzip_sha256"] = _sha256(bge["index_path"])
-        _write_json(bge["manifest_path"], manifest)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        tracked = [bge["index_path"], bge["manifest_path"]]
-        before = _snapshot(tracked)
-        _assert_helper_refusal_profile_routing(PRODUCT_KB, QUERY, tracked)
-        _assert_public_failure(_public_search(), QUERY, tracked)
-        assert _snapshot(tracked) == before
+    def test_bge10_corrupt_compression_refuses(self, serve, forbid_ranking):
+        index_path, manifest_path = serve()
+        index_path.write_bytes(b"not-gzip")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _write_json(manifest_path, {**manifest, "gzip_sha256": _sha256(index_path)})
+        _assert_release_refused([index_path, manifest_path])
 
-    def test_the_served_index_is_parsed_once_and_still_hashed_every_call(self, _isolate, monkeypatch):
+    def test_the_served_index_is_parsed_once_and_still_hashed_every_call(self, serve, forbid_ranking, monkeypatch):
         """Every search re-read, re-hashed and re-parsed the whole release (0.38 s) and left a new copy behind. The
         parsed index is now kept for the same bytes under the same manifest, but the file is still hashed on every call,
         so a release damaged after it was loaded is refused as before."""
-        bge = _seed_bge(_isolate)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
+        index_path, manifest_path = serve()
         parsed: list[int] = []
         parse = research._parse_served_index
         monkeypatch.setattr(research, "_parse_served_index", lambda raw: parsed.append(len(raw)) or parse(raw))
         first = research._load_index(PRODUCT_KB)
         assert research._load_index(PRODUCT_KB) is first and len(parsed) == 1
-        bge["index_path"].write_bytes(bge["index_path"].read_bytes() + b"\n")
-        _assert_helper_refusal_profile_routing(PRODUCT_KB, QUERY, [bge["index_path"], bge["manifest_path"]])
+        index_path.write_bytes(index_path.read_bytes() + b"\n")
+        _assert_release_refused([index_path, manifest_path])
 
-    def test_the_served_vectors_are_the_releases_doubles_held_compactly(self, _isolate, monkeypatch):
+    def test_the_served_vectors_are_the_releases_doubles_held_compactly(self, serve):
         """The 89-paper release's vectors took about 110 MB as lists of Python floats. The served index holds the same
         doubles as arrays; growing a release from it still writes plain lists."""
-        from array import array
-
-        bge = _seed_bge(_isolate)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        stored = json.loads(gzip.decompress(bge["index_path"].read_bytes()))["dense"]["vectors"]
+        index_path, _manifest_path = serve()
+        stored = json.loads(gzip.decompress(index_path.read_bytes()))["dense"]["vectors"]
         loaded = research._load_index(PRODUCT_KB)
         rows = loaded["dense"]["vectors"]
         assert all(isinstance(row, array) and row.typecode == "d" for row in rows)
         assert [list(row) for row in rows] == stored
         grown = corpus.build_index([], PRODUCT_KB, previous=loaded)
         assert json.loads(json.dumps(grown["dense"]["vectors"])) == stored
-
-    @pytest.mark.parametrize(
-        "case",
-        [
-            "missing",
-            "null",
-            "wrong_type",
-            "duplicate",
-            "missing_member",
-            "extra_member",
-            "reordered",
-        ],
-    )
-    def test_bge10_manifest_chunk_ids_required_against_index(self, case, _isolate, forbid_ranking, monkeypatch):
-        def mutate_manifest(manifest, index_path):
-            if case == "missing":
-                del manifest["dense"]["chunk_ids"]
-            elif case == "null":
-                manifest["dense"]["chunk_ids"] = None
-            elif case == "wrong_type":
-                manifest["dense"]["chunk_ids"] = BGE_CHUNK_A
-            elif case == "duplicate":
-                manifest["dense"]["chunk_ids"] = [BGE_CHUNK_A, BGE_CHUNK_B, BGE_CHUNK_A]
-            elif case == "missing_member":
-                manifest["dense"]["chunk_ids"] = [BGE_CHUNK_A]
-            elif case == "extra_member":
-                manifest["dense"]["chunk_ids"] = [BGE_CHUNK_A, BGE_CHUNK_B, INDEPENDENT_CHUNK]
-            else:
-                manifest["dense"]["chunk_ids"] = [BGE_CHUNK_B, BGE_CHUNK_A]
-            return manifest
-
-        bge = _seed_bge(_isolate, mutate_manifest=mutate_manifest)
-        monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
-        tracked = [bge["index_path"], bge["manifest_path"]]
-        before = _snapshot(tracked)
-        _assert_helper_refusal_profile_routing(PRODUCT_KB, QUERY, tracked)
-        _assert_public_failure(_public_search(), QUERY, tracked)
-        assert _snapshot(tracked) == before
-
-
 
 # --- W5: the acceptance observer over the public tool (FINAL_RAG_EVALUATION_CONTRACT v3 §2 and §7).
 #
@@ -3871,7 +3318,7 @@ class TestProfileRouting:
 def _observer_index(count: int = 26, *, floor: float | None = None, match: bool = True) -> dict:
     """`count` chunks: enough that a depth-50 export runs past both the tool's cap of 20 and the rerank window."""
     text = MATCH_TEXT if match else NOMATCH_TEXT
-    return _index_bge_fusion([_chunk_bge_fusion(f"o{n:02d}", text=text) for n in range(count)], floor=floor)
+    return _bge_index([_bge_chunk(f"o{n:02d}", text=text) for n in range(count)], floor=floor)
 
 
 def _install_sparse(monkeypatch, sparse):
@@ -3915,22 +3362,11 @@ class TestAcceptanceObserver:
     """Synthetic observer tests. No real corpus, encoder or reranker."""
 
     @pytest.fixture(autouse=True)
-    def _isolate(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
-        monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
+    def _served_as_measured(self, ranking_only, monkeypatch):
         monkeypatch.delenv("DISSOLVE_BGE_ONNX_INT8", raising=False)
         monkeypatch.setenv("DISSOLVE_PAIR_RERANK", "off")
         # The contract's served tool is the paper's R3, which applied the gate (DISSOLVE_LITERATURE_GATE=on).
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")
-        monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
-        monkeypatch.setattr(
-            research, "_dense_vectors",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
-        )
-        yield tmp_path
 
     def test_the_observer_and_the_tool_read_one_ranking(self, monkeypatch):
         """Every depth the tool answers is a prefix of the observation, and the observation runs past the tool's cap."""

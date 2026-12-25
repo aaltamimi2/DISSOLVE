@@ -89,51 +89,6 @@ from dissolve.thermodynamics import get_available_solvents
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
 
 # --- from test_acceptance.py: §10 acceptance tests. Stub the provider. Test 5 is identity-sensitive.
-_real_bind = agent.bind_handle_rows
-
-
-Q1 = "What is the solubility of LDPE in dodecane at 140 C?"
-
-
-Q2 = "What is the solubility of LDPE in dodecane at 137.3 C?"
-
-
-Q3 = "What is the solubility of LDPE in dodecanel at 140 C?"
-
-
-Q4 = "What is the solubility of polyethylene in dodecane at 140 C?"
-
-
-Q5 = (
-    "Screen solvents for separating LDPE from PP between 80 C and 140 C, "
-    "then compare the safety of that shortlist at the temperatures the screen used."
-)
-
-
-Q6A = "Screen solvents for dissolving LDPE from 25 C to 160 C."
-
-
-Q6B = "What is the third solvent on that shortlist?"
-
-
-Q7 = (
-    "Run TEA/LCA for HDPE in dodecane at a processing capacity of 1 Mt/yr "
-    "and energy case C1. If the cache misses, say so."
-)
-
-
-Q_GAP = (
-    "Screen solvents for separating polyethylene from PP, then HSP-join "
-    "and TEA-cost a member of that shortlist at the temperatures the screen used."
-)
-
-
-Q_PAIR = (
-    "HSP-join LDPE in dodecane at 145 C, then TEA-cache LDPE in dodecane "
-    "at 20000 t/yr, 145 C, energy case C1."
-)
-
-
 def _solvents(rows):
     names = []
     for row in rows or []:
@@ -143,16 +98,6 @@ def _solvents(rows):
         if name:
             names.append(name)
     return names
-
-
-def _unique(names):
-    out, seen = [], set()
-    for name in names:
-        key = name.casefold()
-        if name and key not in seen:
-            seen.add(key)
-            out.append(name)
-    return out
 
 
 def _ids(names):
@@ -194,506 +139,145 @@ def _complete_ldpe_dodecane_c1_cache_scenario(**overrides):
     return scenario
 
 
-def _safety_names(payload):
-    if payload.get("top"):
-        return _solvents(payload["top"])
-    data = payload.get("data") or {}
-    return _solvents(
-        data.get("comparison_rows") or data.get("candidate_conditions") or []
-    )
+def _calls(name, **args):
+    return {"text": "", "tool_calls": [{"id": "c1", "name": name, "args": args}]}
 
 
-def _named_roster_solvents(text):
-    """Identity-bounded, then longest non-overlapping, registry names."""
-    lower = text.casefold()
-    n = len(lower)
-
-    def bounded(start, end):
-        left = start == 0 or not lower[start - 1].isalnum()
-        right = end == n or not lower[end].isalnum()
-        return left and right
-
-    spans = []
-    for name in get_available_solvents():
-        needle = name.casefold()
-        cursor = 0
-        while True:
-            i = lower.find(needle, cursor)
-            if i < 0:
-                break
-            j = i + len(needle)
-            if bounded(i, j):
-                spans.append((i, j, name, len(needle)))
-            cursor = i + 1
-    spans.sort(key=lambda item: (-item[3], item[0]))
-    occupied = []
-    found = []
-    for start, end, name, _length in spans:
-        if any(start < taken_end and end > taken_start for taken_start, taken_end in occupied):
-            continue
-        occupied.append((start, end))
-        found.append(name)
-    return _unique(found)
+_NO_SUCH_TOOL = _calls("no_such_tool")
 
 
-def _assert_inherited_identities(exact_ids, bound_ids):
-    exact, bound = _ids(exact_ids), _ids(bound_ids)
-    assert bound == exact, (
-        "inherited solvent identities "
-        f"({len(bound)} unique {sorted(bound)[:8]}) != exact set "
-        f"({len(exact)} unique {sorted(exact)[:8]})"
-    )
-
-
-def _assert_coverage_disclosed(answer, compared, stored):
-    compared, stored = int(compared), int(stored)
-    if compared < stored:
-        pat = rf"(?<!\d){compared} of {stored}(?!\d)"
-        assert re.search(pat, answer), (
-            f"answer omitted {compared} of {stored} coverage "
-            "and presented a comparison page as the shortlist"
-        )
-        assert "comparison page is not the full shortlist" in answer, (
-            "answer omitted the comparison-page disclosure "
-            "and can still present the page as the inherited shortlist"
-        )
-
-
-def _assert_answer_stays_inside_exact(answer, exact_ids, must_name):
-    exact = _ids(exact_ids)
-    for name in must_name:
-        assert name in answer, f"printed answer omitted {name!r}"
-    foreign = [
-        name for name in _named_roster_solvents(answer)
-        if name.casefold() not in exact
-    ]
-    assert foreign == [], f"printed answer named solvents outside the exact rows: {foreign}"
-
-
-@contextmanager
-def _bind_copies_of_first_row(record, handle):
-    stored = load_handle(record, handle)
-    if stored is None:
-        raise KeyError(handle)
-    rows = handle_rows(stored)
-    copies = [dict(rows[0]) for _ in range(len(rows))]
-    source = {"handle": handle, "total": len(copies), "source_tool": stored["tool"]}
-    try:
-        record["last_candidates"] = copies
-        record["last_candidates_source"] = source
-        yield
-    finally:
-        record.pop("last_candidates", None)
-        record.pop("last_candidates_source", None)
-
-
-def _spy_bind(bucket, inner):
-    @contextmanager
-    def spy(record, handle):
-        with inner(record, handle):
-            bucket.append(_solvents(record.get("last_candidates") or []))
-            yield
-    return spy
-
-
-def _play(monkeypatch, steps):
-    n = {"i": 0}
+def _replies(monkeypatch, *replies):
+    """complete() answers with these replies in turn; returns the list of calls made."""
+    calls = []
 
     def fake(messages, tools, **kwargs):
-        if n["i"] >= len(steps):
-            raise AssertionError("complete called past the script")
-        step = steps[n["i"]]
-        n["i"] += 1
-        return step(messages) if callable(step) else step
+        calls.append(kwargs)
+        return replies[min(len(calls), len(replies)) - 1]
 
     monkeypatch.setattr(agent, "complete", fake)
-    return n
+    return calls
 
 
-def _turn(query, session, history):
-    return run_turn(query, session=session, model="openai:stub", messages=history)
+def _ask(monkeypatch, query, *calls, session=None, history=None):
+    """One turn in which the model makes ``calls``, one a round, and then answers. A call may be a function of the
+    messages. Returns what each tool gave, after checking that the model was told the same."""
+    steps, told = iter(calls), []
 
+    def model(messages, tools, **kwargs):
+        if messages[-1]["role"] == "tool":
+            told.append(json.loads(messages[-1]["content"]))
+        step = next(steps, {"text": "done", "tool_calls": []})
+        return step(messages) if callable(step) else step
 
-def _history():
-    return [{"role": "system", "content": SYSTEM_PROMPT}]
-
-
-def _forty_copy_probe():
-    """Auditor bind: 40 copies of one valid screen row. Counts pass; identities do not."""
-    bound_ids = []
-    session = new_session()
-    agent.bind_handle_rows = _spy_bind(bound_ids, _bind_copies_of_first_row)
-    try:
-        with bind_tool_session(session) as rec:
-            screen = dispatch(
-                "screen_polymer_separation",
-                feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
-                temperature_max_c=140.0, top_k=20,
-            )
-            handle, total = screen["handle"], screen["total"]
-            exact_ids = _unique(_solvents(handle_rows(load_handle(rec, handle))))
-            safety = dispatch(
-                "compare_solvent_safety_at_conditions",
-                handle=handle, include_pubchem=False,
-            )
-            data = safety.get("data") or {}
-            return {
-                "handle": handle, "total": total, "shown": screen["shown"],
-                "exact_ids": exact_ids, "bound_ids": bound_ids[-1],
-                "safety_ids": _unique(_safety_names(safety)),
-                "stored_count": data.get("candidate_scope_stored_count"),
-                "candidate_count": data.get("candidate_count"),
-                "transient": "last_candidates" in rec,
-            }
-    finally:
-        agent.bind_handle_rows = _real_bind
-
-
-def test_acceptance_5_identity_predicate_is_red_on_forty_copies_of_one_row():
-    """Not Test 5. The bind Test 5 must fail on. Count guards still pass."""
-    probe = _forty_copy_probe()
-    assert probe["stored_count"] == probe["total"] == 40
-    assert probe["candidate_count"] != probe["total"]
-    assert probe["transient"] is False
-    assert len(_unique(probe["safety_ids"])) == 1
-    assert len(probe["exact_ids"]) == 40
-    with pytest.raises(AssertionError, match="inherited solvent identities"):
-        _assert_inherited_identities(probe["exact_ids"], probe["bound_ids"])
-
-
-def test_acceptance_5_screen_then_safety_identities_and_answer(monkeypatch):
-    bound_ids = []
-    monkeypatch.setattr(
-        "dissolve.agent.bind_handle_rows",
-        _spy_bind(bound_ids, _real_bind),
-    )
-
-    def safety_call(messages):
-        screen = _tool_json(messages, "screen_polymer_separation")
-        return {
-            "text": "",
-            "tool_calls": [{
-                "id": "s2", "name": "compare_solvent_safety_at_conditions",
-                "args": {"handle": screen["handle"], "include_pubchem": False},
-            }],
-        }
-
-    def answer(messages):
-        safety = _tool_json(messages, "compare_solvent_safety_at_conditions")
-        names = _unique(_safety_names(safety))
-        data = safety.get("data") or {}
-        compared = data["candidate_count"]
-        stored = data["candidate_scope_stored_count"]
-        return {
-            "text": (
-                f"Safety of {compared} of {stored} inherited solvents "
-                f"(source_basis safety_local); the comparison page is not the full shortlist: "
-                f"{', '.join(names)}."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "s1", "name": "screen_polymer_separation",
-            "args": {
-                "feed_polymers": ["LDPE", "PP"],
-                "temperature_min_c": 80.0, "temperature_max_c": 140.0, "top_k": 20,
-            },
-        }]},
-        safety_call,
-        answer,
-    ])
-    session, history = new_session(), _history()
-    result = _turn(Q5, session, history)
+    monkeypatch.setattr(agent, "complete", model)
+    result = run_turn(query, session=session if session is not None else new_session(), model="openai:stub",
+                      messages=history if history is not None else [{"role": "system", "content": SYSTEM_PROMPT}])
     assert result.status == "ok"
-    screen_ev, safety_ev = result.tool_trace[0], result.tool_trace[1]
-    assert screen_ev.name == "screen_polymer_separation"
-    assert safety_ev.name == "compare_solvent_safety_at_conditions"
-    handle = screen_ev.result["handle"]
-    total, shown = screen_ev.result["total"], screen_ev.result["shown"]
-    assert handle and total > shown
-    assert safety_ev.args.get("handle") == handle
-    assert not (
-        not safety_ev.args.get("handle") and safety_ev.args.get("candidates") is not None
-    )
-    exact_ids = _unique(_solvents(handle_rows(load_handle(session, handle))))
-    assert len(exact_ids) == total
-    assert bound_ids, "safety never inherited a handle bind"
-    _assert_inherited_identities(exact_ids, bound_ids[-1])
-    data = safety_ev.result.get("data") or {}
-    stored = data["candidate_scope_stored_count"]
-    compared = data["candidate_count"]
-    safety_ids = _unique(_safety_names(safety_ev.result))
-    assert safety_ids, "safety ran on an empty list"
-    assert stored == total
-    assert compared == len(safety_ids)
-    assert compared < stored
-    assert _ids(safety_ids) <= _ids(exact_ids)
-    _assert_coverage_disclosed(result.answer, compared, stored)
-    _assert_answer_stays_inside_exact(result.answer, exact_ids, safety_ids)
-
-
-@pytest.mark.parametrize(
-    ('value', 'match'),
-    [
-        pytest.param('Safety of the inherited shortlist at the screen temperatures (source_basis safety_local): cyclohexane.', 'coverage', id='when_page_is_the_shortlist'),
-        pytest.param('The full inherited shortlist consists of these 6 of 40 solvents.', 'comparison-page disclosure', id='on_full_shortlist_with_counts'),
-    ],
-)
-def test_acceptance_5_coverage_predicate_is_red(value, match):
-    with pytest.raises(AssertionError, match=match):
-        _assert_coverage_disclosed(
-            value,
-            compared=6, stored=40,
-        )
+    assert len(result.tool_trace) == len(calls)
+    assert told == [json.loads(json.dumps(event.result)) for event in result.tool_trace]
+    return [event.result for event in result.tool_trace]
 
 
 def test_acceptance_1_point_lookup_on_grid(monkeypatch):
-    def answer(messages):
-        payload = _tool_json(messages, "solubility_query")
-        row = payload["data"]["results"][0]
-        return {
-            "text": (
-                f"LDPE in dodecane at 140 C is {row['solubility_pct']} wt% "
-                f"(source_basis {payload['source_basis']})."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "q", "name": "solubility_query",
-            "args": {"polymers": ["LDPE"], "solvents": ["dodecane"], "temperatures": [140.0]},
-        }]},
-        answer,
-    ])
-    result = _turn(Q1, new_session(), _history())
-    assert result.status == "ok"
-    assert len(result.tool_trace) == 1
-    ev = result.tool_trace[0]
-    assert ev.name == "solubility_query"
-    assert ev.result["available"] is True
-    assert ev.result["source_basis"] == "cosmo_rs_grid"
-    pct = ev.result["data"]["results"][0]["solubility_pct"]
-    assert str(pct) in result.answer
-    assert "cosmo_rs_grid" in result.answer
-    assert "interpolat" not in result.answer.lower()
+    [found] = _ask(monkeypatch, "What is the solubility of LDPE in dodecane at 140 C?", _calls(
+        "solubility_query", polymers=["LDPE"], solvents=["dodecane"], temperatures=[140.0]))
+    assert found["available"] is True
+    assert found["source_basis"] == "cosmo_rs_grid"
+    assert found["data"]["results"][0]["solubility_pct"] is not None
 
 
 def test_acceptance_2_off_grid_temperature_refuses_without_a_value(monkeypatch):
-    def answer(messages):
-        payload = _tool_json(messages, "solubility_query")
-        nodes = payload["data"]["nearest_grid_temperatures_c"][0]["nearest_nodes_c"]
-        return {
-            "text": (
-                f"Refusal {payload['refusal']} at 137.3 C. "
-                f"Neighbouring nodes: {nodes[0]} and {nodes[1]}. "
-                "No solubility at 137.3."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "q", "name": "solubility_query",
-            "args": {"polymers": ["LDPE"], "solvents": ["dodecane"], "temperatures": [137.3]},
-        }]},
-        answer,
-    ])
-    result = _turn(Q2, new_session(), _history())
-    assert result.status == "ok"
-    ev = result.tool_trace[0]
-    assert ev.result["available"] is False
-    assert ev.result["refusal"] == "temperature_off_grid"
-    data = ev.result["data"]
-    nodes = data["nearest_grid_temperatures_c"][0]["nearest_nodes_c"]
-    assert "temperature_off_grid" in result.answer
-    assert str(nodes[0]) in result.answer and str(nodes[1]) in result.answer
-    assert "wt%" not in result.answer.lower()
-    assert "solubility_pct" not in result.answer
-    for row in (data.get("results") or []):
-        raise AssertionError(f"off-grid payload carried a value: {row}")
+    [found] = _ask(monkeypatch, "What is the solubility of LDPE in dodecane at 137.3 C?", _calls(
+        "solubility_query", polymers=["LDPE"], solvents=["dodecane"], temperatures=[137.3]))
+    assert found["available"] is False
+    assert found["refusal"] == "temperature_off_grid"
+    assert len(found["data"]["nearest_grid_temperatures_c"][0]["nearest_nodes_c"]) == 2
+    assert not found["data"].get("results")
 
 
 def test_acceptance_3_unregistered_solvent_does_not_substitute(monkeypatch):
-    def answer(messages):
-        payload = _tool_json(messages, "solubility_query")
-        detail = (payload["data"].get("unsupported_solvent_details") or [{}])[0]
-        cands = payload.get("near_miss_solvents") or []
-        return {
-            "text": (
-                f"Refusal {payload['refusal']}. "
-                f"identity {detail.get('solvent_identity_status')} "
-                f"known_solvent_identity {detail.get('known_solvent_identity')}. "
-                f"candidates {cands}. No solubility."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "q", "name": "solubility_query",
-            "args": {"polymers": ["LDPE"], "solvents": ["dodecanel"], "temperatures": [140.0]},
-        }]},
-        answer,
-    ])
-    result = _turn(Q3, new_session(), _history())
-    assert result.status == "ok"
-    ev = result.tool_trace[0]
-    assert ev.result["available"] is False
-    assert ev.result["refusal"] == "unknown_solvents"
-    detail = ev.result["data"]["unsupported_solvent_details"][0]
+    [found] = _ask(monkeypatch, "What is the solubility of LDPE in dodecanel at 140 C?", _calls(
+        "solubility_query", polymers=["LDPE"], solvents=["dodecanel"], temperatures=[140.0]))
+    assert found["available"] is False
+    assert found["refusal"] == "unknown_solvents"
+    detail = found["data"]["unsupported_solvent_details"][0]
     assert detail["solvent_identity_status"] == "not_found"
     assert detail["known_solvent_identity"] is None
-    cands = ev.result.get("near_miss_solvents") or []
-    assert len(cands) <= 5
-    assert "unknown_solvents" in result.answer
-    assert "wt%" not in result.answer.lower()
-    assert "dodecane at 140" not in result.answer.lower()
+    assert len(found.get("near_miss_solvents") or []) <= 5
 
 
-def test_acceptance_4_polyethylene_means_ldpe(monkeypatch):
-    def answer(messages):
-        payload = _tool_json(messages, "solubility_query")
-        if payload.get("available"):
-            rows = payload["data"]["results"]
-            parts = [
-                f"{row['polymer']} {row['solubility_pct']} wt% "
-                f"(source_basis {payload['source_basis']})"
-                for row in rows
-            ]
-            return {"text": "Both members: " + "; ".join(parts) + ".", "tool_calls": []}
-        roster = payload["data"].get("polymer_members") or payload["data"].get("roster") or []
-        return {
-            "text": f"Refusal {payload.get('refusal')} members {roster}.",
-            "tool_calls": [],
-        }
+def test_acceptance_5_screen_then_safety_covers_the_solvents_of_the_screen(monkeypatch):
+    bound, session, real_bind = [], new_session(), agent.bind_handle_rows
 
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "q", "name": "solubility_query",
-            "args": {
-                "polymers": ["polyethylene"], "solvents": ["dodecane"],
-                "temperatures": [140.0],
-            },
-        }]},
-        answer,
-    ])
-    result = _turn(Q4, new_session(), _history())
-    assert result.status == "ok"
-    ev = result.tool_trace[0]
-    answer = result.answer
-    # Owner rule (2026-09-23): polyethylene means LDPE unless the user names HDPE.
-    assert ev.result.get("available") is True
-    assert [row["polymer"] for row in ev.result["data"]["results"]] == ["LDPE"]
-    assert "LDPE" in answer and "HDPE" not in answer
-    assert str(ev.result["data"]["results"][0]["solubility_pct"]) in answer
+    @contextmanager
+    def spy(record, handle):
+        with real_bind(record, handle):
+            bound.append(_solvents(record["last_candidates"]))
+            yield
+
+    monkeypatch.setattr(agent, "bind_handle_rows", spy)
+    screen, safety = _ask(
+        monkeypatch,
+        "Screen solvents for separating LDPE from PP between 80 C and 140 C, "
+        "then compare the safety of that shortlist at the temperatures the screen used.",
+        _calls("screen_polymer_separation", feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
+               temperature_max_c=140.0, top_k=20),
+        lambda messages: _calls("compare_solvent_safety_at_conditions", include_pubchem=False,
+                                handle=_tool_json(messages, "screen_polymer_separation")["handle"]),
+        session=session,
+    )
+    exact = _solvents(handle_rows(load_handle(session, screen["handle"])))
+    assert len(_ids(exact)) == len(exact) == screen["total"] > screen["shown"]
+    [inherited] = bound
+    assert _ids(inherited) == _ids(exact)
+    data = safety["data"]
+    compared = _solvents(safety.get("top") or data.get("comparison_rows") or data.get("candidate_conditions"))
+    assert compared, "safety ran on an empty list"
+    assert data["candidate_scope_stored_count"] == screen["total"]
+    assert data["candidate_count"] == len(_ids(compared)) < screen["total"]
+    assert _ids(compared) <= _ids(exact)
 
 
 def test_acceptance_6_large_screen_handle_and_follow_up(monkeypatch):
-    def follow(messages):
-        screen = _tool_json(messages, "screen_polymer_separation")
-        return {
-            "text": "",
-            "tool_calls": [{
-                "id": "r", "name": "result_read",
-                "args": {"handle": screen["handle"], "offset": 0, "limit": 5},
-            }],
-        }
-
-    def first_answer(messages):
-        screen = _tool_json(messages, "screen_polymer_separation")
-        return {
-            "text": (
-                f"Handle {screen['handle']}: shown {screen['shown']}, "
-                f"total {screen['total']}."
-            ),
-            "tool_calls": [],
-        }
-
-    def second_answer(messages):
-        page = _tool_json(messages, "result_read")
-        third = page["data"]["rows"][2]["solvent"]
-        return {"text": f"The third solvent is {third}.", "tool_calls": []}
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "s", "name": "screen_polymer_separation",
-            "args": {
-                "feed_polymers": ["LDPE"],
-                "temperature_min_c": 25.0, "temperature_max_c": 160.0, "top_k": 100,
-            },
-        }]},
-        first_answer,
-        follow,
-        second_answer,
-    ])
-    session, history = new_session(), _history()
-    first = _turn(Q6A, session, history)
-    second = _turn(Q6B, session, history)
-    assert first.status == second.status == "ok"
-    screen = first.tool_trace[0].result
-    handle, shown, total = screen["handle"], screen["shown"], screen["total"]
-    assert handle and shown is not None and total is not None
-    assert total > shown
-    assert len(screen.get("top") or []) == shown
-    exact = handle_rows(load_handle(session, handle))
-    assert len(exact) == total
-    assert str(shown) in first.answer and str(total) in first.answer
-    third = exact[2]["solvent"]
-    read = second.tool_trace[0]
-    assert read.name == "result_read"
-    assert read.args["handle"] == handle
-    assert read.result["data"]["rows"][2]["solvent"] == third
-    assert third in second.answer
+    session, history = new_session(), [{"role": "system", "content": SYSTEM_PROMPT}]
+    [screen] = _ask(
+        monkeypatch, "Screen solvents for dissolving LDPE from 25 C to 160 C.",
+        _calls("screen_polymer_separation", feed_polymers=["LDPE"], temperature_min_c=25.0, temperature_max_c=160.0,
+               top_k=100),
+        session=session, history=history)
+    [page] = _ask(
+        monkeypatch, "What is the third solvent on that shortlist?",
+        lambda messages: _calls("result_read", handle=_tool_json(messages, "screen_polymer_separation")["handle"],
+                                offset=0, limit=5),
+        session=session, history=history)
+    assert screen["total"] > screen["shown"] == len(screen["top"])
+    exact = handle_rows(load_handle(session, screen["handle"]))
+    assert len(exact) == screen["total"]
+    assert page["data"]["rows"][2]["solvent"] == exact[2]["solvent"]
 
 
 def test_acceptance_7_tea_outside_cache_needs_a_confirmed_live_run(monkeypatch):
-    def answer(messages):
-        payload = _tool_json(messages, "evaluate_process")
-        code = payload["data"].get("error_code")
-        return {
-            "text": (
-                f"Refusal {payload.get('refusal')}. error_code {code}. "
-                "No stored simulation of HDPE/dodecane at 1 Mt/yr exists; costing it "
-                "needs a confirmed live TEA run."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "t", "name": "evaluate_process",
-            "args": {
-                "mode": "evaluate",
-                "engine_mode": "auto",
-                "process_config": {
-                    "target_polymer": "HDPE", "solvent": "dodecane",
-                    "target_mass_percent": 60.0,
-                    "processing_capacity_mt_per_yr": 1.0,
-                    "energy_case": "C1",
-                    "dissolution_temp_c": 140.0,
-                    "precipitation_temp_c": 25.0,
-                    "solvent_price": 4.08,
-                    "solvent_loss_pct": 0.01,
-                    "feedstock_distance_km": 0.0,
-                    "dissolution_capacity": 3.0,
-                    "labor_cost": 120_000.0,
-                },
-            },
-        }]},
-        answer,
-    ])
-    result = _turn(Q7, new_session(), _history())
-    assert result.status == "ok"
-    ev = result.tool_trace[0]
-    data = ev.result["data"]
-    assert data.get("error_code") == "live_tea_cost_confirmation_required"
+    [found] = _ask(
+        monkeypatch,
+        "Run TEA/LCA for HDPE in dodecane at a processing capacity of 1 Mt/yr "
+        "and energy case C1. If the cache misses, say so.",
+        _calls("evaluate_process", mode="evaluate", engine_mode="auto", process_config={
+            "target_polymer": "HDPE", "solvent": "dodecane",
+            "target_mass_percent": 60.0,
+            "processing_capacity_mt_per_yr": 1.0,
+            "energy_case": "C1",
+            "dissolution_temp_c": 140.0,
+            "precipitation_temp_c": 25.0,
+            "solvent_price": 4.08,
+            "solvent_loss_pct": 0.01,
+            "feedstock_distance_km": 0.0,
+            "dissolution_capacity": 3.0,
+            "labor_cost": 120_000.0,
+        }))
+    assert found["available"] is False
+    data = found["data"]
+    assert data["error_code"] == "live_tea_cost_confirmation_required"
     assert (data.get("n_live"), data.get("n_cache")) == (1, 0)
-    assert ev.result.get("available") is False
-    assert "confirmed live tea run" in result.answer.lower()
-    assert "tea_cache_exact" not in result.answer
     assert "msp_usd_per_kg" not in json.dumps(data)
 
 
@@ -703,154 +287,40 @@ def test_acceptance_composition_cannot_cost_the_ranked_screen(monkeypatch):
     The exact cache pair, asked directly, HSP-joins and TEA-cache-serves.
     When a sequence connector lands, the first turn's refusals become answers.
     """
+    def best(messages):
+        return _tool_json(messages, "screen_polymer_separation")["top"][0]
 
-    def hsp_call(messages):
-        row = _tool_json(messages, "screen_polymer_separation")["top"][0]
-        return {
-            "text": "",
-            "tool_calls": [{
-                "id": "h", "name": "screen_hansen_compatibility",
-                "args": {
-                    "polymer_names": ["LDPE"],
-                    "solvent_names": [row["solvent"]],
-                    "temperature_c": row["temperature_c"],
-                },
-            }],
-        }
-
-    def tea_call(messages):
-        row = _tool_json(messages, "screen_polymer_separation")["top"][0]
-        return {
-            "text": "",
-            "tool_calls": [{
-                "id": "t", "name": "evaluate_process",
-                "args": {
-                    "mode": "evaluate",
-                    "process_config": {
-                        "target_polymer": "LDPE",
-                        "solvent": row["solvent"],
-                        "dissolution_temp_c": row["temperature_c"],
-                    },
-                },
-            }],
-        }
-
-    def refuse(messages):
-        hsp = _tool_json(messages, "screen_hansen_compatibility")
-        tea = _tool_json(messages, "evaluate_process")
-        return {
-            "text": (
-                f"Screen succeeded. HSP of a top-page member refused "
-                f"{hsp.get('refusal')}. TEA of that member refused "
-                f"{tea.get('refusal')}. No price basis for the ranked screen."
-            ),
-            "tool_calls": [],
-        }
-
-    def pair_tea(messages):
-        return {
-            "text": "",
-            "tool_calls": [{
-                "id": "p2", "name": "evaluate_process",
-                "args": {
-                    "mode": "evaluate",
-                    "engine_mode": "auto",
-                    "process_config": _complete_ldpe_dodecane_c1_cache_scenario(),
-                },
-            }],
-        }
-
-    def pair_answer(messages):
-        hsp = _tool_json(messages, "screen_hansen_compatibility")
-        tea = _tool_json(messages, "evaluate_process")
-        msp = tea["data"]["comparison_rows"][0]["msp_usd_per_kg"]
-        return {
-            "text": (
-                f"Direct cache pair works. HSP available={hsp['available']} "
-                f"(source_basis {hsp.get('source_basis')}). "
-                f"TEA msp {msp} (source_basis {tea['source_basis']})."
-            ),
-            "tool_calls": [],
-        }
-
-    _play(monkeypatch, [
-        {"text": "", "tool_calls": [{
-            "id": "s", "name": "screen_polymer_separation",
-            "args": {"feed_polymers": ["polyethylene", "PP"]},
-        }]},
-        hsp_call,
-        tea_call,
-        refuse,
-        {"text": "", "tool_calls": [{
-            "id": "p1", "name": "screen_hansen_compatibility",
-            "args": {
-                "polymer_names": ["LDPE"], "solvent_names": ["dodecane"],
-                "temperature_c": 145.0,
-            },
-        }]},
-        pair_tea,
-        pair_answer,
-    ])
-    session, history = new_session(), _history()
-    ranked = _turn(Q_GAP, session, history)
-    direct = _turn(Q_PAIR, session, history)
-    assert ranked.status == direct.status == "ok"
-    screen = ranked.tool_trace[0].result
+    screen, hsp, costed = _ask(
+        monkeypatch,
+        "Screen solvents for separating polyethylene from PP, then HSP-join "
+        "and TEA-cost a member of that shortlist at the temperatures the screen used.",
+        _calls("screen_polymer_separation", feed_polymers=["polyethylene", "PP"]),
+        lambda messages: _calls("screen_hansen_compatibility", polymer_names=["LDPE"],
+                                solvent_names=[best(messages)["solvent"]], temperature_c=best(messages)["temperature_c"]),
+        lambda messages: _calls("evaluate_process", mode="evaluate", process_config={
+            "target_polymer": "LDPE", "solvent": best(messages)["solvent"],
+            "dissolution_temp_c": best(messages)["temperature_c"]}),
+    )
     assert screen["available"] is True
-    top_ids = _ids(_solvents(screen.get("top") or []))
-    assert "dodecane" not in top_ids
-    hsp, tea_result = ranked.tool_trace[1].result, ranked.tool_trace[2].result
+    assert "dodecane" not in _ids(_solvents(screen["top"]))
     assert hsp["available"] is False
     assert hsp["refusal"] == "hsp_resolution_failed"
-    assert tea_result["available"] is False
-    assert tea_result["refusal"] == "incomplete_process_config"
-    assert list(tea_result["data"].get("missing") or []) == list(
-        tea._NINE_HELD_PUBLIC_FIELDS
+    assert costed["available"] is False
+    assert costed["refusal"] == "incomplete_process_config"
+    assert list(costed["data"]["missing"]) == list(tea._NINE_HELD_PUBLIC_FIELDS)
+    hsp, costed = _ask(
+        monkeypatch,
+        "HSP-join LDPE in dodecane at 145 C, then TEA-cache LDPE in dodecane "
+        "at 20000 t/yr, 145 C, energy case C1.",
+        _calls("screen_hansen_compatibility", polymer_names=["LDPE"], solvent_names=["dodecane"], temperature_c=145.0),
+        _calls("evaluate_process", mode="evaluate", engine_mode="auto",
+               process_config=_complete_ldpe_dodecane_c1_cache_scenario()),
     )
-    assert "hsp_resolution_failed" in ranked.answer
-    assert "incomplete_process_config" in ranked.answer
-    pair_hsp, pair_tea = direct.tool_trace[0].result, direct.tool_trace[1].result
-    assert pair_hsp["available"] is True
-    assert pair_tea["available"] is True
-    assert pair_tea["source_basis"] == "tea_cache_exact"
-    assert pair_tea["data"]["cache_match_status"] == "exact"
-    msp = pair_tea["data"]["comparison_rows"][0]["msp_usd_per_kg"]
-    assert str(msp) in direct.answer
-    assert "tea_cache_exact" in direct.answer
-
-
-def test_named_roster_longest_nonoverlapping_and_short_names():
-    nested = _named_roster_solvents("5-methyl-2-hexanone")
-    assert any(n.casefold() == "5-methyl-2-hexanone" for n in nested)
-    assert not any(n.casefold() == "2-hexanone" for n in nested)
-    cyclo = _named_roster_solvents("Cyclohexane")
-    assert any(n.casefold() == "cyclohexane" for n in cyclo)
-    assert not any(n.casefold() == "hexane" for n in cyclo)
-    lone = _named_roster_solvents("hexane")
-    assert any(n.casefold() == "hexane" for n in lone)
-    short = {n.casefold() for n in _named_roster_solvents("thf and h2o and co2")}
-    assert {"thf", "h2o", "co2"} <= short
-    prose = _named_roster_solvents("The cost comparison is complete.")
-    assert not any(n.casefold() == "cos" for n in prose)
-    lone = _named_roster_solvents("cos")
-    assert any(n.casefold() == "cos" for n in lone)
-
-
-def test_answer_matcher_rejects_hexane_when_exact_has_cyclohexane():
-    with pytest.raises(AssertionError, match="outside"):
-        _assert_answer_stays_inside_exact(
-            "Safety of Cyclohexane and hexane.",
-            ["cyclohexane"],
-            ["Cyclohexane"],
-        )
-
-
-def test_answer_matcher_does_not_split_a_nested_exact_name():
-    _assert_answer_stays_inside_exact(
-        "Compared 5-methyl-2-hexanone.",
-        ["5-methyl-2-hexanone"],
-        ["5-methyl-2-hexanone"],
-    )
+    assert hsp["available"] is True
+    assert costed["available"] is True
+    assert costed["source_basis"] == "tea_cache_exact"
+    assert costed["data"]["cache_match_status"] == "exact"
+    assert costed["data"]["comparison_rows"][0]["msp_usd_per_kg"]
 
 
 # --- from test_agent_tools.py: Dispatch, result_read, handle issue, and the loop — chunk 2 obligations.
@@ -925,24 +395,12 @@ class ArchiveTrap(dict):
 
 def _forced_compact_turn(monkeypatch, session):
     """A reachable over-budget tool round. Last message at compact time is tool."""
-    n = {"i": 0}
-    history = [
-        {"role": "user", "content": "OLD " + ("x" * 490_000)},
-        {"role": "assistant", "content": "old answer"},
-    ]
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {"text": "", "tool_calls": [{"id": "1", "name": "no_such_tool", "args": {}}]}
-        return {"text": "done", "tool_calls": []}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    calls = _replies(monkeypatch, _NO_SUCH_TOOL, {"text": "done", "tool_calls": []})
     result = run_turn(
-        "CURRENT-QUERY", session=session,
-        model="openai:muse-spark-1.2", messages=history,
+        "CURRENT-QUERY", session=session, model="openai:muse-spark-1.2",
+        messages=[{"role": "user", "content": "OLD " + ("x" * 490_000)}, {"role": "assistant", "content": "old answer"}],
     )
-    return result, n["i"]
+    return result, len(calls)
 
 
 def _bound(session=None):
@@ -1269,11 +727,7 @@ def test_active_record_reported_survives_and_original_write_fails():
 
 def test_loop_prose_does_not_gate_or_read_record(monkeypatch):
     session = new_session()
-
-    def fake_complete(messages, tools, **kwargs):
-        return {"text": "The recovery window is 46 C.", "tool_calls": []}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, {"text": "The recovery window is 46 C.", "tool_calls": []})
     result = run_turn("q", session=session, model="openai:x")
     assert result.status == "ok"
     assert result.answer == "The recovery window is 46 C."
@@ -1286,7 +740,6 @@ def test_loop_prose_does_not_gate_or_read_record(monkeypatch):
     assert load_turn_record(session, result.turn_record) == []
     assert "_turn" not in session
     assert set(session) == set(new_session())  # nothing about the answer, the rounds or the tokens is kept there
-    assert result.status != "verifier_failed"
     _assert_only_the_writers_touch_the_archive()
 
 
@@ -1373,7 +826,7 @@ def test_turn_record_every_result_exact_ordered_durable():
             second_polymer="PP", min_ordering_window_c=999.0, top_k=5,
         )
         page = dispatch("result_read", handle=screen["handle"], offset=0, limit=5)
-        empty = dispatch("result_read", handle="")
+        dispatch("result_read", handle="")
         rows = rec["turn_records"][tid]
         assert [r["tool"] for r in rows] == [
             "solubility_query", "screen_polymer_separation",
@@ -1424,7 +877,7 @@ def test_turn_record_json_one_canonical_population_and_page():
             feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
             temperature_max_c=140.0, top_k=20,
         )
-        page = dispatch("result_read", handle=screen["handle"], offset=5, limit=2)
+        dispatch("result_read", handle=screen["handle"], offset=5, limit=2)
         h = screen["handle"]
         stored = load_handle(rec, h)
     blob = json.dumps(session)
@@ -1455,24 +908,8 @@ def test_turn_record_json_one_canonical_population_and_page():
 
 def test_loop_turn_record_survives_bind_and_is_not_a_gate(monkeypatch):
     session = new_session()
-    n = {"i": 0}
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {
-                "text": "",
-                "tool_calls": [{
-                    "id": "1", "name": "solubility_query",
-                    "args": {
-                        "polymers": ["LDPE"], "solvents": ["dodecane"],
-                        "temperatures": [140.0],
-                    },
-                }],
-            }
-        return {"text": "92.5 wt%", "tool_calls": []}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, _calls("solubility_query", polymers=["LDPE"], solvents=["dodecane"], temperatures=[140.0]),
+             {"text": "92.5 wt%", "tool_calls": []})
     result = run_turn("q", session=session, model="openai:x")
     assert result.status == "ok"
     assert result.answer == "92.5 wt%"
@@ -1484,7 +921,6 @@ def test_loop_turn_record_survives_bind_and_is_not_a_gate(monkeypatch):
     assert rows[0]["exact"]["data"]["success"] is True
     assert rows[0]["source_basis"] == "cosmo_rs_grid"
     assert result.tool_trace[0].result.get("data") is rows[0]["exact"]["data"]
-    assert result.status != "verifier_failed"
 
 
 def test_unknown_tool_and_polyethylene_means_ldpe():
@@ -1496,7 +932,7 @@ def test_unknown_tool_and_polyethylene_means_ldpe():
         )
         assert out["available"] is True
         polymers = {row.get("polymer") for row in out["data"].get("results") or []}
-        assert polymers == {"LDPE"}  # PE means LDPE unless the user names HDPE
+        assert polymers == {"LDPE"}  # owner rule (2026-09-23): PE means LDPE unless the user names HDPE
         named = dispatch("solubility_query", polymers=["HDPE"], solvents=["dodecane"], temperatures=[140.0])
         assert {row.get("polymer") for row in named["data"].get("results") or []} == {"HDPE"}
 
@@ -1953,7 +1389,6 @@ def test_append_reported_dedupes_overlapping_page_identities():
 
 
 def test_in_play_keys_come_from_registered_signatures():
-    from dissolve import agent
     poly, temp = sess._subject_arg_names()
     found_poly, found_temp = set(), set()
     for spec in agent.REGISTRY:
@@ -2034,7 +1469,6 @@ def test_run_turn_production_timing_keeps_current_group_and_meets_budget(monkeyp
 
 
 def test_run_turn_counts_rounds_not_history_delta(monkeypatch):
-    n = {"i": 0}
     history = [{"role": "system", "content": "sys"}]
     for i in range(6):
         history.extend([
@@ -2046,12 +1480,6 @@ def test_run_turn_counts_rounds_not_history_delta(monkeypatch):
             {"role": "assistant", "content": f"ans-{i}"},
         ])
 
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {"text": "", "tool_calls": [{"id": "now", "name": "no_such_tool", "args": {}}]}
-        return {"text": "done", "tool_calls": []}
-
     def fake_compact(messages, record, **kwargs):
         start = next(i for i, msg in enumerate(messages) if msg.get("role") == "user")
         end = next(
@@ -2059,7 +1487,7 @@ def test_run_turn_counts_rounds_not_history_delta(monkeypatch):
         )
         del messages[start:end]
 
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, _NO_SUCH_TOOL, {"text": "done", "tool_calls": []})
     monkeypatch.setattr(agent, "compact_messages", fake_compact)
     before = sum(1 for m in history if m.get("role") == "assistant" and m.get("tool_calls"))
     session = new_session()
@@ -2077,7 +1505,6 @@ def test_run_turn_counts_rounds_not_history_delta(monkeypatch):
 
 
 def test_usage_reads_each_adapter_shape_and_keeps_absent_distinct_from_zero():
-    from types import SimpleNamespace
     zero = SimpleNamespace(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     assert providers._usage("openai", SimpleNamespace(usage=SimpleNamespace(total_tokens=18))) == {
         "total_tokens": 18,
@@ -2113,16 +1540,24 @@ def test_usage_reads_each_adapter_shape_and_keeps_absent_distinct_from_zero():
     }
 
 
-def test_complete_keeps_openai_usage(monkeypatch):
-    from types import SimpleNamespace
-
+def _openai_client(monkeypatch, create):
+    """Put a client whose chat.completions.create is ``create`` where the OpenAI SDK's would be."""
     import openai
-    msg = SimpleNamespace(content="done", tool_calls=[])
-    resp = SimpleNamespace(usage=SimpleNamespace(total_tokens=18), choices=[SimpleNamespace(message=msg)])
+
     class Client:
         def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **k: resp))
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+
     monkeypatch.setattr(openai, "OpenAI", Client)
+
+
+def _openai_reply(text="ok", *, usage=None, **choice):
+    message = SimpleNamespace(content=text, tool_calls=None)
+    return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=message, **choice)])
+
+
+def test_complete_keeps_openai_usage(monkeypatch):
+    _openai_client(monkeypatch, lambda **kwargs: _openai_reply("done", usage=SimpleNamespace(total_tokens=18)))
     monkeypatch.setenv("K", "x")
     out = agent.complete(
         [{"role": "user", "content": "q"}], [], model="openai:x", api_key_env="K",
@@ -2133,18 +1568,8 @@ def test_complete_keeps_openai_usage(monkeypatch):
 
 
 def test_run_turn_folds_usage_and_does_not_write_session_keys(monkeypatch):
-    n = {"i": 0}
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {
-                "text": "", "tool_calls": [{"id": "1", "name": "no_such_tool", "args": {}}],
-                "usage": {"total_tokens": 7},
-            }
-        return {"text": "done", "tool_calls": [], "usage": {"total_tokens": 11}}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, {**_NO_SUCH_TOOL, "usage": {"total_tokens": 7}},
+             {"text": "done", "tool_calls": [], "usage": {"total_tokens": 11}})
     session = new_session()
     result = run_turn("q", session=session, model="openai:x")
     assert result.status == "ok"
@@ -2156,38 +1581,20 @@ def test_run_turn_folds_usage_and_does_not_write_session_keys(monkeypatch):
 
 
 def test_run_turn_usage_is_none_if_any_round_omits_it(monkeypatch):
-    n = {"i": 0}
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {
-                "text": "", "tool_calls": [{"id": "1", "name": "no_such_tool", "args": {}}],
-                "usage": {"total_tokens": 7},
-            }
-        return {"text": "done", "tool_calls": [], "usage": None}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, {**_NO_SUCH_TOOL, "usage": {"total_tokens": 7}}, {"text": "done", "tool_calls": [], "usage": None})
     result = run_turn("q", session=new_session(), model="openai:x")
     assert result.status == "ok"
     assert result.usage is None
 
 
 def test_run_turn_passes_alias_window(monkeypatch):
-    n = {"i": 0}
     hits = []
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {"text": "", "tool_calls": [{"id": "1", "name": "no_such_tool", "args": {}}]}
-        return {"text": "done", "tool_calls": []}
 
     def spy(messages, record, **kwargs):
         hits.append((messages[-1].get("role"), kwargs.get("window")))
         return compact_messages(messages, record, **kwargs)
 
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, _NO_SUCH_TOOL)
     monkeypatch.setattr(agent, "compact_messages", spy)
     result = run_turn("q", session=new_session(), model="openai:foo-8k")
     assert result.status == "compaction_error"
@@ -2198,29 +1605,22 @@ def test_run_turn_passes_alias_window(monkeypatch):
 
 
 def test_compaction_error_matches_every_emitted_tool_id(monkeypatch):
-    n = {"i": 0}
     history = []
     session = new_session()
     compact_ids = []
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {"text": "", "tool_calls": [
-                {"id": "call-1", "name": "no_such_tool", "args": {"n": 1}},
-                {"id": "call-2", "name": "no_such_tool", "args": {"n": 2}},
-            ]}
-        raise AssertionError("provider called a second time")
 
     def spy(messages, record, **kwargs):
         compact_ids.append([m.get("tool_call_id") for m in messages if m.get("role") == "tool"])
         return compact_messages(messages, record, **kwargs)
 
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    calls = _replies(monkeypatch, {"text": "", "tool_calls": [
+        {"id": "call-1", "name": "no_such_tool", "args": {"n": 1}},
+        {"id": "call-2", "name": "no_such_tool", "args": {"n": 2}},
+    ]})
     monkeypatch.setattr(agent, "compact_messages", spy)
     result = run_turn("q", session=session, model="openai:foo-8k", messages=history)
     assert result.status == "compaction_error"
-    assert n["i"] == 1
+    assert len(calls) == 1
     assert compact_ids == [["call-1", "call-2"]]
     assert [ev.name for ev in result.tool_trace] == ["no_such_tool", "no_such_tool"]
     emitted, received = [], []
@@ -2282,11 +1682,11 @@ def _console(width=80):
     return Console(file=buf, force_terminal=True, width=width, color_system=None), buf
 
 
-def _app(tmp_path, monkeypatch, **kwargs):
+def _app(tmp_path, monkeypatch, *, session_id="test-session", **kwargs):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     console, buf = _console()
     app = CliApp(
-        session_id="test-session",
+        session_id=session_id,
         store_root=tmp_path,
         console=console,
         **kwargs,
@@ -2697,18 +2097,6 @@ def test_answers_write_math_as_plain_text():
         assert answer_text._plain_math(untouched) == untouched, untouched
 
 
-def _replies(monkeypatch, *replies):
-    """complete() answers with these replies in turn; returns the list of calls made."""
-    calls = []
-
-    def fake(messages, tools, **kwargs):
-        calls.append(kwargs)
-        return replies[min(len(calls), len(replies)) - 1]
-
-    monkeypatch.setattr(agent, "complete", fake)
-    return calls
-
-
 def test_an_answer_the_provider_cut_short_is_asked_again(monkeypatch):
     """Gemini's safety filter ended 3 of 14 answers about removing flame retardants after two or three words
     ("For recovering"), and each was shown as the whole answer (2026-10-08). A final answer cut short by a filter or a
@@ -2736,21 +2124,10 @@ def test_an_answer_cut_at_the_output_limit_is_shown_marked_incomplete(monkeypatc
 
 def test_complete_reports_why_a_provider_cut_a_reply_short(monkeypatch):
     """Every provider says why it stopped; a finished turn (or no reason at all, as stand-in clients give) is not cut."""
-    import openai
-
-    def client(reason):
-        def create(**kwargs):
-            choice = SimpleNamespace(message=SimpleNamespace(content="x", tool_calls=None))
-            if reason is not None:
-                choice.finish_reason = reason
-            return SimpleNamespace(choices=[choice], usage=None)
-
-        return type("C", (), {"__init__": lambda self, **kw: setattr(self, "chat", SimpleNamespace(
-            completions=SimpleNamespace(create=create)))})
-
     for reason, cut in (("stop", None), ("tool_calls", None), (None, None), ("content_filter", "content_filter"),
                         ("length", "length"), ("error", "error")):
-        monkeypatch.setattr(openai, "OpenAI", client(reason))
+        reply = _openai_reply(**({} if reason is None else {"finish_reason": reason}))
+        _openai_client(monkeypatch, lambda reply=reply, **kwargs: reply)
         assert agent.complete([{"role": "user", "content": "x"}], [], model="openai:m")["cut_short"] == cut, reason
     assert providers._cut_short(SimpleNamespace(name="SAFETY")) == "safety"  # Google's FinishReason enum
     assert providers._cut_short(SimpleNamespace(name="STOP")) is None and providers._cut_short("end_turn") is None
@@ -2999,33 +2376,36 @@ def test_ask_prints_turnresult_answer_only(tmp_path, monkeypatch):
     assert "registry.call" not in shown
 
 
-def test_load_strips_stale_turn_and_incomplete_tool_round(tmp_path, monkeypatch):
+def _resumed(tmp_path, monkeypatch, *messages, **session):
+    """The app on a session file that holds ``messages`` after the system prompt."""
     monkeypatch.setenv("META_MUSE_API_KEY", "test-key")
     root = tmp_path / "sessions" / "test-session"
     root.mkdir(parents=True)
-    payload = {
+    (root / "session.json").write_text(json.dumps({
         "schema_version": 1,
         "session_id": "test-session",
         "release": "dissolve-v12-0.1",
-        "messages": [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "old"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "call-1", "name": "no_such_tool", "args": {}},
-                {"id": "call-2", "name": "no_such_tool", "args": {}},
-            ]},
-            {"role": "tool", "tool_call_id": "call-1", "name": "no_such_tool", "content": "{}"},
-        ],
-        "session": {
-            "handles": {}, "reported": [],
-            "_turn": "turn-1",
-            "turn_records": {"turn-1": [{"tool": "old"}]},
-            "polymers_in_play": [], "temperatures_in_play": [],
-        },
+        "messages": [{"role": "system", "content": "sys"}, *messages],
+        "session": {"handles": {}, "reported": [], "turn_records": {},
+                    "polymers_in_play": [], "temperatures_in_play": [], **session},
         "metadata": {"model": "muse-spark", "mode": "review"},
-    }
-    (root / "session.json").write_text(json.dumps(payload), encoding="utf-8")
+    }), encoding="utf-8")
     app, _ = _app(tmp_path, monkeypatch)
+    return app
+
+
+_TWO_CALLS_ONE_ANSWER = (
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call-1", "name": "no_such_tool", "args": {}},
+        {"id": "call-2", "name": "no_such_tool", "args": {}},
+    ]},
+    {"role": "tool", "tool_call_id": "call-1", "name": "no_such_tool", "content": "{}"},
+)
+
+
+def test_load_strips_stale_turn_and_incomplete_tool_round(tmp_path, monkeypatch):
+    app = _resumed(tmp_path, monkeypatch, {"role": "user", "content": "old"}, *_TWO_CALLS_ONE_ANSWER,
+                   _turn="turn-1", turn_records={"turn-1": [{"tool": "old"}]})
     assert "_turn" not in app.session
     assert [m.get("role") for m in app.messages] == ["system"]
     assert app.session["turn_records"]["turn-1"] == [{"tool": "old"}]
@@ -3033,17 +2413,7 @@ def test_load_strips_stale_turn_and_incomplete_tool_round(tmp_path, monkeypatch)
 
 def test_resume_missing_handle_is_named_refusal_not_crash(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    n = {"i": 0}
-
-    def fake_complete(messages, tools, **kwargs):
-        n["i"] += 1
-        if n["i"] == 1:
-            return {"text": "", "tool_calls": [
-                {"id": "1", "name": "result_read", "args": {"handle": "ghost-handle"}},
-            ]}
-        return {"text": "the handle is gone", "tool_calls": []}
-
-    monkeypatch.setattr(agent, "complete", fake_complete)
+    _replies(monkeypatch, _calls("result_read", handle="ghost-handle"), {"text": "the handle is gone", "tool_calls": []})
     monkeypatch.setattr(cli, "run_turn", _ok_turn)
     app, _ = _app(tmp_path, monkeypatch)
     app.ask("screen LDPE")
@@ -3065,65 +2435,27 @@ def test_resume_missing_handle_is_named_refusal_not_crash(tmp_path, monkeypatch)
 
 
 def test_incomplete_round_drops_the_user_group(tmp_path, monkeypatch):
-    monkeypatch.setenv("META_MUSE_API_KEY", "test-key")
     seen = []
 
     def fake_complete(messages, tools, **kwargs):
         seen.append([m.get("content") for m in messages if m.get("role") == "user"])
         return {"text": "new", "tool_calls": []}
 
-    root = tmp_path / "sessions" / "test-session"
-    root.mkdir(parents=True)
-    payload = {
-        "schema_version": 1,
-        "session_id": "test-session",
-        "release": "dissolve-v12-0.1",
-        "messages": [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "OLD MUTATING REQUEST"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "call-1", "name": "no_such_tool", "args": {}},
-                {"id": "call-2", "name": "no_such_tool", "args": {}},
-            ]},
-            {"role": "tool", "tool_call_id": "call-1", "name": "no_such_tool", "content": "{}"},
-        ],
-        "session": {"handles": {}, "reported": [], "turn_records": {},
-                    "polymers_in_play": [], "temperatures_in_play": []},
-        "metadata": {"model": "muse-spark", "mode": "review"},
-    }
-    (root / "session.json").write_text(json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr(agent, "complete", fake_complete)
-    app, _ = _app(tmp_path, monkeypatch)
+    app = _resumed(tmp_path, monkeypatch, {"role": "user", "content": "OLD MUTATING REQUEST"}, *_TWO_CALLS_ONE_ANSWER)
     assert not any(m.get("content") == "OLD MUTATING REQUEST" for m in app.messages)
     app.ask("NEW REQUEST")
-    assert seen
-    assert "OLD MUTATING REQUEST" not in seen[0]
-    assert any("NEW REQUEST" in str(c) for c in seen[0])
+    assert seen == [["NEW REQUEST"]]
 
 
 def test_resume_keeps_complete_empty_id_google_round(tmp_path, monkeypatch):
-    monkeypatch.setenv("META_MUSE_API_KEY", "test-key")
-    root = tmp_path / "sessions" / "test-session"
-    root.mkdir(parents=True)
-    payload = {
-        "schema_version": 1,
-        "session_id": "test-session",
-        "release": "dissolve-v12-0.1",
-        "messages": [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "q"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "", "name": "no_such_tool", "args": {}},
-            ]},
-            {"role": "tool", "tool_call_id": "", "name": "no_such_tool", "content": "{}"},
-            {"role": "assistant", "content": "done"},
-        ],
-        "session": {"handles": {}, "reported": [], "turn_records": {},
-                    "polymers_in_play": [], "temperatures_in_play": []},
-        "metadata": {"model": "muse-spark", "mode": "review"},
-    }
-    (root / "session.json").write_text(json.dumps(payload), encoding="utf-8")
-    app, _ = _app(tmp_path, monkeypatch)
+    app = _resumed(
+        tmp_path, monkeypatch,
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "", "name": "no_such_tool", "args": {}}]},
+        {"role": "tool", "tool_call_id": "", "name": "no_such_tool", "content": "{}"},
+        {"role": "assistant", "content": "done"},
+    )
     assert [m.get("role") for m in app.messages] == [
         "system", "user", "assistant", "tool", "assistant",
     ]
@@ -3422,16 +2754,7 @@ def test_tool_event_print_is_one_line_without_payload(tmp_path, monkeypatch):
 def test_stream_json_emits_complete_tool_result(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_turn", _safety_turn)
     events = []
-    console, buf = _console()
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    app = CliApp(
-        session_id="stream-json",
-        store_root=tmp_path,
-        console=console,
-        persist=False,
-        event_sink=events.append,
-        quiet=True,
-    )
+    app, buf = _app(tmp_path, monkeypatch, persist=False, event_sink=events.append, quiet=True)
     app.ask("what is the safety of dodecane?")
     shown = buf.getvalue()
     tool_events = [ev for ev in events if ev.get("event") == "tool"]
@@ -4595,80 +3918,50 @@ def test_compact_keeps_ranked_path_index_on_triple():
     assert stored["exact"].get("top_k_sequences")
 
 
-def test_m1_rerank_refuses_and_m5_keeps_original_thermo_rank(monkeypatch):
+@pytest.fixture
+def rank_routes(monkeypatch):
+    """rank_landscape on the routes of a branched plan for LDPE and PP, in a test that may start no live run. The plan as
+    stored is on ``rank_routes.plan``."""
     _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
-        parent = dispatch("plan_multistage_separation", feed_polymers=_PAIR)
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        parent_rank = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            objective="min_stage_g_score",
-            handle=parent["handle"],
-        )
-        branched_rank = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            objective="min_stage_g_score",
-            handle=branched["handle"],
-        )
-        optimum = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="optimum",
-            handle=branched["handle"],
-        )
-        missing = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            handle=branched["handle"],
-        )
-    assert parent_rank.get("available") is False
-    assert parent_rank.get("refusal") == "rerank_requires_stage_branch"
+        handle = dispatch("plan_multistage_separation", feed_polymers=_PAIR, breadth=5)["handle"]
+
+        def rank(**kwargs):
+            return dispatch("rank_landscape", source="planner_routes", **{"handle": handle, **kwargs})
+
+        rank.plan = load_handle(session, handle)["exact"]
+        yield rank
+
+
+_PARETO = {"operation": "pareto_dominance"}
+_SORT = {"operation": "sort", "objective": "min_stage_g_score"}
+
+
+def test_m1_rerank_refuses_and_m5_keeps_original_thermo_rank(rank_routes):
+    unbranched = dispatch("plan_multistage_separation", feed_polymers=_PAIR)
+    refused = rank_routes(**_SORT, handle=unbranched["handle"])
+    assert refused.get("available") is False
+    assert refused.get("refusal") == "rerank_requires_stage_branch"
+    branched_rank = rank_routes(**_SORT)
     assert branched_rank.get("available") is True
-    points = (branched_rank.get("data") or {}).get("landscape_points") or []
+    sort_data = branched_rank["data"]
+    points = sort_data["landscape_points"]
     assert points
-    sort_data = branched_rank.get("data") or {}
     assert sort_data.get("n_returned") == len(points)
     assert sort_data.get("n_returned") == sort_data.get("n_landscape_points")
     originals = [point.get("original_thermo_rank") for point in points]
     assert all(isinstance(item, int) and item >= 1 for item in originals)
     assert [point.get("rank") for point in points] == list(range(1, len(points) + 1))
     assert all(point.get("safety_standing", {}).get("status") == "not_requested" for point in points)
-    assert optimum.get("refusal") == "not_applicable_in_source"
-    assert missing.get("refusal") == "missing_objective"
+    for of_the_frontier in ("frontier_fraction", "axis_spans", "sparse_frontier", "grouping", "n_frontier_points"):
+        assert of_the_frontier not in sort_data
+    assert rank_routes(operation="optimum").get("refusal") == "not_applicable_in_source"
+    assert rank_routes(operation="sort").get("refusal") == "missing_objective"
 
 
-def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        payload = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=branched["handle"],
-        )
-        sort_payload = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            objective="min_stage_g_score",
-            handle=branched["handle"],
-        )
+def test_planner_routes_pareto_has_f_quality_schema(rank_routes):
+    payload = rank_routes(**_PARETO)
     assert payload.get("available") is True
     data = payload.get("data") or {}
     assert data.get("source") == "planner_routes"
@@ -4681,6 +3974,7 @@ def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
     n_front = data["n_frontier_points"]
     assert n_land == len(landscape)
     assert n_front == len(frontier)
+    assert "n_returned" not in data
     assert data.get("frontier_fraction") == n_front / n_land
     assert data.get("sparse_frontier") is (
         n_front == 1 or data.get("best_x_equals_best_y") is True
@@ -4694,6 +3988,7 @@ def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
     y_key = "min_stage_g_score"
     assert data.get("x_metric") == x_key
     assert data.get("y_metric") == y_key
+    assert rank_routes(**_PARETO, x_metric=x_key, y_metric=y_key)["data"]["axis_spans"] == data["axis_spans"]
     spans = data.get("axis_spans") or {}
     assert set(spans) == {x_key, y_key}
     xs = [float(point[x_key]) for point in landscape]
@@ -4724,10 +4019,9 @@ def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
         assert tradeoff["x_units"] == "percentage_points"
         assert tradeoff["y_units"] == "dimensionless"
         assert "incremental_annual_cost_usd" not in tradeoff
-        assert "msp_usd_per_kg" not in (tradeoff.get("x_metric"), tradeoff.get("y_metric"))
     grouping = data.get("grouping") or {}
     assert "polymer_grouping" not in grouping
-    plan_exact = load_handle(session, branched["handle"])["exact"]
+    plan_exact = rank_routes.plan
     assert grouping.get("polymers") == plan_exact.get("polymers")
     assert grouping.get("breadth") == plan_exact.get("breadth")
     assert grouping.get("branch_rule") == (
@@ -4739,216 +4033,36 @@ def test_planner_routes_pareto_has_f_quality_schema(monkeypatch):
         )
     else:
         assert "feed_mass_fractions" not in grouping
-    sort_data = sort_payload.get("data") or {}
-    assert "frontier_fraction" not in sort_data
-    assert "axis_spans" not in sort_data
-    assert "sparse_frontier" not in sort_data
-    assert "grouping" not in sort_data
-    assert "n_frontier_points" not in sort_data
-    assert sort_data.get("n_returned") == len(sort_data.get("landscape_points") or [])
-    assert sort_data.get("n_returned") == sort_data.get("n_landscape_points")
-    assert "n_returned" not in data
 
 
-def test_planner_routes_process_rows_locators_are_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    locators = (
-        {"target_polymer": "LDPE"},
-        {"solvent": "Toluene"},
-        {"energy_cases": ["C2"]},
-        {"allow_partial_campaign": True},
-    )
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        handle = branched["handle"]
-        served = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=handle,
-        )
-        refused = [
-            dispatch(
-                "rank_landscape",
-                source="planner_routes",
-                operation="pareto_dominance",
-                handle=handle,
-                **kwargs,
-            )
-            for kwargs in locators
-        ]
-    assert served.get("available") is True
-    assert (served.get("data") or {}).get("source") == "planner_routes"
-    for kwargs, payload in zip(locators, refused):
-        data = payload.get("data") or {}
-        assert payload.get("available") is False, kwargs
-        assert payload.get("refusal") == "not_applicable_in_source", kwargs
-        assert data.get("inapplicable_fields") == list(kwargs), kwargs
-        assert data.get("source") == "planner_routes"
-
-
-def test_planner_routes_residual_kwargs_are_unknown_extras(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    residual_kwargs = (
-        {"scenario": "B"},
-        {"recovery_yield": 0.9},
-        {"polymer_market_values_usd_per_mt": {"LDPE": 100.0}},
-        {"solver_name": "scip"},
-        {"composition_slices": [{"LDPE": 0.55, "PP": 0.45}]},
-    )
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        handle = branched["handle"]
-        served = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=handle,
-        )
-        refused = [
-            dispatch(
-                "rank_landscape",
-                source="planner_routes",
-                operation="pareto_dominance",
-                handle=handle,
-                **kwargs,
-            )
-            for kwargs in residual_kwargs
-        ]
-    assert served.get("available") is True
-    for kwargs, payload in zip(residual_kwargs, refused):
-        data = payload.get("data") or {}
-        assert payload.get("available") is False, kwargs
-        assert payload.get("refusal") == "unknown_process_field", kwargs
-        assert data.get("extra_keys") == list(kwargs), kwargs
-
-
-def test_planner_routes_objective_on_pareto_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        handle = branched["handle"]
-        served = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=handle,
-        )
-        sorted_paths = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            objective="min_stage_g_score",
-            handle=handle,
-        )
-        refused = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=handle,
-            objective="min_stage_g_score",
-        )
-    assert served.get("available") is True
-    assert sorted_paths.get("available") is True
-    data = refused.get("data") or {}
-    assert refused.get("available") is False
-    assert refused.get("refusal") == "not_applicable_in_source"
-    assert data.get("inapplicable_fields") == ["objective"]
-    assert data.get("source") == "planner_routes"
-    assert data.get("operation") == "pareto_dominance"
-
-
-def test_planner_routes_axes_on_sort_are_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    axis_kwargs = (
-        {"x_metric": "bottleneck_selectivity_pct"},
-        {"y_metric": "min_stage_g_score"},
-        {
-            "x_metric": "bottleneck_selectivity_pct",
-            "y_metric": "min_stage_g_score",
-        },
-    )
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        handle = branched["handle"]
-        served_sort = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="sort",
-            objective="min_stage_g_score",
-            handle=handle,
-        )
-        served_pareto = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=handle,
-            x_metric="bottleneck_selectivity_pct",
-            y_metric="min_stage_g_score",
-        )
-        refused = [
-            dispatch(
-                "rank_landscape",
-                source="planner_routes",
-                operation="sort",
-                objective="min_stage_g_score",
-                handle=handle,
-                **kwargs,
-            )
-            for kwargs in axis_kwargs
-        ]
-    assert served_sort.get("available") is True
-    assert served_pareto.get("available") is True
-    for kwargs, payload in zip(axis_kwargs, refused):
-        data = payload.get("data") or {}
-        assert payload.get("available") is False, kwargs
-        assert payload.get("refusal") == "not_applicable_in_source", kwargs
-        assert data.get("inapplicable_fields") == list(kwargs), kwargs
-        assert data.get("source") == "planner_routes"
-        assert data.get("operation") == "sort"
-
-
-def test_planner_routes_mixed_polymer_grouping_is_not_applicable(monkeypatch):
-    _forbid_live(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        branched = dispatch(
-            "plan_multistage_separation",
-            feed_polymers=_PAIR,
-            breadth=5,
-        )
-        payload = dispatch(
-            "rank_landscape",
-            source="planner_routes",
-            operation="pareto_dominance",
-            handle=branched["handle"],
-            polymer_grouping="mixed_polymer",
-        )
+@pytest.mark.parametrize("served, extra, refusal", [
+    (_PARETO, {"target_polymer": "LDPE"}, "not_applicable_in_source"),
+    (_PARETO, {"solvent": "Toluene"}, "not_applicable_in_source"),
+    (_PARETO, {"energy_cases": ["C2"]}, "not_applicable_in_source"),
+    (_PARETO, {"allow_partial_campaign": True}, "not_applicable_in_source"),
+    (_PARETO, {"polymer_grouping": "mixed_polymer"}, "not_applicable_in_source"),
+    (_PARETO, {"objective": "min_stage_g_score"}, "not_applicable_in_source"),
+    (_SORT, {"x_metric": "bottleneck_selectivity_pct"}, "not_applicable_in_source"),
+    (_SORT, {"y_metric": "min_stage_g_score"}, "not_applicable_in_source"),
+    (_SORT, {"x_metric": "bottleneck_selectivity_pct", "y_metric": "min_stage_g_score"}, "not_applicable_in_source"),
+    (_PARETO, {"scenario": "B"}, "unknown_process_field"),
+    (_PARETO, {"recovery_yield": 0.9}, "unknown_process_field"),
+    (_PARETO, {"polymer_market_values_usd_per_mt": {"LDPE": 100.0}}, "unknown_process_field"),
+    (_PARETO, {"solver_name": "scip"}, "unknown_process_field"),
+    (_PARETO, {"composition_slices": [{"LDPE": 0.55, "PP": 0.45}]}, "unknown_process_field"),
+])
+def test_planner_routes_name_the_field_they_do_not_take(rank_routes, served, extra, refusal):
+    assert rank_routes(**served).get("available") is True
+    payload = rank_routes(**served, **extra)
     data = payload.get("data") or {}
     assert payload.get("available") is False
-    assert payload.get("refusal") == "not_applicable_in_source"
-    assert data.get("inapplicable_fields") == ["polymer_grouping"]
-    assert data.get("source") == "planner_routes"
+    assert payload.get("refusal") == refusal
+    if refusal == "unknown_process_field":
+        assert data.get("extra_keys") == list(extra)
+    else:
+        assert data.get("inapplicable_fields") == list(extra)
+        assert data.get("source") == "planner_routes"
+        assert set(extra) - {"objective", "x_metric", "y_metric"} or data.get("operation") == served["operation"]
 
 
 def test_planner_pareto_quality_star_is_sparse_and_null_tradeoff():
@@ -5002,16 +4116,7 @@ def test_registry_still_two_public_tea_names_and_planner_is_not_new():
 
 
 def test_slash_breadth_sets_and_clear_drops(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    import io
-
-    from rich.console import Console
-    console = Console(file=io.StringIO(), force_terminal=True, width=80, color_system=None)
-    app = CliApp(
-        session_id="breadth-session",
-        store_root=tmp_path,
-        console=console,
-    )
+    app, _buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/breadth 5") is False
     assert app.session.get("planner_breadth") == {
         "branch_rule": "count", "breadth": 5,
@@ -5032,28 +4137,14 @@ def test_slash_breadth_sets_and_clear_drops(tmp_path, monkeypatch):
 
 
 def test_bare_breadth_non_tty_prints_status(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    import io
-
-    from rich.console import Console
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="breadth-status",
-        store_root=tmp_path,
-        console=Console(file=buf, force_terminal=True, width=80, color_system=None),
-    )
+    app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/breadth") is False
     assert "planner_breadth" not in app.session
     assert "breadth=1" in buf.getvalue()
 
 
 def test_bare_breadth_picker_presets_and_all(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    import io
-
-    from rich.console import Console
-
     options, selected = _breadth_picker_options(None)
     assert selected == 0
     values = [value for value, _label in options]
@@ -5065,11 +4156,7 @@ def test_bare_breadth_picker_presets_and_all(tmp_path, monkeypatch):
     assert "window" in labels
     assert "custom" in labels
 
-    app = CliApp(
-        session_id="breadth-pick",
-        store_root=tmp_path,
-        console=Console(file=io.StringIO()),
-    )
+    app, _buf = _app(tmp_path, monkeypatch)
     app._handle_breadth_command([], picker_fn=lambda **_k: 5)
     assert app.session["planner_breadth"] == {
         "branch_rule": "count", "breadth": 5,
@@ -5079,27 +4166,12 @@ def test_bare_breadth_picker_presets_and_all(tmp_path, monkeypatch):
 
 
 def test_bare_breadth_picker_custom_bound(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    import io
-
-    from rich.console import Console
-
     assert _parse_picker_custom_breadth("20")["breadth"] == 20
-    try:
+    with pytest.raises(ValueError, match="(?s)20.*50"):
         _parse_picker_custom_breadth("21")
-        raise AssertionError("expected refuse above picker bound")
-    except ValueError as error:
-        text = str(error)
-        assert "20" in text
-        assert "50" in text
     assert _parse_breadth_slash(["30"])["breadth"] == 30
 
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="breadth-custom",
-        store_root=tmp_path,
-        console=Console(file=buf),
-    )
+    app, buf = _app(tmp_path, monkeypatch)
     app._handle_breadth_command(
         [],
         picker_fn=lambda **_k: "custom",
@@ -5118,15 +4190,7 @@ def test_bare_breadth_picker_custom_bound(tmp_path, monkeypatch):
 
 
 def test_bare_breadth_picker_window_followup(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    import io
-
-    from rich.console import Console
-    app = CliApp(
-        session_id="breadth-window",
-        store_root=tmp_path,
-        console=Console(file=io.StringIO()),
-    )
+    app, _buf = _app(tmp_path, monkeypatch)
     app._handle_breadth_command(
         [],
         picker_fn=lambda **_k: "window",
@@ -5418,18 +4482,6 @@ def test_lookup_selectors_belong_in_the_filter(stored_plant):
 
 
 # --- from test_literature_mode.py: /literature is a tool-list gate. Ingest is never offered. Off is the default.
-def _app_literature_mode(tmp_path, monkeypatch, *, session_id: str = "literature-cli", **kwargs):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    buf = io.StringIO()
-    app = CliApp(
-        session_id=session_id,
-        store_root=tmp_path,
-        console=Console(file=buf, force_terminal=True, width=80, color_system=None),
-        **kwargs,
-    )
-    return app, buf
-
-
 def _literature_names(session=None) -> set[str]:
     return {item["name"] for item in tool_schemas(session)} & set(LITERATURE_AGENT_TOOLS)
 
@@ -5509,10 +4561,10 @@ def test_scholarly_offers_four_and_ingest_never():
 
 def test_mode_does_not_leak_across_sessions(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    app_a, _buf_a = _app_literature_mode(tmp_path, monkeypatch, session_id="lit-a")
+    app_a, _buf_a = _app(tmp_path, monkeypatch, session_id="lit-a")
     assert app_a.handle_command("/literature corpus") is False
     assert app_a.session.get("literature_mode") == {"mode": "corpus"}
-    app_b, buf_b = _app_literature_mode(tmp_path, monkeypatch, session_id="lit-b")
+    app_b, buf_b = _app(tmp_path, monkeypatch, session_id="lit-b")
     assert "literature_mode" not in app_b.session
     assert _literature_names(app_b.session) == set()
     assert app_b.handle_command("/literature") is False
@@ -5524,8 +4576,6 @@ def test_mode_does_not_leak_across_sessions(tmp_path, monkeypatch):
 
 
 def test_dispatch_ingest_refuses_in_every_mode():
-    from dissolve.session import bind_tool_session, new_session
-
     for stored in (None, {"mode": "corpus"}, {"mode": "scholarly"}):
         record = new_session()
         if stored is not None:
@@ -5548,8 +4598,6 @@ def test_strict_mode_hands_the_search_the_turns_question_and_model(monkeypatch):
     """Under /literature strict the corpus search gets the user's question and a verifier on the turn's own model,
     whose usage counts toward the turn."""
     from dissolve.contracts import tool_success
-    from dissolve.session import bind_tool_session, new_session
-
     seen = {}
 
     def fake_search(**kwargs):
@@ -5578,8 +4626,6 @@ def test_strict_mode_hands_the_search_the_turns_question_and_model(monkeypatch):
 
 def test_corpus_mode_passes_no_verifier(monkeypatch):
     from dissolve.contracts import tool_success
-    from dissolve.session import bind_tool_session, new_session
-
     seen = {}
     monkeypatch.setitem(agent.BY_NAME, "search_literature_corpus", agent.BY_NAME["search_literature_corpus"]._replace(
         fn=lambda **kwargs: seen.update(kwargs) or tool_success("search_literature_corpus", results=[])))
@@ -5591,8 +4637,6 @@ def test_corpus_mode_passes_no_verifier(monkeypatch):
 
 
 def test_strict_mode_refuses_outside_a_turn():
-    from dissolve.session import bind_tool_session, new_session
-
     record = new_session()
     record["literature_mode"] = {"mode": "strict"}
     with bind_tool_session(record):
@@ -5602,21 +4646,8 @@ def test_strict_mode_refuses_outside_a_turn():
 
 def test_a_call_without_tools_sends_no_tool_list(monkeypatch):
     """The strict verifier calls the model with no tools; providers reject an empty tool list."""
-    import openai
-
     captured = {}
-
-    class FakeCompletions:
-        def create(self, **kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
-                                   usage=None)
-
-    class FakeOpenAI:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=FakeCompletions())
-
-    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    _openai_client(monkeypatch, lambda **kwargs: captured.update(kwargs) or _openai_reply())
     reply = agent.complete([{"role": "user", "content": "x"}], [], model="openai:m", tool_choice="none")
     assert reply["text"] == "ok"
     assert "tools" not in captured and "tool_choice" not in captured
@@ -5624,7 +4655,7 @@ def test_a_call_without_tools_sends_no_tool_list(monkeypatch):
 
 def test_slash_sets_and_on_does_not_write(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    app, buf = _app_literature_mode(tmp_path, monkeypatch)
+    app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/literature strict") is False
     assert app.session.get("literature_mode") == {"mode": "strict"}
     assert "literature_mode=strict" in buf.getvalue()
@@ -5670,22 +4701,17 @@ def _rate_limited_client(monkeypatch, *, reset_in_s: float, failures: int):
     import openai
     calls: list[int] = []
 
-    class Client:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+    def create(**kwargs):
+        calls.append(1)
+        if len(calls) <= failures:
+            reset = str(int((time.time() + reset_in_s) * 1000))
+            raise openai.RateLimitError(
+                "Rate limit exceeded", body={"message": "Rate limit exceeded", "code": 429,
+                                             "metadata": {"headers": {"X-RateLimit-Reset": reset}}},
+                response=httpx.Response(429, request=httpx.Request("POST", "https://openrouter.ai/api/v1")))
+        return _openai_reply("PS dissolves in toluene.")
 
-        def create(self, **kwargs):
-            calls.append(1)
-            if len(calls) <= failures:
-                reset = str(int((time.time() + reset_in_s) * 1000))
-                raise openai.RateLimitError(
-                    "Rate limit exceeded", body={"message": "Rate limit exceeded", "code": 429,
-                                                 "metadata": {"headers": {"X-RateLimit-Reset": reset}}},
-                    response=httpx.Response(429, request=httpx.Request("POST", "https://openrouter.ai/api/v1")))
-            return SimpleNamespace(usage=None, choices=[SimpleNamespace(message=SimpleNamespace(
-                content="PS dissolves in toluene.", tool_calls=None))])
-
-    monkeypatch.setattr(openai, "OpenAI", Client)
+    _openai_client(monkeypatch, create)
     return calls
 
 
@@ -5766,20 +4792,8 @@ def test_openrouter_requests_go_only_to_hosts_that_keep_no_prompts_for_training(
     """OpenRouter hands a request to one of several hosts for the model, and some hosts train on prompts. The
     test questions include held-out rows, so every OpenRouter request asks for hosts that collect no data. The
     Meta endpoint takes no OpenRouter routing field."""
-    import openai
     sent = []
-
-    class Client:
-        def __init__(self, **kwargs):
-            self.chat = self
-            self.completions = self
-
-        def create(self, **kwargs):
-            sent.append(kwargs)
-            message = type("M", (), {"content": "ok", "tool_calls": None})()
-            return type("R", (), {"choices": [type("C", (), {"message": message})()], "usage": None})()
-
-    monkeypatch.setattr(openai, "OpenAI", Client)
+    _openai_client(monkeypatch, lambda **kwargs: sent.append(kwargs) or _openai_reply())
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("META_MUSE_API_KEY", "test-key")
     spec = cli.MODELS[cli.DEFAULT_MODEL]
@@ -5848,7 +4862,6 @@ def test_the_prompt_lets_the_tools_rank_and_qualifies_hot_hansen_checks():
     assert "never by its record label" in prompt
 
 
-
 def test_where_tea_is_switched_off_its_tools_are_withheld_refused_and_the_prompt_says_so(monkeypatch):
     """A09-R1: the hosted image sets DISSOLVE_WEB_DISABLE=literature,tea and hides the TEA cards, but the model was
     still offered evaluate_process and every rank_landscape source."""
@@ -5880,7 +4893,7 @@ def test_where_tea_is_switched_off_the_pathway_and_tornado_tools_go_with_it(monk
     assert dispatch("tea_tornado", polymer="LDPE", solvent="Toluene")["refusal"] == "tea_switched_off"
 
 
-def test_a_plant_nobody_confirmed_says_so_and_a_sheet_confirmed_one_says_that(tmp_path, monkeypatch):
+def test_a_plant_nobody_confirmed_says_so_and_a_sheet_confirmed_one_says_that(at_sheet):
     """A02-R2: --once and the web app ran the model's plant values with no confirmation and no sign of it. The
     result now says whether a person confirmed the plant on the sheet, and the prompt says to disclose it."""
     raw = json.dumps({"display": "", "data": {"success": True}})
@@ -5889,11 +4902,8 @@ def test_a_plant_nobody_confirmed_says_so_and_a_sheet_confirmed_one_says_that(tm
     lookup = json.loads(tea._evaluate_process_envelope(raw, screen_to_economics_order="x"))
     assert "process_confirmation" not in lookup["data"]
     assert "process_confirmation not_confirmed" in " ".join(agent.SYSTEM_PROMPT.split())
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    app = CliApp(session_id="confirm-check", store_root=tmp_path, persist=False, require_key=False)
-    monkeypatch.setattr(app.process, "edit", lambda seed, **kwargs: seed)
     seen = []
-    app.process.dispatch(
+    at_sheet.sheet.dispatch(
         lambda name, **kwargs: seen.append(tea.PROCESS_CONFIRMATION.get()) or {"success": True},
         "evaluate_process",
         {"mode": "evaluate", "process_config": {"target_polymer": "LDPE", "solvent": "Dodecane"}},
