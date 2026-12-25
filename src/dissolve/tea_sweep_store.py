@@ -18,7 +18,8 @@ hashes, pinned BioSTEAM versions, cited package hashes) equals the running engin
 Built for the hosted site (2 GB, 20-40 people at once): a file is downloaded the first time a question needs it,
 under a per-file lock and at most MAX_PARALLEL_DOWNLOADS downloads at once, checked against the manifest's sha256,
 and kept in DISSOLVE_TEA_SWEEP_DIR, which never holds more than DISSOLVE_TEA_SWEEP_MAX_MB (default 300) of files:
-the least recently used are deleted first. A lookup opens the file read-only, reads one row and decompresses that one
+the least recently used are deleted first. A file already there may be left from another engine's store, so it is used
+only when its own fingerprint equals the manifest's, and is downloaded again otherwise. A lookup opens the file read-only, reads one row and decompresses that one
 record; nothing else stays in memory but the manifest and a few files' templates. Any failure (network, checksum,
 missing file, other engine) answers None, and the caller runs the plant live.
 """
@@ -196,6 +197,7 @@ class SweepStore:
         self._last_use: dict[str, float] = {}
         self._pins: collections.Counter = collections.Counter()  # readers of each file right now: never evicted
         self._reserved = 0  # bytes of downloads in flight, counted against the cap
+        self._checked: dict[str, float] = {}  # the write time of each file known to be the manifest's
         self._templates: "collections.OrderedDict[str, tuple[float, bytes, bytes]]" = collections.OrderedDict()
         self.stats: collections.Counter = collections.Counter()
 
@@ -278,15 +280,34 @@ class SweepStore:
         self._reserved += need
         return True
 
-    def _ensure(self, pid: str, entry: Mapping[str, Any]) -> Optional[Path]:
+    def _is_the_manifests(self, pid: str, path: Path, fingerprint: Mapping[str, Any]) -> bool:
+        """Whether the file on disk is this manifest's: downloaded for it here, or written by the same engine. The size
+        cannot tell, because it comes in 16 KB pages. Call under the file's lock."""
+        try:
+            written = path.stat().st_mtime
+            if self._checked.get(pid) != written:
+                con = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+                try:
+                    own = con.execute("SELECT v FROM meta WHERE k = 'fingerprint'").fetchone()[0]
+                finally:
+                    con.close()
+                if json.loads(own) != fingerprint:
+                    return False
+                self._checked[pid] = written
+            return True
+        except Exception:  # missing or unreadable: download it
+            return False
+
+    def _ensure(self, pid: str, entry: Mapping[str, Any], fingerprint: Mapping[str, Any]) -> Optional[Path]:
         """The local file, pinned for the caller (who must _unpin it), downloading it first if needed; or None."""
         path = self.directory / f"{pid}.sqlite"
         size = int(entry.get("bytes") or 0)
         if not size or size > self.max_bytes:
             return None
         with self._lock_for(pid):
+            usable = self._is_the_manifests(pid, path, fingerprint)
             with self._guard:
-                if path.exists() and path.stat().st_size == size:
+                if usable and path.exists() and path.stat().st_size == size:
                     self._pins[pid] += 1
                     self._last_use[pid] = time.monotonic()
                     return path
@@ -303,6 +324,7 @@ class SweepStore:
                         raise ValueError(f"checksum mismatch for {pid}")
                     with self._guard:
                         os.replace(part, path)
+                        self._checked[pid] = path.stat().st_mtime
                         self._pins[pid] += 1
                         self._last_use[pid] = time.monotonic()
                 except Exception as error:
@@ -359,7 +381,7 @@ class SweepStore:
             if entry is None:
                 self.stats["no_file"] += 1
                 return None
-            path = self._ensure(pid, entry)
+            path = self._ensure(pid, entry, manifest["fingerprint"])
             if path is None:
                 return None
             try:

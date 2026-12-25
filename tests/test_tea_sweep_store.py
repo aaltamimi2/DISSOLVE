@@ -137,6 +137,39 @@ def test_forty_people_at_once_download_each_file_once_and_all_get_their_plant(tm
     assert sorted(set(gets)) == sorted(gets) and len([g for g in gets if g.endswith(".sqlite")]) == 1
 
 
+def test_a_file_left_from_another_engine_is_downloaded_again(tmp_path):
+    """A republished store gives the same names, and often the same sizes, to files with another engine's numbers."""
+    local, config = tmp_path / "local", _config()
+    other = {**FINGERPRINT, "worker_source_sha256": "d" * 64}
+    sizes = {}
+    for folder, fingerprint, msp in (("old", FINGERPRINT, 1.0), ("new", other, 2.0)):
+        (tmp_path / folder).mkdir()
+        entries = _build(tmp_path / folder, [(config, _result(msp))], fingerprint)
+        sizes[folder] = [entry["bytes"] for entry in entries.values()]
+        store = sweep.SweepStore((tmp_path / folder).as_uri(), local, 50 * 1024 * 1024)
+        for _ in range(3):
+            assert store.lookup(tea._config_key(config), fingerprint)["tea"]["msp_usd_per_kg"] == msp
+        assert store.stats["downloaded"] == 1 and store.stats["hit"] == 3
+    assert sizes["old"] == sizes["new"]
+    after_a_restart = sweep.SweepStore((tmp_path / "new").as_uri(), local, 50 * 1024 * 1024)
+    assert after_a_restart.lookup(tea._config_key(config), other)["tea"]["msp_usd_per_kg"] == 2.0
+    assert not after_a_restart.stats["downloaded"]
+
+
+def test_a_downloaded_file_is_used_on_the_word_of_the_manifest(tmp_path):
+    """The manifest's checksum vouches for it, so a manifest given a new fingerprint does not cost a download a lookup."""
+    remote, config = tmp_path / "remote", _config()
+    remote.mkdir()
+    _build(remote, [(config, _result(2.0))])
+    manifest = json.loads((remote / "manifest.json").read_text())
+    renamed = manifest["fingerprint"] = {**FINGERPRINT, "worker_source_sha256": "d" * 64}
+    (remote / "manifest.json").write_text(json.dumps(manifest))
+    store = sweep.SweepStore(remote.as_uri(), tmp_path / "local", 50 * 1024 * 1024)
+    for _ in range(3):
+        assert store.lookup(tea._config_key(config), renamed) is not None
+    assert store.stats["downloaded"] == 1
+
+
 def test_an_unreachable_store_answers_nothing_and_raises_nothing(tmp_path):
     store = sweep.SweepStore((tmp_path / "nowhere").as_uri(), tmp_path / "local", 10 * 1024 * 1024)
     assert store.lookup(tea._config_key(_config()), FINGERPRINT) is None
