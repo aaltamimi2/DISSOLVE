@@ -1013,10 +1013,6 @@ def test_doctor_adds_snapshot_pin_after_registry_only(tmp_path, monkeypatch):
 
 
 # --- from test_evaluate_safety_standing.py: evaluate / lookup comparison rows stamp safety_standing.
-def _data_evaluate_safety_standing(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    return envelope["data"]
 
 
 def _record_by_label(label: str) -> dict:
@@ -1049,7 +1045,7 @@ def _public_from_record(record: dict, **overrides) -> dict:
 def test_evaluate_comparison_rows_stamp_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
-    payload = _data_evaluate_safety_standing(tea.evaluate_tea_lca_scenarios(
+    payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record(c1)], engine_mode="auto",
     ))
     assert payload.get("success") is True
@@ -1062,7 +1058,7 @@ def test_evaluate_comparison_rows_stamp_not_requested(monkeypatch):
 def test_evaluate_process_evaluate_stamps_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
-    payload = _data_evaluate_safety_standing(tea.evaluate_process(
+    payload = _data(tea.evaluate_process(
         mode="evaluate",
         process_config=_public_from_record(c1),
         engine_mode="auto",
@@ -1077,7 +1073,7 @@ def test_two_row_evaluate_stamps_every_comparison_row(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
     c2 = _record_by_label("ldpe-route-c2")
-    payload = _data_evaluate_safety_standing(tea.evaluate_tea_lca_scenarios(
+    payload = _data(tea.evaluate_tea_lca_scenarios(
         [_public_from_record(c1), _public_from_record(c2)],
         engine_mode="auto",
     ))
@@ -1092,7 +1088,7 @@ def test_two_row_evaluate_stamps_every_comparison_row(monkeypatch):
 
 def test_lookup_comparison_rows_stamp_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
-    payload = _data_evaluate_safety_standing(tea.lookup_admitted_process_records(
+    payload = _data(tea.lookup_admitted_process_records(
         target_polymer="LDPE",
         solvent="Dodecane",
         energy_cases=["C1", "C2"],
@@ -1108,7 +1104,7 @@ def test_lookup_comparison_rows_stamp_not_requested(monkeypatch):
 
 def test_evaluate_process_lookup_stamps_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
-    payload = _data_evaluate_safety_standing(tea.evaluate_process(
+    payload = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={
             "target_polymer": "LDPE",
@@ -1128,7 +1124,7 @@ def test_rank_copies_producer_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
-        first = _data_evaluate_safety_standing(tea.evaluate_tea_lca_scenarios(
+        first = _data(tea.evaluate_tea_lca_scenarios(
             [_public_from_record(c1), _public_from_record(c2)],
             engine_mode="auto",
         ))
@@ -1138,7 +1134,7 @@ def test_rank_copies_producer_not_requested(monkeypatch):
             source_basis="tea_cache_exact",
             data=first,
         )
-        ranked = _data_evaluate_safety_standing(tea.rank_landscape(handle=handle))
+        ranked = _data(tea.rank_landscape(handle=handle))
     assert first["comparison_rows"][0]["safety_standing"]["status"] == (
         "not_requested"
     )
@@ -1166,7 +1162,7 @@ def test_illegal_bound_standing_is_not_copied():
 def test_sensitivity_rows_stamp_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
-    payload = _data_evaluate_safety_standing(tea.analyze_tea_sensitivity(
+    payload = _data(tea.analyze_tea_sensitivity(
         _public_from_record(c1),
         parameter="solvent_price",
         engine_mode="auto",
@@ -1185,7 +1181,7 @@ def test_sensitivity_rows_stamp_not_requested(monkeypatch):
 def test_evaluate_process_sensitivity_stamps_not_requested(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
-    payload = _data_evaluate_safety_standing(tea.evaluate_process(
+    payload = _data(tea.evaluate_process(
         mode="sensitivity",
         process_config=_public_from_record(c1),
         parameter="solvent_price",
@@ -1204,7 +1200,7 @@ def test_incomplete_sensitivity_does_not_stamp_rows(monkeypatch):
     _forbid_live(monkeypatch)
     c1 = _record_by_label("ldpe-route-c1")
     cfg = c1["config"]
-    payload = _data_evaluate_safety_standing(tea.evaluate_process(
+    payload = _data(tea.evaluate_process(
         mode="sensitivity",
         process_config={
             "target_polymer": cfg["target_plastic"],

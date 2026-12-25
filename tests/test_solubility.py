@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import math
 import re
@@ -10,6 +11,7 @@ import pytest
 import standin_tea
 from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
+from rich.console import Console
 
 from dissolve import agent, analysis, tea
 from dissolve import getter_cycle, green_screens, polymer_screens, precipitation_order, thermodynamics as thermo
@@ -42,10 +44,7 @@ _ROUTE_SUFFIXES = ("-route-c1", "-route-c2", "-route-c3")
 
 
 def _data(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    assert isinstance(envelope["data"], dict)
-    return envelope["data"]
+    return parse_tool_result(raw)["data"]
 
 
 def _schema(name: str) -> dict:
@@ -289,8 +288,6 @@ def test_record_form_is_echoed_and_does_not_reshape(monkeypatch):
 
 
 # --- from test_solvent_scope.py: `/solvents` toggle — first wiring slice against SOLVENTS_TOGGLE_SPEC.rev2.
-def _data_solvent_scope(raw: str) -> dict:
-    return parse_tool_result(raw)["data"]
 
 
 def test_freeze_set_is_closed():
@@ -325,7 +322,7 @@ def test_common_universe_is_intersection_not_a_second_policy():
 def test_named_out_of_scope_refuses_not_unknown():
     with bind_tool_session(new_session()):
         with thermo.bind_query_solvent_scope("common"):
-            payload = _data_solvent_scope(solubility_query(
+            payload = _data(solubility_query(
                 polymers=["LDPE"], solvents=["n-methyl-2-pyrrolidinone"],
                 temperatures=[80.0],
             ))
@@ -333,30 +330,30 @@ def test_named_out_of_scope_refuses_not_unknown():
     assert payload["error_code"] == "solvent_not_in_scope"
     assert payload["solvent_scope"] == "common"
     assert payload["solvent_scope_origin"] == "query"
-    water = _data_solvent_scope(solubility_query(
+    water = _data(solubility_query(
         polymers=["LDPE"], solvents=["h2o"], temperatures=[80.0],
         solvent_scope="common",
     ))
     assert water["success"] is False
     assert water["error_code"] == "solvent_not_in_scope"
     for scope in ("common", "all"):  # what is available is always counted over the whole catalog
-        unknown = _data_solvent_scope(solubility_query(
+        unknown = _data(solubility_query(
             polymers=["LDPE"], solvents=["not-a-real-solvent-xx"], temperatures=[80.0], solvent_scope=scope))
         assert unknown["success"] is False
         assert (unknown["error_code"], unknown["available_count"]) == ("unknown_solvents", 990)
         assert "available_solvents" not in unknown
-    screen = _data_solvent_scope(polymer_screens.screen_polymer_separation(
+    screen = _data(polymer_screens.screen_polymer_separation(
         feed_polymers=["LDPE", "PP"], solvents=["not-a-real-solvent-xx"], temperature_min_c=80.0,
         temperature_max_c=80.0, solvent_scope="common"))
     assert (screen["error_code"], screen["available_count"]) == ("unknown_solvents", 990)
 
 
 def test_surviving_solvent_number_identity():
-    all_payload = _data_solvent_scope(solubility_query(
+    all_payload = _data(solubility_query(
         polymers=["LDPE"], solvents=["toluene"], temperatures=[80.0],
         solvent_scope="all",
     ))
-    common_payload = _data_solvent_scope(solubility_query(
+    common_payload = _data(solubility_query(
         polymers=["LDPE"], solvents=["toluene"], temperatures=[80.0],
         solvent_scope="common",
     ))
@@ -372,7 +369,7 @@ def test_surviving_solvent_number_identity():
 
 
 def test_omit_solvents_common_shrinks_axis_not_fitted_count():
-    payload = _data_solvent_scope(solubility_query(
+    payload = _data(solubility_query(
         polymers=["LDPE"], temperatures=[80.0], solvent_scope="common",
     ))
     assert payload["success"] is True
@@ -386,7 +383,7 @@ def test_omit_solvents_common_shrinks_axis_not_fitted_count():
 def test_under_coverage_denominator_is_scope_n():
     from dissolve.polymer_screens import screen_polymer_separation
 
-    payload = _data_solvent_scope(screen_polymer_separation(
+    payload = _data(screen_polymer_separation(
         feed_polymers=["LDPE", "PP"],
         temperature_min_c=80.0,
         temperature_max_c=80.0,
@@ -402,17 +399,15 @@ def test_under_coverage_denominator_is_scope_n():
         assert count < 0.90 * 69
 
 
-def test_session_default_and_clear(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
+def _app(monkeypatch, **options) -> tuple[CliApp, io.StringIO]:
+    """The command-line app of one session, and what it prints."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    app = CliApp(
-        session_id="solvents-session",
-        store_root=tmp_path,
-        console=Console(file=io.StringIO()),
-    )
+    buf = io.StringIO()
+    return CliApp(console=Console(file=buf, force_terminal=True, width=80, color_system=None), **options), buf
+
+
+def test_session_default_and_clear(tmp_path, monkeypatch):
+    app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-session")
     assert SOLVENTS.parse([]) is None
     assert SOLVENTS.parse(["common"]) == {"scope": "common"}
     try:
@@ -424,7 +419,7 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
     assert app.session.get("solvent_scope") == {"scope": "common"}
     session = dict(app.session)
     with bind_tool_session(session):
-        payload = _data_solvent_scope(solubility_query(polymers=["LDPE"], temperatures=[80.0]))
+        payload = _data(solubility_query(polymers=["LDPE"], temperatures=[80.0]))
     assert payload["solvent_scope"] == "common"
     assert payload["solvent_scope_origin"] == "session_default"
     assert payload["selection"]["solvent_count"] == 69
@@ -445,10 +440,6 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
 def test_a_session_can_live_in_a_store_the_caller_supplies(tmp_path, monkeypatch):
     """The hosted web app lost every chat at each redeploy: sessions were files in its container (owner, 2026-09-24).
     CliApp now takes any store with _Store's load, save and append, and a database keeps the web app's."""
-    import io
-
-    from rich.console import Console
-
     class MemoryStore:
         def __init__(self):
             self.session_id, self.state, self.events = "kept-session", None, []
@@ -462,53 +453,33 @@ def test_a_session_can_live_in_a_store_the_caller_supplies(tmp_path, monkeypatch
         def append(self, role, content, **metadata):
             self.events.append((role, content))
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     store = MemoryStore()
-    app = CliApp(store=store, console=Console(file=io.StringIO()))
+    app, _buf = _app(monkeypatch, store=store)
     assert app.handle_command("/solvents all") is False
     assert store.state["session"]["solvent_scope"] == {"scope": "all"}
     assert app.store is store and store.events == []  # a slash command changes state; it is not a chat turn
-    again = CliApp(store=store, console=Console(file=io.StringIO()))  # a new process, as after a redeploy
+    again, _buf = _app(monkeypatch, store=store)  # a new process, as after a redeploy
     assert again.session["solvent_scope"] == {"scope": "all"} and again.store.session_id == "kept-session"
 
 
-def test_bare_solvents_non_tty_prints_status(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="solvents-status",
-        store_root=tmp_path,
-        console=Console(file=buf, force_terminal=True, width=80, color_system=None),
-    )
+@pytest.mark.parametrize("stdin_tty, stdout_tty", [(False, True), (True, False)])
+def test_bare_solvents_prints_the_scope_when_no_one_can_pick(stdin_tty, stdout_tty, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: stdin_tty)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: stdout_tty)
+    app, buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-status")
     assert app.handle_command("/solvents") is False
     assert app.session["solvent_scope"] == {"scope": "common"}
     assert "solvent_scope=common" in buf.getvalue()
 
 
 def test_bare_solvents_dumb_term_prints_status(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("TERM", "dumb")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
 
     opened = []
     monkeypatch.setattr("dissolve.cli._run_arrow_picker", lambda *_a, **_k: opened.append("picker"))
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="solvents-dumb",
-        store_root=tmp_path,
-        console=Console(file=buf),
-    )
+    app, buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-dumb")
     assert app.handle_command("/solvents") is False
     assert opened == []
     assert app.session["solvent_scope"] == {"scope": "common"}
@@ -518,30 +489,7 @@ def test_bare_solvents_dumb_term_prints_status(tmp_path, monkeypatch):
     assert opened == ["picker"]  # the same command does open it on a terminal that can draw it
 
 
-def test_bare_solvents_stdout_pipe_prints_status(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="solvents-stdout",
-        store_root=tmp_path,
-        console=Console(file=buf),
-    )
-    assert app.handle_command("/solvents") is False
-    assert app.session["solvent_scope"] == {"scope": "common"}
-
-
 def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     options, selected = _solvents_picker_options("all")
     assert selected == 1
     labels = " ".join(label for _value, label in options)
@@ -550,12 +498,7 @@ def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
     assert "786" not in labels
     assert "(current)" in options[1][1]
 
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="solvents-pick",
-        store_root=tmp_path,
-        console=Console(file=buf, force_terminal=True, width=80, color_system=None),
-    )
+    app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-pick")
     app._handle_solvents_command(
         [], picker_fn=lambda **_k: "common",
     )
@@ -565,35 +508,15 @@ def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
 
 
 def test_bare_solvents_picker_rejects_unknown(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    app = CliApp(
-        session_id="solvents-bad",
-        store_root=tmp_path,
-        console=Console(file=io.StringIO()),
-    )
+    app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-bad")
     app._handle_solvents_command([], picker_fn=lambda **_k: "nope")
     assert app.session["solvent_scope"] == {"scope": "common"}
 
 
 def test_bare_solvents_quiet_never_prompts(tmp_path, monkeypatch):
-    import io
-
-    from rich.console import Console
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-    buf = io.StringIO()
-    app = CliApp(
-        session_id="solvents-quiet",
-        store_root=tmp_path,
-        console=Console(file=buf),
-        quiet=True,
-    )
+    app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-quiet", quiet=True)
     app._handle_solvents_command([], picker_fn=None)
     assert app.session["solvent_scope"] == {"scope": "common"}
 
@@ -602,7 +525,7 @@ def test_query_overrides_session():
     session = new_session()
     session["solvent_scope"] = {"scope": "common"}
     with bind_tool_session(session):
-        payload = _data_solvent_scope(solubility_query(
+        payload = _data(solubility_query(
             polymers=["LDPE"], temperatures=[80.0], solvent_scope="all",
         ))
     assert payload["solvent_scope"] == "all"
@@ -611,7 +534,7 @@ def test_query_overrides_session():
 
 
 def test_invalid_scope_token():
-    payload = _data_solvent_scope(solubility_query(
+    payload = _data(solubility_query(
         polymers=["LDPE"], temperatures=[80.0], solvent_scope="nope",
     ))
     assert payload["success"] is False
@@ -706,7 +629,7 @@ def test_a_shortlist_says_how_many_solvents_qualified():
     from dissolve import polymer_screens, thermodynamics as thermo
     with bind_tool_session(new_session()):
         with thermo.bind_query_solvent_scope("common"):
-            data = _data_solvent_scope(polymer_screens.screen_polymer_separation(
+            data = _data(polymer_screens.screen_polymer_separation(
                 feed_polymers=["PS", "PP"], target_polymers=["PS"], require_atmospheric=True,
                 temperature_min_c=25.0, temperature_max_c=25.0))
     assert data["shortlist_is_default"] is True and data["shortlist_per_target"] == 3
@@ -717,11 +640,11 @@ def test_a_shortlist_says_how_many_solvents_qualified():
 def test_an_out_of_scope_refusal_names_its_remedy():
     """Validation 2026-09-25: "Does water dissolve LDPE at 80 °C?" was refused (water is outside the 69 common
     solvents) and the agent, told refusals are final, never asked again. The refusal now says how."""
-    water = _data_solvent_scope(solubility_query(
+    water = _data(solubility_query(
         polymers=["LDPE"], solvents=["h2o"], temperatures=[80.0], solvent_scope="common"))
     assert water["error_code"] == "solvent_not_in_scope"
     assert "solvent_scope='all'" in water["remedy"]
-    served = _data_solvent_scope(solubility_query(
+    served = _data(solubility_query(
         polymers=["LDPE"], solvents=["h2o"], temperatures=[80.0], solvent_scope="all"))
     assert served["success"] is True
     assert "repeat that call once with\nsolvent_scope='all'" in agent.SYSTEM_PROMPT

@@ -20,9 +20,9 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import standin_tea
 from guards import block_conformers, block_processes
 from rich.console import Console
-from standin_tea import patch_everywhere
 
 from dissolve import (
     agent, contaminant_removal, contaminant_workbook, contaminants, plastchem_release, plastchem_store, separation, tea,
@@ -30,20 +30,14 @@ from dissolve import (
 )
 from dissolve import contaminant_workbook as C
 from dissolve import cosmo_logp as cl
-from dissolve.cli import CliApp
+from dissolve.cli import CliApp, doctor_report
 from dissolve.contracts import parse_tool_result
 from dissolve.cosmo_logp import Atom
 from dissolve.logp_command import _parse_contaminant_slash
 from dissolve.session import bind_tool_session, new_session
 
 
-@pytest.fixture(autouse=True)
-def _live_tea_works(monkeypatch, tmp_path):
-    """TEA answers only when live TEA works; these tests stand in a working engine (tests of the check itself
-    override this) and never see this checkout's own live environment (.venv-tea, vendor/plastics)."""
-    monkeypatch.setattr(tea, "_live_tea_blocker", lambda: None)
-    patch_everywhere(monkeypatch, tea, "_REPO_TEA_PYTHON", tmp_path / "no-venv-tea" / "python")
-    monkeypatch.setattr(tea.tea_polymer_parameters, "VENDORED_PLASTICS", tmp_path / "no-vendored-plastics")
+tea_engine = standin_tea.tea_engine
 
 
 @pytest.fixture(autouse=True)
@@ -71,10 +65,12 @@ def held_files_only(monkeypatch):
 @pytest.fixture
 def held_surfaces(monkeypatch, tmp_path):
     """Made-up ORCA surfaces and COSMObase files where the command line looks for them. The real ones are not published
-    (COSMObase is licensed; new surfaces need ORCA 6), and only their names matter when ln(gamma) is stubbed."""
+    (COSMObase is licensed; new surfaces need ORCA 6), and only their names matter when ln(gamma) is stubbed.
+    Returns the folder of the ORCA surfaces."""
     artifacts, solvents = _dummy_p3_dirs(tmp_path)
     monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(artifacts))
     monkeypatch.setattr(cl, "DEFAULT_COSMOBASE_SOLVENTS_DIR", solvents)
+    return artifacts
 
 
 # --- from test_contaminant_aliases.py: Commit F: table lookup + served identity. No query-time parser.
@@ -578,30 +574,51 @@ def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
 _FOREVER_S = 60.0  # longer than any run here takes on a busy machine; only a failing test waits this long
 
 
-def _ended_job(handle: str, jobs_dir: Path | None = None) -> dict:
+def _touch(path: Path, body: str = "dummy-surface\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    return path
+
+
+def _writes_a_surface(stem: str | None = None):
+    """A calculation that starts no ORCA and leaves a made-up surface: a solvent's by name, else the solute's own."""
+    def runner(ctx):
+        assert "%pal" not in str(ctx)
+        assert stem or "1-octanol" not in str(ctx.get("solvents") or [])
+        return {"orcacosmo": _touch(Path(ctx["artifacts_dir"]) / f"{stem or ctx['inchikey']}_cosmo.solute.orcacosmo")}
+    return runner
+
+
+def _no_calculation(ctx):
+    raise RuntimeError("this job must not start a calculation")
+
+
+def _hold_the_run(monkeypatch, stem: str | None = None) -> tuple[threading.Event, threading.Event]:
+    """In ORCA's place, a calculation that waits for the first event and sets the second one when it has ended."""
+    release, finished = threading.Event(), threading.Event()
+
+    def runner(ctx):
+        release.wait(timeout=_FOREVER_S)
+        produced = _writes_a_surface(stem)(ctx)
+        finished.set()
+        return produced
+
+    monkeypatch.setattr(cl, "run_dft_orca", runner)
+    return release, finished
+
+
+def _ended_job(handle: str) -> dict:
     deadline = time.monotonic() + _FOREVER_S
     while time.monotonic() < deadline:
-        record = cl.solute_dft_job_status(handle, jobs_dir=jobs_dir)
+        record = cl.solute_dft_job_status(handle)
         if record.get("status") in {"done", "failed"}:
             return record
         time.sleep(0.02)
     raise AssertionError(f"job {handle} did not end: {record}")
 
 
-def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
-    tmp_path, monkeypatch,
-):
-    release, finished = threading.Event(), threading.Event()
-
-    def runner(ctx):
-        release.wait(timeout=_FOREVER_S)
-        dest = Path(ctx["artifacts_dir"]) / f"{ctx['inchikey']}_cosmo.solute.orcacosmo"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("dummy-surface\n")
-        finished.set()
-        return {"orcacosmo": dest}
-
-    monkeypatch.setattr(cl, "run_dft_orca", runner)
+def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(tmp_path, monkeypatch):
+    release, finished = _hold_the_run(monkeypatch)
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/contaminant logp --smiles CCO") is False
     assert not finished.is_set()  # the command is back while its run is still held
@@ -628,17 +645,7 @@ def test_logp_new_smiles_returns_handle_and_estimate_without_blocking(
 
 
 def test_logp_solvent_dft_returns_handle_without_blocking(tmp_path, monkeypatch):
-    release, finished = threading.Event(), threading.Event()
-
-    def runner(ctx):
-        release.wait(timeout=_FOREVER_S)
-        dest = Path(ctx["artifacts_dir"]) / "octanol_cosmo.solute.orcacosmo"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("dummy-octanol-surface\n")
-        finished.set()
-        return {"orcacosmo": dest}
-
-    monkeypatch.setattr(cl, "run_dft_orca", runner)
+    release, finished = _hold_the_run(monkeypatch, "octanol")
     app, buf = _app(tmp_path, monkeypatch)
     assert app.handle_command("/contaminant logp --solvent-dft 1-octanol") is False
     assert not finished.is_set()  # the command is back while its run is still held
@@ -685,18 +692,11 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     assert "dft=not_run" in text
     assert not (tmp_path / "cosmo-jobs").exists()
 
-    artifacts = tmp_path / "cosmo-artifacts"
-    artifacts.mkdir(parents=True, exist_ok=True)
-    (artifacts / "water_cosmo.solute.orcacosmo").write_text("dummy-water\n")
-    (artifacts / "dep_cosmo.solute.orcacosmo").write_text("dummy-dep\n")
-    (artifacts / "octanol_cosmo.solute.orcacosmo").write_text(
-        "route=orca\nparameterisation=24a\n"
-    )
-    solvents = tmp_path / "cosmo"
-    solvents.mkdir(parents=True, exist_ok=True)
-    (solvents / "1-octanol_c0.cosmo").write_text("dummy-octanol-cb\n")
-    (solvents / "h2o_c0.cosmo").write_text("dummy-water-cb\n")
-    monkeypatch.setattr(cl, "DEFAULT_COSMOBASE_SOLVENTS_DIR", solvents)
+    for stem in ("water", "dep", "octanol"):
+        _touch(tmp_path / "cosmo-artifacts" / f"{stem}_cosmo.solute.orcacosmo")
+    for name in ("1-octanol_c0.cosmo", "h2o_c0.cosmo"):
+        _touch(tmp_path / "cosmo" / name)
+    monkeypatch.setattr(cl, "DEFAULT_COSMOBASE_SOLVENTS_DIR", tmp_path / "cosmo")
     monkeypatch.setattr(cl, "ln_gamma_infinite_dilution", lambda *a, **k: 0.0)
     app2, buf2 = _app(tmp_path, monkeypatch)
     assert app2.handle_command(
@@ -717,10 +717,8 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
 _DEHP = "di-(2-ethylhexyl) phthalate (DEHP)"
 
 
-def _plan(**kwargs) -> dict:
-    return _data(separation.plan_multistage_separation(
-        ["LDPE", "PP"], top_k_routes=1, breadth=1, **kwargs,
-    ))
+def _plan(feed=("LDPE", "PP"), **kwargs) -> dict:
+    return _data(separation.plan_multistage_separation(list(feed), top_k_routes=1, breadth=1, **kwargs))
 
 
 def _candidate(payload: dict, solvent: str) -> dict:
@@ -886,23 +884,6 @@ def test_evaluator_path_carries_the_same_fields():
 _PAIR = ["LDPE", "EVOH"]
 
 
-def _plan_contaminant_planner_embed(feed, **kwargs) -> dict:
-    return _data(separation.plan_multistage_separation(
-        feed, top_k_routes=1, breadth=1, **kwargs,
-    ))
-
-
-def _candidate_contaminant_planner_embed(payload: dict, solvent: str | None = None) -> dict:
-    rows = payload.get("candidate_solvents") or []
-    if solvent is None:
-        return rows[0] if rows else {}
-    wanted = solvent.casefold()
-    for row in rows:
-        if str(row.get("solvent") or "").casefold() == wanted:
-            return row
-    return {}
-
-
 def test_no_parallel_planner(monkeypatch):
     """The one planner has its steps assessed by contaminant_removal, which asks the STRAP screen at each stage."""
     answers = {"assess": [], "strap_at_stage": []}
@@ -931,7 +912,7 @@ def test_no_parallel_planner(monkeypatch):
 
 
 def test_a_mixed_request_assesses_the_supported_subset_and_says_so():
-    payload = _plan_contaminant_planner_embed(["LDPE", "PP"], contaminants=["not-a-real-contaminant", _DEHP])
+    payload = _plan(["LDPE", "PP"], contaminants=["not-a-real-contaminant", _DEHP])
     assert payload["success"] is True
     removal = payload["contaminant_removal"]
     assert removal["contaminants"]["assessed"] == [_DEHP]
@@ -979,7 +960,7 @@ def test_strap_applies_only_when_every_stage_passes_and_is_never_swapped():
 def test_owner_example_strap_reports_every_stage_and_applies_nothing_it_cannot_pass():
     """The owner's PFAS example asking for STRAP: every dissolution stage is judged at its own temperature; when one
     fails or cannot be checked, no stamp and no wash are applied, and the wash the rule could have used is still shown."""
-    payload = _plan_contaminant_planner_embed(_TRIPLE, contaminants="PFAS", contaminant_route="strap")
+    payload = _plan(_TRIPLE, contaminants="PFAS", contaminant_route="strap")
     assert payload["success"] is True
     removal = payload["contaminant_removal"]
     dissolutions = [item for item in payload["steps"] if item.get("dissolved_polymer")]
@@ -1023,7 +1004,7 @@ def test_the_strap_screen_fails_in_toluene_with_pet_left_behind_and_passes_witho
 
 
 def test_a_wash_step_names_the_rule_and_carries_no_polymer():
-    payload = _plan_contaminant_planner_embed(_TRIPLE, contaminants=_DEHP, contaminant_route="wash")
+    payload = _plan(_TRIPLE, contaminants=_DEHP, contaminant_route="wash")
     assert payload["success"] is True
     removal = payload["contaminant_removal"]
     assert removal["rule"]["id"] == contaminant_removal.RULE_ID and removal["rule"]["text"] == contaminant_removal.RULE_TEXT
@@ -1038,7 +1019,7 @@ def test_a_wash_step_names_the_rule_and_carries_no_polymer():
 
 
 def test_owner_example_wash_for_pfas_reaches_the_whole_feed():
-    payload = _plan_contaminant_planner_embed(_TRIPLE, contaminants="PFAS", contaminant_route="wash")
+    payload = _plan(_TRIPLE, contaminants="PFAS", contaminant_route="wash")
     assert payload["success"] is True
     removal = payload["contaminant_removal"]
     assert (removal["applied_route"], removal["selected_by"]) == ("wash", "user")
@@ -1221,9 +1202,9 @@ def test_detect_length_unit_defaults_to_angstrom_without_two_carbons():
 
 # ------------------------------------------------------------- ORCA text i/o
 
-def test_new_simulations_are_optional_and_the_doctor_says_where_to_get_them(monkeypatch, tmp_path):
-    from dissolve.cli import doctor_report
-
+def test_new_simulations_are_optional_and_the_doctor_says_where_to_get_them(monkeypatch, tmp_path, tea_engine):
+    tea_engine.take_down()  # the doctor reports on a machine that has neither engine
+    monkeypatch.delenv("DISSOLVE_TEA_PYTHON")
     monkeypatch.delenv("ORCA_BIN", raising=False)
     monkeypatch.setenv(cl.COSMO_PYTHON_ENV, str(tmp_path / "no-python"))
     monkeypatch.setattr(shutil, "which", lambda name: None)
@@ -1423,7 +1404,6 @@ def test_solvent_file_stem_maps_corpus_names_to_cosmobase():
 @pytest.fixture
 def obabel(monkeypatch, tmp_path):
     """Open Babel if it is installed, else a stand-in with its command line that perceives bonds with RDKit."""
-    pytest.importorskip("rdkit")
     if HAS_OBABEL:
         return
     program = tmp_path / "bin" / "obabel"
@@ -1510,7 +1490,6 @@ def test_rescued_orcacosmo_files_are_all_present():
 
 
 def test_a_smiles_that_does_not_parse_is_refused_by_name():
-    pytest.importorskip("rdkit")
     with pytest.raises(cl.CosmoError, match="could not parse SMILES: not_a_smiles"):
         cl.generate_conformers("not_a_smiles", n_embed=2)
 
@@ -1554,7 +1533,6 @@ print("cosmo_logp" in " ".join(sys.modules))
 
 
 def test_ingest_smiles_binds_inchikey_and_does_not_run_dft(held_files_only):
-    pytest.importorskip("rdkit")
     dep = cl.ingest_smiles(cl.DEP_SMILES)
     assert dep["success"] is True
     assert dep["inchikey"] == cl.DEP_INCHIKEY
@@ -1673,11 +1651,6 @@ def test_dependency_errors_name_what_is_missing_and_how_to_get_it(monkeypatch):
 
 # ------------------------------------------------------------- P-3 Δ vs named reference
 
-def _touch(path: Path, body: str = "dummy-surface\n") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body)
-    return path
-
 
 def _dummy_p3_dirs(root: Path) -> tuple[Path, Path]:
     """Isolated ORCA + COSMObase trees. No live DFT."""
@@ -1699,12 +1672,9 @@ def _dummy_p3_dirs(root: Path) -> tuple[Path, Path]:
     return artifacts, solvents
 
 
-def test_a_delta_says_whether_it_is_a_ratio_of_concentrations_or_of_mole_fractions(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+def test_a_delta_says_whether_it_is_a_ratio_of_concentrations_or_of_mole_fractions(held_surfaces):
     rows = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane", "1-octanol", "toluene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
+        cl.DEP_SMILES, ["dichloromethane", "1-octanol", "toluene"], ln_gamma=lambda *a, **k: 0.0,
     )["results"]
     assert [row["basis"] for row in rows] == ["concentration", "concentration", "mole_fraction"]
     for row in rows:
@@ -1774,31 +1744,18 @@ def _ln_gamma_from_map(ln_map, default: float = 0.0):
     return ln_gamma
 
 
-def test_absolute_logp_is_refused_and_does_not_run_dft(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["toluene"], absolute=True,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_absolute_logp_is_refused_and_does_not_run_dft(held_surfaces):
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["toluene"], absolute=True, ln_gamma=lambda *a, **k: 0.0)
     assert payload["success"] is False
     assert payload["error_code"] == "absolute_logp_refused"
     assert payload["dft_ran"] is False
-    none = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["toluene"], reference="none",
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+    none = cl.compute_delta_logd(cl.DEP_SMILES, ["toluene"], reference="none", ln_gamma=lambda *a, **k: 0.0)
     assert none["error_code"] == "absolute_logp_refused"
     assert none["dft_ran"] is False
 
 
-def test_single_solvent_vs_default_water_is_not_an_absolute(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["toluene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 1.0,
-    )
+def test_single_solvent_vs_default_water_is_not_an_absolute(held_surfaces):
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["toluene"], ln_gamma=lambda *a, **k: 1.0)
     assert payload["success"] is True
     assert payload["reference"] == "water"
     assert payload["error_code"] != "absolute_logp_refused"
@@ -1819,13 +1776,8 @@ def test_single_solvent_vs_default_water_is_not_an_absolute(tmp_path):
     assert "volume_correction" in row
 
 
-def test_dichloromethane_water_is_24a_and_toluene_is_not_labelled_24a(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane", "toluene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_dichloromethane_water_is_24a_and_toluene_is_not_labelled_24a(held_surfaces):
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane", "toluene"], ln_gamma=lambda *a, **k: 0.0)
     by_key = {row["solvent_key"]: row for row in payload["results"]}
     dcm = by_key["dichloromethane"]
     toluene = by_key["toluene"]
@@ -1843,13 +1795,8 @@ def test_dichloromethane_water_is_24a_and_toluene_is_not_labelled_24a(tmp_path):
     assert toluene["dft_ran"] is False
 
 
-def test_xylene_refuses_without_becoming_o_xylene(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["xylene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_xylene_refuses_without_becoming_o_xylene(held_surfaces):
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["xylene"], ln_gamma=lambda *a, **k: 0.0)
     row = payload["results"][0]
     assert row["success"] is False
     assert row["error_code"] == "solvent_not_available"
@@ -1858,12 +1805,8 @@ def test_xylene_refuses_without_becoming_o_xylene(tmp_path):
     assert row["dft_ran"] is False
 
 
-def test_unknown_smiles_is_no_validation_basis_and_does_not_start_dft(tmp_path, held_files_only):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        "CCO", ["toluene"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_unknown_smiles_is_no_validation_basis_and_does_not_start_dft(held_surfaces, held_files_only):
+    payload = cl.compute_delta_logd("CCO", ["toluene"], ln_gamma=lambda *a, **k: 0.0)
     assert payload["validation_status"] == cl.VALIDATION_NO_BASIS
     assert payload["validated_ok"] is False
     row = payload["results"][0]
@@ -1872,13 +1815,8 @@ def test_unknown_smiles_is_no_validation_basis_and_does_not_start_dft(tmp_path, 
     assert payload["dft_ran"] is False
 
 
-def test_dehp_is_computed_unvalidated_and_tolerance_stays_1_5(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEHP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_dehp_is_computed_unvalidated_and_tolerance_stays_1_5(held_surfaces):
+    payload = cl.compute_delta_logd(cl.DEHP_SMILES, ["dichloromethane"], ln_gamma=lambda *a, **k: 0.0)
     assert payload["inchikey"] == cl.DEHP_INCHIKEY
     assert payload["validation_status"] == cl.VALIDATION_COMPUTED_UNVALIDATED
     assert payload["validated_ok"] is False
@@ -1888,26 +1826,17 @@ def test_dehp_is_computed_unvalidated_and_tolerance_stays_1_5(tmp_path):
     assert row["dft_ran"] is False
 
 
-def test_dep_matching_anchors_is_validated_and_visually_distinct(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+def test_dep_matching_anchors_is_validated_and_visually_distinct(held_surfaces):
     ln_gamma = _ln_gamma_from_map(_ln_map_from_pairs(cl.ANCHOR_PAIRS))
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=ln_gamma,
-    )
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"], ln_gamma=ln_gamma)
     assert payload["validation_status"] == cl.VALIDATION_VALIDATED
     assert payload["validated_ok"] is True
     assert payload["validation_status"] != cl.VALIDATION_COMPUTED_UNVALIDATED
     assert payload["validation_status"] != cl.VALIDATION_NO_BASIS
 
 
-def test_one_octanol_is_labelled_2002_and_does_not_start_dft(tmp_path, held_files_only):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["1-octanol"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
+def test_one_octanol_is_labelled_2002_and_does_not_start_dft(held_surfaces, held_files_only):
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], ln_gamma=lambda *a, **k: 0.5)
     row = payload["results"][0]
     assert row["success"] is True
     assert row["route"] == cl.COSMOBASE_ROUTE
@@ -1964,9 +1893,7 @@ def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, held_file
     assert "field_origin" not in payload
 
 
-def test_batch_exception_on_one_line_does_not_abort_later_lines(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+def test_batch_exception_on_one_line_does_not_abort_later_lines(held_surfaces, tmp_path, monkeypatch):
     smiles_file = tmp_path / "batch.smi"
     smiles_file.write_text(cl.DEP_SMILES + "\nCCO\n")
     seen = []
@@ -1979,13 +1906,7 @@ def test_batch_exception_on_one_line_does_not_abort_later_lines(tmp_path, monkey
         return real(smiles, *args, **kwargs)
 
     monkeypatch.setattr(cl, "compute_delta_logd", wrapped)
-    payload = cl.compute_delta_logd_batch(
-        smiles_file,
-        ["toluene"],
-        solvents_dir=solvents,
-        artifacts_dir=artifacts,
-        ln_gamma=lambda *a, **k: 0.0,
-    )
+    payload = cl.compute_delta_logd_batch(smiles_file, ["toluene"], ln_gamma=lambda *a, **k: 0.0)
     assert payload["success"] is True
     assert payload["n_refused"] == 1
     assert payload["n_ok"] == 1
@@ -2005,19 +1926,10 @@ def test_batch_missing_file_is_named_and_does_not_run_dft(tmp_path, held_files_o
     assert payload["n_ok"] == 0
 
 
-def test_batch_absolute_refuses_each_line_without_aborting(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+def test_batch_absolute_refuses_each_line_without_aborting(held_surfaces, tmp_path):
     smiles_file = tmp_path / "batch.smi"
     smiles_file.write_text(cl.DEP_SMILES + "\nCCO\n")
-    payload = cl.compute_delta_logd_batch(
-        smiles_file,
-        ["toluene"],
-        absolute=True,
-        solvents_dir=solvents,
-        artifacts_dir=artifacts,
-        ln_gamma=lambda *a, **k: 0.0,
-    )
+    payload = cl.compute_delta_logd_batch(smiles_file, ["toluene"], absolute=True, ln_gamma=lambda *a, **k: 0.0)
     assert payload["success"] is True
     assert payload["n_refused"] == 2
     assert payload["n_ok"] == 0
@@ -2098,24 +2010,10 @@ def test_a_missing_table_cell_is_filled_only_by_a_computed_value_of_that_molecul
 
 # ------------------------------------------------------------- P-4b engine bridge
 
-def _p4b_dummy_compute(tmp_path, monkeypatch, **env):
-    pytest.importorskip("rdkit")
-    for key, value in env.items():
-        if value is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, value)
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    return cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts,
-    )
 
-
-def test_p4b_missing_interpreter_refuses_cosmo_rs_and_does_not_serve_2002(tmp_path, monkeypatch):
-    payload = _p4b_dummy_compute(
-        tmp_path, monkeypatch, **{cl.COSMO_PYTHON_ENV: "/no/such/dissolve-cosmo-python"},
-    )
+def test_p4b_missing_interpreter_refuses_cosmo_rs_and_does_not_serve_2002(held_surfaces, monkeypatch):
+    monkeypatch.setenv(cl.COSMO_PYTHON_ENV, "/no/such/dissolve-cosmo-python")
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"])
     row = payload["results"][0]
     assert row["success"] is False
     assert row["error_code"] == "cosmo_rs_unavailable"
@@ -2128,10 +2026,9 @@ def test_p4b_missing_interpreter_refuses_cosmo_rs_and_does_not_serve_2002(tmp_pa
     assert row["dft_ran"] is False
 
 
-def test_p4b_interpreter_without_opencosmorspy_refuses_and_does_not_recurse(tmp_path, monkeypatch):
-    payload = _p4b_dummy_compute(
-        tmp_path, monkeypatch, **{cl.COSMO_PYTHON_ENV: sys.executable},
-    )
+def test_p4b_interpreter_without_opencosmorspy_refuses_and_does_not_recurse(held_surfaces, monkeypatch):
+    monkeypatch.setenv(cl.COSMO_PYTHON_ENV, sys.executable)
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"])
     row = payload["results"][0]
     assert row["success"] is False
     assert row["error_code"] == "cosmo_rs_unavailable"
@@ -2141,9 +2038,7 @@ def test_p4b_interpreter_without_opencosmorspy_refuses_and_does_not_recurse(tmp_
     assert payload["dft_ran"] is False
 
 
-def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
+def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(held_surfaces, monkeypatch):
     monkeypatch.setenv(cl.COSMO_PYTHON_ENV, sys.executable)
 
     def fake_run(*_a, **_k):
@@ -2152,10 +2047,7 @@ def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(tmp_path, monkeypa
         })()
 
     monkeypatch.setattr(cl.subprocess, "run", fake_run)
-    payload = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts,
-    )
+    payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"])
     row = payload["results"][0]
     assert row["error_code"] == "cosmo_rs_unavailable"
     assert "not-json" in row["error"]
@@ -2166,10 +2058,7 @@ def test_p4b_unparseable_stdout_and_timeout_are_named_refuses(tmp_path, monkeypa
         raise cl.subprocess.TimeoutExpired(cmd=["python"], timeout=0.01)
 
     monkeypatch.setattr(cl.subprocess, "run", boom)
-    timed = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["dichloromethane"],
-        solvents_dir=solvents, artifacts_dir=artifacts,
-    )
+    timed = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"])
     trow = timed["results"][0]
     assert trow["error_code"] == "cosmo_rs_unavailable"
     assert "timed out" in trow["error"] or "timeout" in trow["error"].lower()
@@ -2204,7 +2093,6 @@ class COSMORS:
 def test_p4b_bridge_returns_the_engines_values_through_an_argv_list_and_no_shell(tmp_path, monkeypatch):
     """A stand-in opencosmorspy in the isolated interpreter: its numbers come back unchanged, and the surfaces reach it
     as JSON on stdin, so no name of a file is ever read by a shell."""
-    pytest.importorskip("rdkit")
     package = tmp_path / "engine" / "opencosmorspy"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(_STUB_ENGINE)
@@ -2216,18 +2104,20 @@ def test_p4b_bridge_returns_the_engines_values_through_an_argv_list_and_no_shell
     ethanol = "LFQSCWFLJHTTHZ-UHFFFAOYSA-N"
     for stem, value in ((ethanol, 1.0), ("dcm", 3.5), ("water", -9.0), ("hexane", 0.25)):
         _touch(artifacts / f"{stem}_cosmo.solute.orcacosmo", f"value={value}\n")
-    runs = []
+    runs, start = [], subprocess.Popen
 
-    class Recorded(subprocess.Popen):
-        def __init__(self, command, **options):
-            runs.append({"command": command, "shell": options.get("shell")})
-            super().__init__(command, **options)
+    def recorded(command, **options):
+        process = start(command, **options)
+        answer = process.communicate
 
-        def communicate(self, input=None, timeout=None):
-            runs[-1]["request"] = json.loads(input)
-            return super().communicate(input, timeout)
+        def communicate(input=None, timeout=None):
+            runs.append({"command": command, "shell": options.get("shell"), "request": json.loads(input)})
+            return answer(input, timeout)
 
-    monkeypatch.setattr(subprocess, "Popen", Recorded)
+        process.communicate = communicate
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", recorded)
 
     def engine(solute, solvent, *, temperature):
         solute, solvent = (float(Path(path).read_text().split("=")[1]) for path in (solute, solvent))
@@ -2252,7 +2142,6 @@ def test_p4b_bridge_returns_the_engines_values_through_an_argv_list_and_no_shell
 
 def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
     """Same molecule, same files, main env after the bridge = direct venv."""
-    pytest.importorskip("rdkit")
     if not cl.DEFAULT_COSMO_PYTHON.is_file():
         pytest.skip("isolated COSMO interpreter is not present")
     if cl.orca_solute_cosmo_path(cl.DEP_INCHIKEY) is None:
@@ -2291,24 +2180,12 @@ def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
         assert cl.DFT_FUNCTIONAL in row["level_of_theory"]
 
 
-def _p4c_fake_runner(artifacts: Path):
-    def runner(ctx):
-        dest = Path(ctx["artifacts_dir"]) / f"{ctx['inchikey']}_cosmo.solute.orcacosmo"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("dummy-surface\n")
-        assert "%pal" not in str(ctx)
-        assert "1-octanol" not in str(ctx.get("solvents") or [])
-        return {"orcacosmo": dest}
-    return runner
-
-
 def test_surfaces_are_read_from_the_folder_that_jobs_write_to(tmp_path, monkeypatch):
-    pytest.importorskip("rdkit")
     named, home = tmp_path / "named", tmp_path / "home"
     _touch(home / "water_cosmo.solute.orcacosmo")
     monkeypatch.setattr(cl, "DEFAULT_ORCA_ARTIFACTS_DIR", home)
     monkeypatch.setenv(cl.ARTIFACTS_DIR_ENV, str(named))
-    job = cl.submit_solute_dft_job("CCO", runner=_p4c_fake_runner(named), background=False)
+    job = cl.submit_solute_dft_job("CCO", runner=_writes_a_surface(), background=False)
     assert cl.orca_solute_cosmo_path(job["inchikey"]) == Path(job["solute_orcacosmo"])
     assert Path(job["solute_orcacosmo"]).parent == named
     assert cl.orca_solvent_cosmo_path("water") is None
@@ -2333,21 +2210,13 @@ def test_p4c_estimate_uses_atom_and_rotor_counts():
     assert "%maxcore 1500" in cl.orca_cosmors_input([cl.Atom("C", 0, 0, 0)])
 
 
-def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
-    tmp_path, monkeypatch,
-):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
+def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(held_surfaces):
     submitted = cl.submit_solute_dft_job(
         "CCO",
         ["dichloromethane"],
         reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
         ln_gamma=lambda *a, **k: 1.0,
-        runner=_p4c_fake_runner(artifacts),
+        runner=_writes_a_surface(),
         background=True,
     )
     assert submitted.get("handle")
@@ -2356,7 +2225,7 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
     assert submitted["reused"] is False
     assert submitted["estimate"]["n_atoms"] >= 3
     assert "n_rotatable_bonds" in submitted["estimate"]
-    record = _ended_job(submitted["handle"], jobs)
+    record = _ended_job(submitted["handle"])
     assert record["status"] == "done"
     assert record["dft_ran"] is True
     assert record["reused"] is False
@@ -2375,11 +2244,8 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
         "CCO",
         ["dichloromethane"],
         reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
         ln_gamma=lambda *a, **k: 1.0,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("reuse must not DFT")),
+        runner=_no_calculation,
         background=False,
     )
     assert reused["reused"] is True
@@ -2387,19 +2253,13 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(
     assert reused["status"] == "done"
 
 
-def test_p4c_dep_reuse_serves_held_orca_delta_without_new_dft(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
+def test_p4c_dep_reuse_serves_held_orca_delta_without_new_dft(held_surfaces):
     record = cl.submit_solute_dft_job(
         cl.DEP_SMILES,
         ["dichloromethane", "hexane"],
         reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
         ln_gamma=lambda *a, **k: 1.0,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("DEP surface exists")),
+        runner=_no_calculation,
         background=False,
     )
     assert record["reused"] is True
@@ -2458,24 +2318,21 @@ def _assert_nothing_is_kept(submit, surfaces: list[Path], by_geometry: bool) -> 
     ("CCO", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N", "LFQSCWFLJHTTHZ-UHFFFAOYSA-N_cosmo.solute.orcacosmo", True),
     pytest.param(cl.DEP_SMILES, cl.DEP_INCHIKEY, "dep_cosmo.solute.orcacosmo", False, id="dep under its short name"),
 ])
-def test_a_solute_surface_of_the_wrong_molecule_is_never_used(smiles, inchikey, surface, by_geometry, tmp_path, obabel):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    folders = {"artifacts_dir": artifacts, "solvents_dir": solvents, "ln_gamma": lambda *a, **k: 1.0}
-    (artifacts / surface).unlink(missing_ok=True)
+def test_a_solute_surface_of_the_wrong_molecule_is_never_used(smiles, inchikey, surface, by_geometry, held_surfaces, obabel):
+    (held_surfaces / surface).unlink(missing_ok=True)
     failed = _assert_nothing_is_kept(
-        lambda runner: cl.submit_solute_dft_job(smiles, ["dichloromethane"], reference="water", jobs_dir=tmp_path / "jobs",
-                                                runner=runner, background=False, **folders),
-        [artifacts / surface], by_geometry)
+        lambda runner: cl.submit_solute_dft_job(smiles, ["dichloromethane"], reference="water",
+                                                runner=runner, background=False, ln_gamma=lambda *a, **k: 1.0),
+        [held_surfaces / surface], by_geometry)
     assert failed["inchikey"] == inchikey
-    assert cl.orca_solute_cosmo_path(inchikey, artifacts_dir=artifacts) is None
+    assert cl.orca_solute_cosmo_path(inchikey) is None
     if inchikey == cl.DEP_INCHIKEY:  # the licensed file still answers, under its own name
-        (row,) = cl.compute_delta_logd(smiles, ["dichloromethane"], **folders)["results"]
+        (row,) = cl.compute_delta_logd(smiles, ["dichloromethane"], ln_gamma=lambda *a, **k: 1.0)["results"]
         assert (row["route"], row["parameterisation"]) == (cl.COSMOBASE_ROUTE, "2002")
 
 
 @pytest.mark.parametrize("ending", ["leaves", "is killed"])
 def test_a_job_whose_process_has_ended_reads_as_interrupted(ending):
-    pytest.importorskip("rdkit")
     program = (
         "import sys, threading\n"
         "from dissolve import cosmo_logp\n"
@@ -2525,7 +2382,6 @@ def test_a_file_system_without_locks_leaves_a_job_without_one(monkeypatch, tmp_p
     (RuntimeError("ORCA stopped"), "{}_dft_failed"),
 ])
 def test_a_failed_job_never_reads_as_successful(tmp_path, kind, error, error_code):
-    pytest.importorskip("rdkit")
     options = dict(jobs_dir=tmp_path / "jobs", artifacts_dir=tmp_path / "orca", background=False,
                    runner=lambda ctx: (_ for _ in ()).throw(error))
     record = cl.submit_solute_dft_job("CCO", **options) if kind == "solute" else cl.submit_solvent_dft_job(
@@ -2614,59 +2470,19 @@ def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path, monkeypatch):
                 pass
 
 
-def test_p4c_missing_solvent_orca_is_named_and_does_not_fake_24a(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
-    record = cl.submit_solute_dft_job(
-        "CCO",
-        ["toluene"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("no solvent DFT")),
-        background=False,
-    )
+def test_p4c_missing_solvent_orca_is_named_and_does_not_fake_24a(held_surfaces):
+    record = cl.submit_solute_dft_job("CCO", ["toluene"], reference="water", runner=_no_calculation, background=False)
     assert record["error_code"] == "solvent_orca_unavailable"
     assert record["dft_ran"] is False
     assert record["validation_status"] == cl.VALIDATION_NO_BASIS
-    xylene = cl.submit_solute_dft_job(
-        "CCO",
-        ["xylene"],
-        reference="water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        solvents_dir=solvents,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("no xylene DFT")),
-        background=False,
-    )
+    xylene = cl.submit_solute_dft_job("CCO", ["xylene"], reference="water", runner=_no_calculation, background=False)
     assert xylene["error_code"] == "solvent_not_available"
     assert "o-xylene" not in str(xylene).lower()
     assert xylene["dft_ran"] is False
 
 
-def _p4d_fake_runner(artifacts: Path):
-    def runner(ctx):
-        dest = Path(ctx["artifacts_dir"]) / "octanol_cosmo.solute.orcacosmo"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("dummy-octanol-surface\n")
-        assert "%pal" not in str(ctx)
-        return {"orcacosmo": dest}
-    return runner
-
-
-def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
-    pytest.importorskip("rdkit")
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
-    submitted = cl.submit_solvent_dft_job(
-        "octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=_p4d_fake_runner(artifacts),
-        background=True,
-    )
+def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(held_surfaces):
+    submitted = cl.submit_solvent_dft_job("octanol", runner=_writes_a_surface("octanol"), background=True)
     assert submitted.get("handle")
     assert submitted["status"] in {"queued", "running", "done"}
     assert submitted["dft_ran"] is False
@@ -2674,7 +2490,7 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     assert submitted["estimate"]["n_atoms"] >= 9
     assert submitted["estimate"]["pal"] is False
     assert submitted["estimate"]["maxcore_mb"] == 1500
-    record = _ended_job(submitted["handle"], jobs)
+    record = _ended_job(submitted["handle"])
     assert record["status"] == "done"
     assert record["dft_ran"] is True
     assert record["reused"] is False
@@ -2682,27 +2498,18 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
     assert record["route"] == cl.ORCA_ROUTE
     assert record["parameterisation"] == "24a"
     assert record["parameterisation"] != "2002"
-    surface = artifacts / "octanol_cosmo.solute.orcacosmo"
+    surface = held_surfaces / "octanol_cosmo.solute.orcacosmo"
     assert surface.is_file()
     stamped = surface.read_text()
     assert "route=orca" in stamped
     assert "parameterisation=24a" in stamped
-    reused = cl.submit_solvent_dft_job(
-        "1-octanol",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("reuse must not DFT")),
-        background=False,
-    )
+    reused = cl.submit_solvent_dft_job("1-octanol", runner=_no_calculation, background=False)
     assert reused["reused"] is True
     assert reused["dft_ran"] is False
     assert reused["status"] == "done"
-    coverage = cl.solvent_route_coverage(solvents_dir=solvents)
+    coverage = cl.solvent_route_coverage()
     assert coverage["n_orca"] == 5
-    computed = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["1-octanol"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
+    computed = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], ln_gamma=lambda *a, **k: 0.5)
     row = computed["results"][0]
     assert row["success"] is True
     assert row["route"] == cl.ORCA_ROUTE
@@ -2712,12 +2519,11 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(tmp_path):
 
 def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
     """Neither the check against a literature logP nor a solute's job needs the licensed file of the same solvent."""
-    pytest.importorskip("rdkit")
     artifacts, _solvents = _dummy_p3_dirs(tmp_path)
     folders = dict(artifacts_dir=artifacts, solvents_dir=tmp_path / "no-cosmobase")
     assert cl.resolve_solvent("octanol", **folders)["error_code"] == "solvent_not_available"
     cl.submit_solvent_dft_job("octanol", jobs_dir=tmp_path / "jobs", artifacts_dir=artifacts,
-                              runner=_p4d_fake_runner(artifacts), background=False)
+                              runner=_writes_a_surface("octanol"), background=False)
     octanol = cl.resolve_solvent("n-octanol", **folders)
     assert octanol["success"] is True and octanol["cosmobase"]["available"] is False
     assert octanol["orca"] == {"available": True, "route": cl.ORCA_ROUTE, "parameterisation": "24a"}
@@ -2726,6 +2532,7 @@ def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
     job = cl.submit_solute_dft_job(cl.DEP_SMILES, ["octanol"], jobs_dir=tmp_path / "jobs", background=False,
                                    ln_gamma=lambda *a, **k: 0.0, **folders)
     assert job["held_solvents"] == ["1-octanol"] and job["refusals"] == []
+    assert [(row["success"], row["route"]) for row in job["result"]["results"]] == [(True, cl.ORCA_ROUTE)]
     assert cl.resolve_solvent("toluene", **folders)["error_code"] == "solvent_not_available"
 
 
@@ -2733,71 +2540,41 @@ def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
     (["octanol_cosmo.solute.orcacosmo", "octanol_cosmo.solvent.orcacosmo"], True),
     (["octanol_cosmo.solvent.orcacosmo"], False),
 ])
-def test_a_solvent_surface_of_the_wrong_molecule_is_never_used(surfaces, by_geometry, tmp_path, obabel):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    folders = {"artifacts_dir": artifacts, "solvents_dir": solvents, "ln_gamma": lambda *a, **k: 0.5}
+def test_a_solvent_surface_of_the_wrong_molecule_is_never_used(surfaces, by_geometry, held_surfaces, obabel):
     _assert_nothing_is_kept(
-        lambda runner: cl.submit_solvent_dft_job("1-octanol", jobs_dir=tmp_path / "jobs", artifacts_dir=artifacts,
-                                                 runner=runner, background=False),
-        [artifacts / name for name in surfaces], by_geometry)
-    assert cl.orca_solvent_cosmo_path("1-octanol", artifacts_dir=artifacts) is None
-    (row,) = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], **folders)["results"]
+        lambda runner: cl.submit_solvent_dft_job("1-octanol", runner=runner, background=False),
+        [held_surfaces / name for name in surfaces], by_geometry)
+    assert cl.orca_solvent_cosmo_path("1-octanol") is None
+    (row,) = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], ln_gamma=lambda *a, **k: 0.5)["results"]
     assert (row["route"], row["parameterisation"]) == (cl.COSMOBASE_ROUTE, "2002")
-    sanity = cl.octanol_water_sanity(cl.DEP_SMILES, 0.0, **folders)
+    sanity = cl.octanol_water_sanity(cl.DEP_SMILES, 0.0, ln_gamma=lambda *a, **k: 0.5)
     assert sanity["success"] is False and sanity["error_code"] == "octanol_orca_unavailable"
     assert sanity.get("parameterisation") != cl.ORCA_PARAMETERISATION and sanity.get("route") != cl.ORCA_ROUTE
 
 
-def test_p4d_wave1_and_xylene_do_not_start_dft(tmp_path, held_files_only):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    jobs = tmp_path / "jobs"
-    toluene = cl.submit_solvent_dft_job(
-        "toluene",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("wave 1 must not DFT")),
-        background=False,
-    )
+def test_p4d_wave1_and_xylene_do_not_start_dft(held_surfaces, held_files_only):
+    toluene = cl.submit_solvent_dft_job("toluene", runner=_no_calculation, background=False)
     assert toluene["error_code"] == "solvent_library_wave_not_started"
     assert toluene["dft_ran"] is False
     assert toluene["handle"] is None
-    xylene = cl.submit_solvent_dft_job(
-        "xylene",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("xylene must not DFT")),
-        background=False,
-    )
+    xylene = cl.submit_solvent_dft_job("xylene", runner=_no_calculation, background=False)
     assert xylene["error_code"] == "solvent_not_available"
     assert "o-xylene" not in str(xylene).lower()
     assert xylene["dft_ran"] is False
-    still_2002 = cl.compute_delta_logd(
-        cl.DEP_SMILES, ["1-octanol"],
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.5,
-    )
+    still_2002 = cl.compute_delta_logd(cl.DEP_SMILES, ["1-octanol"], ln_gamma=lambda *a, **k: 0.5)
     row = still_2002["results"][0]
     assert row["route"] == cl.COSMOBASE_ROUTE
     assert row["parameterisation"] == "2002"
     assert row["parameterisation"] != "24a"
-    coverage = cl.solvent_route_coverage(solvents_dir=solvents)
+    coverage = cl.solvent_route_coverage()
     assert coverage["n_orca"] == 5
-    water = cl.submit_solvent_dft_job(
-        "water",
-        jobs_dir=jobs,
-        artifacts_dir=artifacts,
-        runner=lambda ctx: (_ for _ in ()).throw(RuntimeError("held water must reuse")),
-        background=False,
-    )
+    water = cl.submit_solvent_dft_job("water", runner=_no_calculation, background=False)
     assert water["reused"] is True
     assert water["dft_ran"] is False
 
 
-def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, held_files_only):
-    artifacts, solvents = _dummy_p3_dirs(tmp_path)
-    missing = cl.octanol_water_sanity(
-        cl.DEP_SMILES, 0.0,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(held_surfaces, held_files_only):
+    missing = cl.octanol_water_sanity(cl.DEP_SMILES, 0.0, ln_gamma=lambda *a, **k: 0.0)
     assert missing["success"] is False
     assert missing["error_code"] == "octanol_orca_unavailable"
     assert missing["parameterisation"] != "24a"
@@ -2808,14 +2585,8 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
     assert missing["validation_status"] == cl.VALIDATION_NO_BASIS
     assert missing["dft_ran"] is False
 
-    _touch(
-        artifacts / "octanol_cosmo.solute.orcacosmo",
-        "route=orca\nparameterisation=24a\n",
-    )
-    zero = cl.octanol_water_sanity(
-        cl.DEP_SMILES, 0.0,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+    _touch(held_surfaces / "octanol_cosmo.solute.orcacosmo", "route=orca\nparameterisation=24a\n")
+    zero = cl.octanol_water_sanity(cl.DEP_SMILES, 0.0, ln_gamma=lambda *a, **k: 0.0)
     assert zero["success"] is True
     assert zero["basis"] == "concentration"  # as a literature logP is: equal activity coefficients are not a logP of 0
     assert zero["computed_logp"] == pytest.approx(math.log10(18.07 / 157.7)) == pytest.approx(-0.941, abs=1e-3)
@@ -2828,10 +2599,7 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
     assert zero["validation_status"] == cl.VALIDATION_NO_BASIS
     assert zero["dft_ran"] is False
 
-    far = cl.octanol_water_sanity(
-        cl.DEP_SMILES, 12.0,
-        solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-    )
+    far = cl.octanol_water_sanity(cl.DEP_SMILES, 12.0, ln_gamma=lambda *a, **k: 0.0)
     assert far["success"] is True
     assert far["residual"] == far["computed_logp"] - 12.0
     assert far["validated_ok"] is False
@@ -2839,21 +2607,18 @@ def test_p4e_octanol_water_sanity_is_not_a_gate_and_never_validated(tmp_path, he
     assert far["validation_status"] == cl.VALIDATION_NO_BASIS
 
     for bad in (float("nan"), float("inf"), "not-a-number"):
-        refused = cl.octanol_water_sanity(
-            cl.DEP_SMILES, bad,
-            solvents_dir=solvents, artifacts_dir=artifacts, ln_gamma=lambda *a, **k: 0.0,
-        )
+        refused = cl.octanol_water_sanity(cl.DEP_SMILES, bad, ln_gamma=lambda *a, **k: 0.0)
         assert refused["success"] is False
         assert refused["error_code"] == "invalid_literature_logp"
         assert refused["validated_ok"] is False
         assert refused["is_gate"] is False
 
-    xylene = cl.resolve_solvent("xylene", solvents_dir=solvents)
+    xylene = cl.resolve_solvent("xylene")
     assert xylene["success"] is False
     assert xylene["error_code"] == "solvent_not_available"
     assert "o-xylene" not in str(xylene).lower()
 
-    coverage = cl.solvent_route_coverage(solvents_dir=solvents)
+    coverage = cl.solvent_route_coverage()
     assert coverage["n_orca"] == 5
 
 
@@ -3073,13 +2838,6 @@ _APPEND_LOG = (
 _OTHER = "ab" * 32
 
 
-def _data_campaign_consume(raw: str) -> dict:
-    envelope = json.loads(raw)
-    assert set(envelope) == {"display", "data"}
-    assert isinstance(envelope["data"], dict)
-    return envelope["data"]
-
-
 def _write_registry(tmp_path: Path, entries: dict) -> Path:
     path = tmp_path / "campaign_registry.json"
     path.write_text(json.dumps(entries), encoding="utf-8")
@@ -3096,43 +2854,24 @@ def _sealed_entry() -> dict:
 
 
 def _lookup(monkeypatch, registry_path: Path, **kwargs):
-    monkeypatch.setenv(
-        tea_ranking.REGISTRY_ENV, str(registry_path),
-    )
-    return _data_campaign_consume(tea.lookup_admitted_process_records(**kwargs))
+    monkeypatch.setenv(tea_ranking.REGISTRY_ENV, str(registry_path))
+    return _data(tea.lookup_admitted_process_records(source="campaign", **kwargs))
 
 
-def _minimal_definition(**overrides):
-    definition = {
-        "schema": tea_ranking.CAMPAIGN_DEFINITION_SCHEMA_V2,
-        "fixed_fields": {
-            "target_plastic_percent": 55.0,
-            "processing_capacity": 20_000.0,
-            "energy_case": "C1",
-            "precipitation_temperature_c": 35.0,
-            "solvent_loss_pct": 0.01,
-            "feedstock_distance_km": 0.0,
-            "dissolution_capacity": 3.0,
-            "labor_cost": 120_000.0,
-        },
-        "setpoint_rule": {
-            "dissolution_temperature_c": (
-                "lowest stored grid node from 25 through 160 C"
-            ),
-        },
-        "pair_definitions": [
-            {
-                "config_sent": {
-                    "target_plastic": "LDPE",
-                    "solvent": "toluene",
-                    "dissolution_temperature_c": 95.0,
-                },
-            },
-        ],
-        "runtime_engine_versions": {"python": "3.12.0"},
-    }
-    definition.update(overrides)
-    return definition
+@pytest.fixture
+def lookup(monkeypatch, tmp_path):
+    """A campaign lookup in a registry of one: the shipped campaign, or the small one of _mini_campaign given first."""
+    def call(mini=None, **kwargs):
+        entries = {mini["canonical"]: mini["entry"]} if mini else {_CANONICAL: _sealed_entry()}
+        (fingerprint,) = entries
+        return _lookup(monkeypatch, _write_registry(tmp_path, entries), **{"campaign_fingerprint": fingerprint, **kwargs})
+    return call
+
+
+def _minimal_definition():
+    return _minimal_v2(
+        pair_definitions=[{"config_sent": {"target_plastic": "LDPE", "solvent": "toluene", "dissolution_temperature_c": 95.0}}],
+        runtime_engine_versions={"python": "3.12.0"})
 
 
 def _mini_campaign(
@@ -3141,7 +2880,6 @@ def _mini_campaign(
     definition=None,
     rows=None,
     complete: bool = True,
-    include_results: bool = True,
 ):
     root = tmp_path / "mini_campaign"
     root.mkdir()
@@ -3164,14 +2902,8 @@ def _mini_campaign(
         "".join(json.dumps(row) + "\n" for row in rows),
         encoding="utf-8",
     )
-    if include_results:
-        (root / "results.jsonl").write_text(
-            json.dumps({
-                "campaign_fingerprint": "ff" * 32,
-                "should_not": "be_consumed",
-            }) + "\n",
-            encoding="utf-8",
-        )
+    (root / "results.jsonl").write_text(json.dumps({"campaign_fingerprint": "ff" * 32, "should_not": "be_consumed"}) + "\n",
+                                        encoding="utf-8")
     manifest = {
         "campaign_fingerprint": canonical,
         "append_log_fingerprint": "cc" * 32,
@@ -3211,7 +2943,7 @@ def _mini_campaign(
 
 def test_unset_registry_registers_only_the_shipped_campaign(monkeypatch, tmp_path):
     monkeypatch.delenv(tea_ranking.REGISTRY_ENV, raising=False)
-    data = _data_campaign_consume(tea.lookup_admitted_process_records(
+    data = _data(tea.lookup_admitted_process_records(
         source="campaign",
         campaign_fingerprint=_OTHER,
     ))
@@ -3219,31 +2951,22 @@ def test_unset_registry_registers_only_the_shipped_campaign(monkeypatch, tmp_pat
     assert data["error_code"] == "campaign_not_registered"
     assert data["n_registered"] == 1
     assert data["supplied"] == _OTHER
-    shipped = _data_campaign_consume(tea.lookup_admitted_process_records(
+    shipped = _data(tea.lookup_admitted_process_records(
         source="campaign", campaign_fingerprint=_CANONICAL, target_polymer="LDPE",
     ))
     assert (shipped["success"], shipped["campaign_fingerprint"]) == (True, _CANONICAL)
     assert shipped["n_rows_consumed"] >= 1
 
 
-def test_missing_fingerprint_is_first(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch, registry, source="campaign", target_polymer="LDPE",
-    )
+def test_missing_fingerprint_is_first(lookup):
+    data = lookup(campaign_fingerprint=None, target_polymer="LDPE")
     assert data["success"] is False
     assert data["error_code"] == "missing_campaign_fingerprint"
     assert "n_registered" not in data
 
 
-def test_append_log_alias_is_mismatch_not_unregistered(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_APPEND_LOG,
-    )
+def test_append_log_alias_is_mismatch_not_unregistered(lookup):
+    data = lookup(campaign_fingerprint=_APPEND_LOG)
     assert data["success"] is False
     assert data["error_code"] == "campaign_fingerprint_mismatch"
     assert data["supplied"] == _APPEND_LOG
@@ -3251,27 +2974,16 @@ def test_append_log_alias_is_mismatch_not_unregistered(monkeypatch, tmp_path):
     assert data["note"] == "append-log"
 
 
-def test_unknown_digest_is_unregistered_when_another_is_registered(
-    monkeypatch, tmp_path,
-):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch, registry, source="campaign", campaign_fingerprint=_OTHER,
-    )
+def test_unknown_digest_is_unregistered_when_another_is_registered(lookup):
+    data = lookup(campaign_fingerprint=_OTHER)
     assert data["error_code"] == "campaign_not_registered"
     assert data["n_registered"] == 1
     assert data["supplied"] == _OTHER
 
 
-def test_legal_sealed_bind_does_not_ingest_cache(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
+def test_legal_sealed_bind_does_not_ingest_cache(lookup):
     before = len(tea._records())
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-    )
+    data = lookup()
     assert data["success"] is True
     assert data["source"] == "campaign"
     assert data["campaign_fingerprint"] == _CANONICAL
@@ -3295,15 +3007,8 @@ def test_legal_sealed_bind_does_not_ingest_cache(monkeypatch, tmp_path):
     assert wrapped["n_rows_consumed"] == len(wrapped["comparison_rows"]) == 462
 
 
-def test_polymer_filter_dumps_matching_rows(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-        target_polymer="LDPE",
-    )
+def test_polymer_filter_dumps_matching_rows(lookup):
+    data = lookup(target_polymer="LDPE")
     assert data["success"] is True
     assert data["matching_row_count"] == 60
     assert len(data["comparison_rows"]) == 60
@@ -3318,9 +3023,8 @@ def test_polymer_filter_dumps_matching_rows(monkeypatch, tmp_path):
     pytest.param({"process_config": {"target_plastic_percent": 60.0, "processing_capacity": 15_000.0,
                                      "energy_case": "C2"}}, id="the worker's names"),
 ])
-def test_sixty_fifteen_c2_is_held_mismatch_not_a_ranking(request_, monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(monkeypatch, registry, source="campaign", campaign_fingerprint=_CANONICAL, **request_)
+def test_sixty_fifteen_c2_is_held_mismatch_not_a_ranking(request_, lookup):
+    data = lookup(**request_)
     assert data["success"] is False and data["error_code"] == "campaign_basis_mismatch"
     assert [(row["field"], row["campaign_value"], row["requested_value"]) for row in data["mismatches"]] == [
         ("target_mass_percent", 55, 60), ("processing_capacity_mt_per_yr", 20_000, 15_000), ("energy_case", "C1", "C2")]
@@ -3329,57 +3033,34 @@ def test_sixty_fifteen_c2_is_held_mismatch_not_a_ranking(request_, monkeypatch, 
     assert data["live_rerun_quote"]["estimated_wall_seconds"] == pytest.approx(6991.363639038995)
 
 
-def test_burn_true_is_switch_mismatch_on_lookup(monkeypatch, tmp_path):
-    registry = _write_registry(tmp_path, {_CANONICAL: _sealed_entry()})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=_CANONICAL,
-        process_config={"burn_leftover_plastic": True},
-    )
+def test_burn_true_is_switch_mismatch_on_lookup(lookup):
+    data = lookup(process_config={"burn_leftover_plastic": True})
     assert data["error_code"] == "campaign_basis_mismatch"
     assert data["mismatches"][0]["field"] == "burn_leftover_plastic"
     assert data["mismatches"][0]["campaign_value"] is False
     assert data["mismatches"][0]["requested_value"] is True
 
 
-def test_flipped_jsonl_byte_is_artifact_integrity_mismatch(monkeypatch, tmp_path):
+def test_flipped_jsonl_byte_is_artifact_integrity_mismatch(lookup, tmp_path):
     mini = _mini_campaign(tmp_path)
     payload = mini["rows_path"].read_bytes()
     mini["rows_path"].write_bytes(payload[:-1] + bytes([payload[-1] ^ 0x01]))
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+    data = lookup(mini)
     assert data["error_code"] == "campaign_artifact_integrity_mismatch"
     assert data["artifact"] == "process_rows.jsonl"
 
 
-def test_run_definition_field_change_is_artifact_integrity_mismatch(
-    monkeypatch, tmp_path,
-):
+def test_run_definition_field_change_is_artifact_integrity_mismatch(lookup, tmp_path):
     mini = _mini_campaign(tmp_path)
     definition = json.loads(mini["run_path"].read_text(encoding="utf-8"))
     definition["runtime_engine_versions"]["python"] = "0.0.0"
     mini["run_path"].write_text(json.dumps(definition), encoding="utf-8")
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+    data = lookup(mini)
     assert data["error_code"] == "campaign_artifact_integrity_mismatch"
     assert data["artifact"] == "run_definition.json"
 
 
-def test_lockstep_artifact_and_manifest_without_registry_is_manifest_mismatch(
-    monkeypatch, tmp_path,
-):
+def test_lockstep_artifact_and_manifest_without_registry_is_manifest_mismatch(lookup, tmp_path):
     mini = _mini_campaign(tmp_path)
     payload = mini["rows_path"].read_bytes()
     mini["rows_path"].write_bytes(payload + b"\n")
@@ -3390,13 +3071,7 @@ def test_lockstep_artifact_and_manifest_without_registry_is_manifest_mismatch(
     mini["manifest_path"].write_text(
         json.dumps(manifest, sort_keys=True), encoding="utf-8",
     )
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+    data = lookup(mini)
     assert data["error_code"] == "campaign_manifest_integrity_mismatch"
 
 
@@ -3423,9 +3098,7 @@ def test_stale_canonical_after_python_change_is_fingerprint_mismatch(
         mini["manifest_path"].read_bytes()
     ).hexdigest()
     registry = _write_registry(tmp_path, {stale: entry})
-    data = _lookup(
-        monkeypatch, registry, source="campaign", campaign_fingerprint=stale,
-    )
+    data = _lookup(monkeypatch, registry, campaign_fingerprint=stale)
     assert data["error_code"] == "campaign_fingerprint_mismatch"
     assert data["supplied"] == stale
     assert data["computed"] == new_digest
@@ -3442,9 +3115,7 @@ def test_duplicate_registry_key_is_ambiguous(monkeypatch, tmp_path):
         "}",
         encoding="utf-8",
     )
-    data = _lookup(
-        monkeypatch, path, source="campaign", campaign_fingerprint=digest,
-    )
+    data = _lookup(monkeypatch, path, campaign_fingerprint=digest)
     assert data["error_code"] == "ambiguous_campaign_registry"
 
 
@@ -3463,31 +3134,22 @@ def test_alias_claimed_by_two_canonicals_is_ambiguous(monkeypatch, tmp_path):
         },
     }
     registry = _write_registry(tmp_path, entries)
-    data = _lookup(
-        monkeypatch, registry, source="campaign", campaign_fingerprint="aa" * 32,
-    )
+    data = _lookup(monkeypatch, registry, campaign_fingerprint="aa" * 32)
     assert data["error_code"] == "ambiguous_campaign_registry"
 
 
 def test_default_lookup_stays_on_the_admitted_cache(monkeypatch, tmp_path):
     monkeypatch.delenv(tea_ranking.REGISTRY_ENV, raising=False)
-    data = _data_campaign_consume(tea.lookup_admitted_process_records(target_polymer="LDPE"))
+    data = _data(tea.lookup_admitted_process_records(target_polymer="LDPE"))
     assert data["success"] is True
     assert data["engine_mode"] == "cache"
     assert data["record_count"] >= 1
     assert len(tea._records()) == 24
 
 
-def test_public_solvent_identity_matches_aliases(monkeypatch, tmp_path):
+def test_public_solvent_identity_matches_aliases(lookup, tmp_path):
     mini = _mini_campaign(tmp_path)
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-        solvent="acetylacetone",
-    )
+    data = lookup(mini, solvent="acetylacetone")
     assert data["success"] is True
     assert data["matching_row_count"] == 1
     lowercase_only = (
@@ -3496,21 +3158,15 @@ def test_public_solvent_identity_matches_aliases(monkeypatch, tmp_path):
     assert lowercase_only is False
 
 
-def test_results_jsonl_is_not_consumed(monkeypatch, tmp_path):
-    mini = _mini_campaign(tmp_path, include_results=True)
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+def test_results_jsonl_is_not_consumed(lookup, tmp_path):
+    mini = _mini_campaign(tmp_path)
+    data = lookup(mini)
     assert data["success"] is True
     assert data["n_rows_consumed"] == 1
     assert len(data["comparison_rows"]) == 1
 
 
-def test_mixed_row_fingerprint_is_mismatch(monkeypatch, tmp_path):
+def test_mixed_row_fingerprint_is_mismatch(lookup, tmp_path):
     definition = _minimal_definition()
     canonical = tea_ranking.canonical_json_digest(definition)
     mini = _mini_campaign(
@@ -3531,56 +3187,25 @@ def test_mixed_row_fingerprint_is_mismatch(monkeypatch, tmp_path):
             },
         ],
     )
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+    data = lookup(mini)
     assert data["error_code"] == "campaign_fingerprint_mismatch"
     assert data["pair_id"] == "p2"
 
 
-def test_incomplete_campaign_refuses_unless_named(monkeypatch, tmp_path):
+def test_incomplete_campaign_refuses_unless_named(lookup, tmp_path):
     mini = _mini_campaign(tmp_path, complete=False)
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-    )
+    data = lookup(mini)
     assert data["error_code"] == "campaign_incomplete"
-    allowed = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-        allow_partial_campaign=True,
-    )
+    allowed = lookup(mini, allow_partial_campaign=True)
     assert allowed["success"] is True
 
 
-def test_derived_temperature_not_produced_is_mismatch(monkeypatch, tmp_path):
+def test_derived_temperature_not_produced_is_mismatch(lookup, tmp_path):
     mini = _mini_campaign(tmp_path)
-    registry = _write_registry(tmp_path, {mini["canonical"]: mini["entry"]})
-    data = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-        dissolution_temperature_c=1.0,
-    )
+    data = lookup(mini, dissolution_temperature_c=1.0)
     assert data["error_code"] == "campaign_basis_mismatch"
     assert data["mismatches"][-1]["field"] == "dissolution_temperature_c"
-    matching = _lookup(
-        monkeypatch,
-        registry,
-        source="campaign",
-        campaign_fingerprint=mini["canonical"],
-        dissolution_temperature_c=95.0,
-    )
+    matching = lookup(mini, dissolution_temperature_c=95.0)
     assert matching["success"] is True
 
 
@@ -4521,7 +4146,7 @@ def test_a_hot_wash_runs_at_a_grid_node_10_c_below_the_boiling_point():
 def test_a_wash_that_clashes_with_its_neighbour_gives_way_to_the_next_compatible_pair():
     """Triethylamine passes as a wash beside a 25 °C triethylamine dissolution at another temperature: that pair is
     excluded and the next compatible pair in the one safety-first order is used, at any position."""
-    payload = _plan_contaminant_planner_embed(_TRIPLE, contaminants="PFAS", contaminant_route="wash")
+    payload = _plan(_TRIPLE, contaminants="PFAS", contaminant_route="wash")
     removal = payload["contaminant_removal"]
     assert removal["wash"]["excluded"]["adjacent_temperature_clash"] == 1
     assert removal["wash"]["chosen"]["solvent"] != "triethylamine"
