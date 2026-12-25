@@ -488,9 +488,10 @@ def generate_conformers(
         from rdkit.Chem import AllChem
     except ImportError as exc:
         raise CosmoDependencyError(f"rdkit is required to generate conformers: {exc}") from exc
-    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         raise CosmoError(f"RDKit could not parse SMILES: {smiles}")
+    mol = Chem.AddHs(mol)
     params = AllChem.ETKDGv3()
     params.randomSeed = seed
     params.pruneRmsThresh = prune_rms

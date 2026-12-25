@@ -1837,6 +1837,12 @@ def test_rescued_orcacosmo_files_are_all_present():
     assert any("dep_cosmo.solute" in n for n in found)
 
 
+def test_a_smiles_that_does_not_parse_is_refused_by_name():
+    pytest.importorskip("rdkit")
+    with pytest.raises(cl.CosmoError, match="could not parse SMILES: not_a_smiles"):
+        cl.generate_conformers("not_a_smiles", n_embed=2)
+
+
 def test_conformer_generation_produces_distinct_geometries_of_one_molecule():
     pytest.importorskip("rdkit")
     confs = cl.generate_conformers(cl.DEP_SMILES, n_embed=40, seed=12345)
