@@ -4146,8 +4146,8 @@ class TestProfileRouting:
         bge = _seed_bge(_isolate)
         monkeypatch.setenv("DISSOLVE_BGE10_MANIFEST", str(bge["manifest_path"]))
         parsed: list[int] = []
-        parse = research._read_gzip_json_bytes
-        monkeypatch.setattr(research, "_read_gzip_json_bytes", lambda raw: parsed.append(len(raw)) or parse(raw))
+        parse = research._parse_served_index
+        monkeypatch.setattr(research, "_parse_served_index", lambda raw: parsed.append(len(raw)) or parse(raw))
         first = research._load_index(PRODUCT_KB)
         assert research._load_index(PRODUCT_KB) is first and len(parsed) == 1
         bge["index_path"].write_bytes(bge["index_path"].read_bytes() + b"\n")

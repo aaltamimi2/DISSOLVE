@@ -13,6 +13,7 @@ import os
 import re
 import statistics
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, NoReturn, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -1685,44 +1686,6 @@ def _empty_index(knowledgebase: str) -> dict[str, Any]:
     return {"schema": _INDEX_SCHEMA, "knowledgebase": _slug(knowledgebase), "documents": [], "chunks": [], "dense": None}
 
 
-def _read_text_file(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
-
-
-def _read_gzip_json_bytes(raw: bytes) -> Any:
-    return json.loads(gzip.decompress(raw).decode("utf-8"))
-
-
-def _manifest_abstention(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
-    if "abstention" not in manifest:
-        return None
-    block = manifest.get("abstention")
-    if not isinstance(block, Mapping) or "floor" not in block:
-        raise LiteratureContractError(
-            "canonical_abstention_invalid",
-            "Canonical abstention block is invalid.",
-        )
-    floor = block["floor"]
-    if isinstance(floor, bool) or not isinstance(floor, (int, float)):
-        raise LiteratureContractError(
-            "canonical_abstention_floor_invalid",
-            "Canonical abstention floor is invalid.",
-        )
-    try:
-        numeric = float(floor)
-    except OverflowError:
-        raise LiteratureContractError(
-            "canonical_abstention_floor_invalid",
-            "Canonical abstention floor is invalid.",
-        ) from None
-    if not math.isfinite(numeric):
-        raise LiteratureContractError(
-            "canonical_abstention_floor_invalid",
-            "Canonical abstention floor is invalid.",
-        )
-    return dict(block)
-
-
 def _is_product_knowledgebase(knowledgebase: str) -> bool:
     return _slug(knowledgebase) == _PRODUCT_KNOWLEDGEBASE
 
@@ -1772,10 +1735,6 @@ def _resolve_against(base: Path, raw: str) -> Path:
     return path.resolve()
 
 
-def _bge_serving_error(code: str, message: str) -> NoReturn:
-    raise LiteratureContractError(code, message)
-
-
 def _declared_bge10_manifest_path() -> Path | None:
     """The BGE10 release to serve: DISSOLVE_BGE10_MANIFEST if set (a blank value is missing), else the
     working release in DISSOLVE_CORPUS_DIR, else the release the package ships."""
@@ -1787,24 +1746,18 @@ def _declared_bge10_manifest_path() -> Path | None:
 
 
 def _declared_bge10_index_path() -> Path | None:
+    """The index that the manifest to serve names, if there is one that can be read."""
     manifest_path = _declared_bge10_manifest_path()
-    if manifest_path is None or not manifest_path.is_file():
+    if manifest_path is None:
         return None
     try:
-        payload = json.loads(_read_text_file(manifest_path))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    if not isinstance(payload, dict):
-        return None
-    raw_path = payload.get("index_path")
+    raw_path = manifest.get("index_path") if isinstance(manifest, dict) else None
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     return _resolve_against(manifest_path.parent, raw_path)
-
-
-def _protected_index_targets() -> list[Path]:
-    declared = _declared_bge10_index_path()
-    return [] if declared is None else [declared]
 
 
 def _is_bge_recipe(dense: Any) -> bool:
@@ -1812,53 +1765,68 @@ def _is_bge_recipe(dense: Any) -> bool:
     return isinstance(dense, Mapping) and {key: dense.get(key) for key in _BGE_RECIPE} == _BGE_RECIPE
 
 
+def _need(condition: Any, code: str, message: str) -> None:
+    if not condition:
+        raise LiteratureContractError(code, message)
+
+
 def _load_bge10_manifest() -> tuple[Path, dict[str, Any]]:
     path = _declared_bge10_manifest_path()
-    if path is None:
-        _bge_serving_error(
-            "bge10_manifest_missing",
-            "BGE serving manifest is missing.",
-        )
-    if not path.is_file():
-        _bge_serving_error(
-            "bge10_manifest_missing",
-            "BGE serving manifest is missing.",
-        )
+    _need(path is not None and path.is_file(), "bge10_manifest_missing", "BGE serving manifest is missing.")
     try:
-        text = _read_text_file(path)
-    except (OSError, UnicodeDecodeError):
-        _bge_serving_error(
-            "bge10_manifest_unreadable",
-            "BGE serving manifest is unreadable.",
-        )
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        _bge_serving_error(
-            "bge10_manifest_malformed",
-            "BGE serving manifest is malformed.",
-        )
-    if not isinstance(payload, dict):
-        _bge_serving_error(
-            "bge10_manifest_invalid",
-            "BGE serving manifest is not an object.",
-        )
-    return path, payload
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise LiteratureContractError("bge10_manifest_malformed", "BGE serving manifest is malformed.") from error
+    except (OSError, UnicodeDecodeError) as error:
+        raise LiteratureContractError("bge10_manifest_unreadable", "BGE serving manifest is unreadable.") from error
+    _need(isinstance(manifest, dict), "bge10_manifest_invalid", "BGE serving manifest is not an object.")
+    return path, manifest
 
 
-def _bge10_index_digest(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        _bge_serving_error(
-            "bge10_index_digest",
-            "BGE serving index digest is invalid.",
-        )
-    digest = value.strip().casefold()
-    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-        _bge_serving_error(
-            "bge10_index_digest",
-            "BGE serving index digest is invalid.",
-        )
-    return digest
+def _check_bge10_manifest(manifest: Mapping[str, Any]) -> None:
+    """Refuse a manifest that does not name the product corpus, the pinned recipe and a finite floor."""
+    name = manifest.get("knowledgebase")
+    try:
+        product = isinstance(name, str) and _is_product_knowledgebase(name)
+    except ValueError:  # a name without letters or numbers
+        product = False
+    _need(product, "bge10_index_knowledgebase", "BGE serving knowledgebase is mismatched.")
+    _need(_is_bge_recipe(manifest.get("dense")), "bge10_recipe_mismatch", "BGE serving recipe is incompatible.")
+    _need("abstention" in manifest, "bge10_abstention_missing", "BGE serving abstention floor is missing.")
+    abstention = manifest["abstention"]
+    _need(isinstance(abstention, Mapping) and "floor" in abstention,
+          "canonical_abstention_invalid", "Canonical abstention block is invalid.")
+    floor = abstention["floor"]
+    finite = type(floor) in (int, float) and abs(floor) <= sys.float_info.max  # false for NaN as well
+    _need(finite, "canonical_abstention_floor_invalid", "Canonical abstention floor is invalid.")
+
+
+def _parse_served_index(raw: bytes) -> Any:
+    try:
+        return json.loads(gzip.decompress(raw).decode("utf-8"))
+    except (json.JSONDecodeError, gzip.BadGzipFile, zlib.error) as error:
+        raise LiteratureContractError("bge10_index_malformed", "BGE serving index is malformed.") from error
+    except (OSError, UnicodeDecodeError, EOFError) as error:
+        raise LiteratureContractError("bge10_index_unreadable", "BGE serving index is unreadable.") from error
+
+
+def _served_index(payload: Any, manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """The index as it is served, refused unless it is the one that ``manifest`` describes."""
+    _need(isinstance(payload, dict), "bge10_index_invalid", "BGE serving index is not an object.")
+    _need(payload.get("schema") == _INDEX_SCHEMA, "bge10_index_schema", "BGE serving index schema is incompatible.")
+    _need(payload.get("knowledgebase") == _PRODUCT_KNOWLEDGEBASE,
+          "bge10_index_knowledgebase", "BGE serving knowledgebase is mismatched.")
+    dense = payload.get("dense")
+    _need(_is_bge_recipe(dense), "bge10_recipe_mismatch", "BGE serving recipe is incompatible.")
+    chunk_ids = [str(chunk.get("chunk_id") or "") for chunk in payload.get("chunks") or []]
+    recorded = (dense.get("chunk_ids"), manifest["dense"].get("chunk_ids"))
+    _need(all(isinstance(ids, list) and [str(item) for item in ids] == chunk_ids for ids in recorded)
+          and len(set(chunk_ids)) == len(chunk_ids),
+          "bge10_chunk_membership", "BGE serving chunk membership is incompatible.")
+    rows = _unit_vectors(dense.get("vectors"), len(chunk_ids))
+    _need(rows is not None and "" not in chunk_ids, "dense_union_incompatible", "Dense union members are incompatible.")
+    # The same doubles in 8 bytes each, not a Python float object each: about 80 MB less for the 89-paper release.
+    return dict(payload, abstention=dict(manifest["abstention"]), dense=dict(dense, vectors=rows))
 
 
 #: The served index this process has read and validated, under the manifest and index digest it came from.
@@ -1867,158 +1835,32 @@ _SERVED_INDEX: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 def _load_bge10_product_index() -> dict[str, Any]:
     """The served index. The manifest is checked and the index file hashed on every call (10 ms), so a changed or
-    damaged release is refused as before; only an index already parsed and validated from those same bytes is not
-    parsed again. Every search used to re-read and re-validate the whole release (0.38 s) and leave a new copy behind,
-    which took BGE10 serving from 3.0 to 5.4 GB (2026-09-28). The returned index is shared: never modify it."""
+    damaged release is refused; an index already parsed and validated from those same bytes is not parsed again
+    (0.38 s, and a second copy in memory). The returned index is shared: never modify it."""
     manifest_path, manifest = _load_bge10_manifest()
-    declared_kb = manifest.get("knowledgebase")
-    try:
-        if not isinstance(declared_kb, str) or _slug(declared_kb) != _PRODUCT_KNOWLEDGEBASE:
-            _bge_serving_error(
-                "bge10_index_knowledgebase",
-                "BGE serving knowledgebase is mismatched.",
-            )
-    except ValueError:
-        _bge_serving_error(
-            "bge10_index_knowledgebase",
-            "BGE serving knowledgebase is mismatched.",
-        )
-    recipe_block = manifest.get("dense")
-    if not _is_bge_recipe(recipe_block):
-        _bge_serving_error(
-            "bge10_recipe_mismatch",
-            "BGE serving recipe is incompatible.",
-        )
-    if "abstention" not in manifest:
-        _bge_serving_error(
-            "bge10_abstention_missing",
-            "BGE serving abstention floor is missing.",
-        )
-    abstention = _manifest_abstention(manifest)
-    if abstention is None:
-        _bge_serving_error(
-            "bge10_abstention_missing",
-            "BGE serving abstention floor is missing.",
-        )
+    _check_bge10_manifest(manifest)
     raw_path = manifest.get("index_path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        _bge_serving_error(
-            "bge10_index_path_missing",
-            "BGE serving index path is missing.",
-        )
+    _need(isinstance(raw_path, str) and raw_path.strip(),
+          "bge10_index_path_missing", "BGE serving index path is missing.")
     index_path = _resolve_against(manifest_path.parent, raw_path)
-    if index_path.is_dir():
-        _bge_serving_error(
-            "bge10_index_missing",
-            "BGE serving index is missing.",
-        )
-    if not index_path.is_file():
-        _bge_serving_error(
-            "bge10_index_missing",
-            "BGE serving index is missing.",
-        )
-    declared_digest = _bge10_index_digest(manifest.get("gzip_sha256"))
+    _need(index_path.is_file(), "bge10_index_missing", "BGE serving index is missing.")
+    declared = manifest.get("gzip_sha256")
+    declared = declared.strip().casefold() if isinstance(declared, str) else ""
+    _need(re.fullmatch("[0-9a-f]{64}", declared), "bge10_index_digest", "BGE serving index digest is invalid.")
     try:
         raw = index_path.read_bytes()
-    except OSError:
-        _bge_serving_error(
-            "bge10_index_unreadable",
-            "BGE serving index is unreadable.",
-        )
-    actual_digest = hashlib.sha256(raw).hexdigest()
-    if actual_digest != declared_digest:
-        _bge_serving_error(
-            "bge10_index_digest",
-            "BGE serving index digest is invalid.",
-        )
-    served = (str(manifest_path), hashlib.sha256(json.dumps(manifest, sort_keys=True, default=str).encode()).hexdigest(),
-              actual_digest)
-    if served in _SERVED_INDEX:  # these very bytes, under this very manifest, were parsed and validated already
-        return _SERVED_INDEX[served]
-    try:
-        payload = _read_gzip_json_bytes(raw)
-    except json.JSONDecodeError:
-        _bge_serving_error(
-            "bge10_index_malformed",
-            "BGE serving index is malformed.",
-        )
-    except gzip.BadGzipFile:
-        _bge_serving_error(
-            "bge10_index_malformed",
-            "BGE serving index is malformed.",
-        )
-    except zlib.error:
-        _bge_serving_error(
-            "bge10_index_malformed",
-            "BGE serving index is malformed.",
-        )
-    except OSError:
-        _bge_serving_error(
-            "bge10_index_unreadable",
-            "BGE serving index is unreadable.",
-        )
-    except (UnicodeDecodeError, EOFError):
-        _bge_serving_error(
-            "bge10_index_unreadable",
-            "BGE serving index is unreadable.",
-        )
-    if not isinstance(payload, dict):
-        _bge_serving_error(
-            "bge10_index_invalid",
-            "BGE serving index is not an object.",
-        )
-    if payload.get("schema") != _INDEX_SCHEMA:
-        _bge_serving_error(
-            "bge10_index_schema",
-            "BGE serving index schema is incompatible.",
-        )
-    if payload.get("knowledgebase") != _PRODUCT_KNOWLEDGEBASE:
-        _bge_serving_error(
-            "bge10_index_knowledgebase",
-            "BGE serving knowledgebase is mismatched.",
-        )
-    dense = payload.get("dense")
-    if not _is_bge_recipe(dense):
-        _bge_serving_error(
-            "bge10_recipe_mismatch",
-            "BGE serving recipe is incompatible.",
-        )
-    chunks = list(payload.get("chunks") or [])
-    ordered_ids = [str(chunk.get("chunk_id") or "") for chunk in chunks]
-    recorded_ids = dense.get("chunk_ids")
-    if not isinstance(recorded_ids, list):
-        _bge_serving_error(
-            "bge10_chunk_membership",
-            "BGE serving chunk membership is incompatible.",
-        )
-    recorded = [str(item) for item in recorded_ids]
-    if recorded != ordered_ids:
-        _bge_serving_error(
-            "bge10_chunk_membership",
-            "BGE serving chunk membership is incompatible.",
-        )
-    declared_ids = recipe_block.get("chunk_ids")
-    if not isinstance(declared_ids, list):
-        _bge_serving_error(
-            "bge10_chunk_membership",
-            "BGE serving chunk membership is incompatible.",
-        )
-    declared = [str(item) for item in declared_ids]
-    if declared != ordered_ids or len(declared) != len(set(declared)):
-        _bge_serving_error(
-            "bge10_chunk_membership",
-            "BGE serving chunk membership is incompatible.",
-        )
-    rows = _unit_vectors(dense.get("vectors"), len(recorded))
-    if rows is None or "" in recorded:
-        raise LiteratureContractError("dense_union_incompatible", "Dense union members are incompatible.")
-    out = dict(payload)
-    out["abstention"] = abstention
-    # The same doubles in 8 bytes each, not a Python float object each: about 80 MB less for the 89-paper release.
-    out["dense"] = dict(dense, vectors=rows)
-    _SERVED_INDEX.clear()  # one served release at a time
-    _SERVED_INDEX[served] = out
-    return out
+    except OSError as error:
+        raise LiteratureContractError("bge10_index_unreadable", "BGE serving index is unreadable.") from error
+    digest = hashlib.sha256(raw).hexdigest()
+    _need(digest == declared, "bge10_index_digest", "BGE serving index digest is invalid.")
+    manifest_digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, default=str).encode()).hexdigest()
+    served = (str(manifest_path), manifest_digest, digest)
+    index = _SERVED_INDEX.get(served)
+    if index is None:
+        index = _served_index(_parse_served_index(raw), manifest)
+        _SERVED_INDEX.clear()  # one served release at a time
+        _SERVED_INDEX[served] = index
+    return index
 
 
 def _load_index(knowledgebase: str) -> dict[str, Any]:
@@ -2037,13 +1879,8 @@ def _load_index(knowledgebase: str) -> dict[str, Any]:
 
 def _save_index(index: dict[str, Any]) -> Path:
     path = _index_path(index["knowledgebase"])
-    destination = path.resolve()
-    for protected in _protected_index_targets():
-        if destination == protected.resolve():
-            raise LiteratureContractError(
-                "protected_serving_index",
-                "Ingest must not overwrite a protected serving index.",
-            )
+    _need(path.resolve() != _declared_bge10_index_path(),
+          "protected_serving_index", "Ingest must not overwrite a protected serving index.")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     body = json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -3173,7 +3010,7 @@ def inspect_literature_corpus(
         served = _declared_bge10_manifest_path()
         if served is not None and served.is_file():
             try:
-                manifest = json.loads(_read_text_file(served))
+                manifest = json.loads(served.read_text(encoding="utf-8"))
                 rows.append({
                     "knowledgebase": manifest.get("knowledgebase"), "documents": manifest.get("n_documents"),
                     "chunks": manifest.get("n_chunks"), "dense_index_available": True,
