@@ -9,7 +9,6 @@ import html
 import importlib
 import json
 import math
-import mimetypes
 import os
 import re
 import statistics
@@ -36,62 +35,27 @@ from .contracts import tool_error, tool_success
 
 # --- local documents: one file and its identity, for the parsers.
 
-_JATS_XML_SUFFIXES = frozenset({".xml", ".nxml", ".xhtml"})
-
 
 def _sha_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
 def _local_acquisition(path: Path, library_id: str) -> dict[str, Any]:
-    """Build one immutable AcquireEnvelope without a network acquisition step."""
+    """The envelope the parsers read for one local file: its scope, its identity and where it is."""
     source = path.expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(str(source))
-    payload = source.read_bytes()
-    source_sha = _sha_bytes(payload)
-    suffix = source.suffix.casefold()
-    kind = "patent" if "patent" in source.name.casefold() else "paper"
-    media = {
-        ".pdf": "application/pdf", ".xml": "application/xml", ".nxml": "application/xml",
-        ".xhtml": "application/xhtml+xml",
-        ".txt": "text/plain", ".md": "text/markdown", ".html": "text/html",
-        ".htm": "text/html",
-    }.get(suffix) or mimetypes.guess_type(source.name)[0] or "application/octet-stream"
-    title = source.stem.replace("_", " ").replace("-", " ").strip()
-    if suffix in _JATS_XML_SUFFIXES:
-        try:
-            root = ElementTree.fromstring(payload)
-            title_node = root.find(".//article-title") or root.find(".//title")
-            if title_node is not None:
-                title = " ".join("".join(title_node.itertext()).split()) or title
-        except ElementTree.ParseError:
-            pass
-    document_id = f"DOC-{source_sha[:20].upper()}"
-    from datetime import datetime, timezone
-    acquired_at = datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat()
+    source_sha = _sha_bytes(source.read_bytes())
     return {
         "schema": "dissolve.acquire.v1", "library_id": library_id,
-        "adapter": {
-            "adapter_name": "local_file", "adapter_version": "1.0",
-            "document_kinds": [kind], "operations": ["acquire"],
-            "structured_extras": [], "recency_fields": [],
-            "authentication": "none", "pagination": "none",
-        },
         "document": {
-            "library_id": library_id, "document_id": document_id,
-            "document_kind": kind, "title": title, "source_adapter": "local_file",
-            "source_identifiers": {"source_sha256": source_sha}, "authors": [],
-            "published_date": None, "updated_date": None, "journal": None,
-            "content_sha256": source_sha, "acquired_at": acquired_at,
+            "library_id": library_id, "document_id": f"DOC-{source_sha[:20].upper()}",
+            "document_kind": "patent" if "patent" in source.name.casefold() else "paper",
+            "content_sha256": source_sha,
         },
         "artifacts": [{
-            "artifact_id": f"ART-{source_sha[:20].upper()}", "role": "full_text",
-            "media_type": media, "sha256": source_sha, "packed_path": str(source),
-            "byte_count": len(payload),
+            "artifact_id": f"ART-{source_sha[:20].upper()}", "sha256": source_sha, "packed_path": str(source),
         }],
-        "structured_extras": {"reference_ids": [], "supplement_artifact_ids": []},
-        "warnings": [],
     }
 
 
