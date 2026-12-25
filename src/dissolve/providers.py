@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -133,7 +134,9 @@ def _gen_contents(messages):
             if m.get("content"):
                 parts.append(types.Part.from_text(text=m["content"]))
             for c in m.get("tool_calls") or []:
-                parts.append(types.Part.from_function_call(name=c["name"], args=c.get("args") or {}))
+                part = types.Part.from_function_call(name=c["name"], args=c.get("args") or {})
+                part.thought_signature = base64.b64decode(c.get("thought_signature") or "") or None
+                parts.append(part)
             if parts:
                 contents.append(types.Content(role="model", parts=parts))
         elif m["role"] == "tool":
@@ -143,8 +146,11 @@ def _gen_contents(messages):
                 resp = {"result": m.get("content") or ""}
             if not isinstance(resp, dict):
                 resp = {"result": resp}
-            contents.append(types.Content(role="user", parts=[
-                types.Part.from_function_response(name=m.get("name") or "", response=resp)]))
+            part = types.Part.from_function_response(name=m.get("name") or "", response=resp)
+            if contents and contents[-1].parts[-1].function_response:  # the results of one reply go back in one message
+                contents[-1].parts.append(part)
+            else:
+                contents.append(types.Content(role="user", parts=[part]))
         else:
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=m.get("content") or "")]))
     return contents
@@ -182,11 +188,15 @@ def _ask_google(messages, tools, *, model, key, tool_choice, api_base):
             system_instruction=sys, **({"tools": [types.Tool(function_declarations=decls)]} if decls else {}),
             **({"tool_config": types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))}
                if tool_choice == "none" and decls else {})))
-    calls = [{"id": getattr(c, "id", "") or "", "name": c.name, "args": dict(c.args or {})}
-             for c in (getattr(resp, "function_calls", None) or [])]
-    candidates = getattr(resp, "candidates", None) or []
-    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
-    return _reply("google_genai", resp, getattr(resp, "text", None) or "", calls, reason)
+    first = resp.candidates[0] if resp.candidates else None
+    calls = []
+    for part in (first.content.parts if first and first.content else None) or []:
+        if part.function_call:
+            asked = part.function_call
+            calls.append({"id": asked.id or "", "name": asked.name, "args": dict(asked.args or {})})
+            if part.thought_signature:  # goes back with the call, as text because a session is saved as JSON
+                calls[-1]["thought_signature"] = base64.b64encode(part.thought_signature).decode()
+    return _reply("google_genai", resp, getattr(resp, "text", None) or "", calls, first.finish_reason if first else None)
 
 
 def _ask_openai(messages, tools, *, model, key, tool_choice, api_base):

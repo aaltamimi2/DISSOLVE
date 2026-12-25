@@ -1,5 +1,6 @@
 """One model call per provider, with the provider's own SDK talking to a stand-in server on this machine: what is sent,
 and what a reply with a tool call becomes. Other tests replace the SDK or `agent.complete` and never run this code."""
+import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -155,8 +156,8 @@ def test_google_request_and_reply(provider):
         {"role": "model", "parts": [{"text": "I will add."},
                                     {"functionCall": {"name": "calculate", "args": {"operation": "sum"}}},
                                     {"functionCall": {"name": "calculate", "args": {}}}]},
-        {"role": "user", "parts": [{"functionResponse": {"name": "calculate", "response": {"available": True}}}]},
-        {"role": "user", "parts": [{"functionResponse": {"name": "calculate", "response": {"available": False}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "calculate", "response": {"available": True}}},
+                                   {"functionResponse": {"name": "calculate", "response": {"available": False}}}]},
         {"role": "model", "parts": [{"text": "It is 3."}]},
         {"role": "user", "parts": [{"text": "and now?"}]}]
     assert body["tools"] == [{"functionDeclarations": [{
@@ -206,13 +207,23 @@ def test_a_turn_with_anthropic(provider):
 
 
 def test_a_turn_with_google(provider):
-    """Every offered tool goes out with the schema the other providers get."""
-    provider.replies += [_google_reply({"functionCall": {"name": "calculate", "args": SUM}}),
-                         _google_reply({"text": "It is 164."})]
-    result = agent.run_turn("How far apart?", session=new_session(), model="google_genai:gemini-x", api_key_env="THE_KEY")
+    """Every offered tool goes out with the schema the other providers get. The model's reply goes back with the signature
+    that came with it, also from a saved session, and the results of its calls in one message, as the SDK's own loop
+    sends them."""
+    signature = base64.urlsafe_b64encode(bytes(range(240, 256))).decode()
+    asked = [{"functionCall": {"name": "calculate", "args": SUM}, "thoughtSignature": signature},
+             {"functionCall": {"name": "calculate", "args": SUM | {"a": [190.0]}}}]
+    provider.replies += [_google_reply(*asked), _google_reply({"text": "It is 164."}), _google_reply({"text": "Yes."})]
+    messages = []
+    result = agent.run_turn("How far apart?", session=new_session(), model="google_genai:gemini-x", api_key_env="THE_KEY",
+                            messages=messages)
     assert (result.status, result.answer) == ("ok", "It is 164.")
     first, second = (body for _, _, body in provider.requests)
     assert first["tools"] == [{"functionDeclarations": [
         {"name": tool["name"], "description": tool["description"], "parameters_json_schema": tool["parameters"]}
         for tool in agent.tool_schemas()]}]
-    assert second["contents"][-1]["parts"][0]["functionResponse"]["response"]["data"]["result"] == 164.0
+    question, reply, results = second["contents"]
+    assert reply == {"role": "model", "parts": asked}
+    assert [part["functionResponse"]["response"]["data"]["result"] for part in results["parts"]] == [164.0, 165.0]
+    agent.complete(json.loads(json.dumps(messages)), [], model="google_genai:gemini-x", api_key_env="THE_KEY")
+    assert provider.requests[2][2]["contents"][:3] == [question, reply, results]
