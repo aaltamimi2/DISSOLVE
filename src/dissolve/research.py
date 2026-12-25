@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, NoReturn, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -243,61 +243,54 @@ def _score_bge_pairs(query: str, passages: Sequence[str]) -> list[float]:
     return scores
 
 
-def _candidate_id(item: tuple[Any, ...]) -> str:
-    try:
-        chunk = item[4]
-        chunk_id = chunk["chunk_id"]
-    except (TypeError, KeyError, IndexError) as error:
-        raise ValueError("rrf_membership") from error
-    return str(chunk_id)
+class Candidate(NamedTuple):
+    """One passage of a ranking and the scores that placed it."""
+
+    score: float
+    sparse: float
+    dense: float
+    boost: float
+    chunk: Mapping[str, Any]
+    sparse_raw: float
+
+    @property
+    def chunk_id(self) -> str:
+        return str(self.chunk["chunk_id"])
 
 
-def _unique_ids(ranked: Sequence[tuple[Any, ...]]) -> list[str]:
-    ids = [_candidate_id(item) for item in ranked]
-    if len(ids) != len(set(ids)):
+def _places(ranked: Sequence[Candidate]) -> dict[str, int]:
+    """chunk id -> its place in ``ranked``, from one. A passage listed twice is refused."""
+    places = {item.chunk_id: place for place, item in enumerate(ranked, 1)}
+    if len(places) != len(ranked):
         raise ValueError("rrf_duplicate")
-    return ids
+    return places
 
 
-def fuse_rrf60(
-    before: Sequence[tuple[Any, ...]],
-    pair: Sequence[tuple[Any, ...]],
-) -> list[tuple[Any, ...]]:
-    """Closed RRF60 over the same candidate set. Ranks are one-based."""
-    if not before and not pair:
-        return []
-    before_ids = _unique_ids(before)
-    pair_ids = _unique_ids(pair)
-    if len(before_ids) != len(pair_ids) or set(before_ids) != set(pair_ids):
+def fuse_rrf60(before: Sequence[Candidate], pair: Sequence[Candidate]) -> list[Candidate]:
+    """``before`` by reciprocal-rank fusion with ``pair``, another order of the same candidates. Equal scores keep the
+    order of ``before``."""
+    place_before, place_pair = _places(before), _places(pair)
+    if place_before.keys() != place_pair.keys():
         raise ValueError("rrf_membership")
-    rank_before = {chunk_id: index + 1 for index, chunk_id in enumerate(before_ids)}
-    rank_pair = {chunk_id: index + 1 for index, chunk_id in enumerate(pair_ids)}
-    fused: list[tuple[Any, ...]] = []
-    for item in before:
-        chunk_id = _candidate_id(item)
-        score = 1.0 / (RRF_K + rank_before[chunk_id]) + 1.0 / (RRF_K + rank_pair[chunk_id])
-        fused.append((score, item[1], item[2], item[3], item[4], item[5]))
-    fused.sort(key=lambda item: (-item[0], rank_before[_candidate_id(item)]))
-    return fused
+    fused = [
+        item._replace(score=1.0 / (RRF_K + place_before[item.chunk_id]) + 1.0 / (RRF_K + place_pair[item.chunk_id]))
+        for item in before
+    ]
+    return sorted(fused, key=lambda item: -item.score)
 
 
-def reorder_window(
-    query: str,
-    ranked: list[tuple[Any, ...]],
-    rerank_mode: str = "off",
-) -> list[tuple[Any, ...]]:
+def reorder_window(query: str, ranked: list[Candidate], rerank_mode: str = "off") -> list[Candidate]:
     """``ranked`` with its first WINDOW candidates in the order of the reranker's scores, each carrying its score.
-    Unchanged when the reranker is off."""
+    Equal scores keep their order. Unchanged when the reranker is off."""
     if rerank_mode not in ("off", PAIR_RERANK_MODE):
         raise ValueError("unknown_rerank_mode")
     if rerank_mode == "off" or not ranked:
         return ranked
     window = ranked[:WINDOW]
-    _unique_ids(window)
-    scores = _score_bge_pairs(query, [chunk_sparse_corpus(item[4]) for item in window])
-    reordered = [(score, *item[1:]) for score, item in zip(scores, window)]
-    reordered.sort(key=lambda item: -item[0])  # equal scores keep the order they came in
-    return reordered + ranked[WINDOW:]
+    _places(window)  # refuse a passage listed twice before the reranker is loaded
+    scores = _score_bge_pairs(query, [chunk_sparse_corpus(item.chunk) for item in window])
+    reordered = [item._replace(score=score) for item, score in zip(window, scores)]
+    return sorted(reordered, key=lambda item: -item.score) + ranked[WINDOW:]
 
 
 _INDEX_SCHEMA = "dissolve.literature-index.v1"
@@ -2616,63 +2609,40 @@ def _chunk_paper_sha256(index: Mapping[str, Any], chunk: Mapping[str, Any]) -> s
     return None
 
 
-def _dense_recorded_dim(dense: Mapping[str, Any], ordered: Sequence[Sequence[float]]) -> int:
-    """Dim from the loaded dense block."""
-    recorded = dense.get("dim")
-    if recorded is not None:
-        return int(recorded)
-    if not ordered:
+def _query_vector(dense: Mapping[str, Any], query: str) -> list[float]:
+    """``query`` as the encoder of the ``dense`` vectors turns it into one."""
+    model = dense.get("model")
+    text = str(dense.get("query_instruction") or "") + query
+    onnx = _onnx_query_encoder() if model == _BGE_MODEL_ID else None
+    if onnx is not None:
+        return [round(float(value), 8) for value in onnx.encode([text])[0]]
+    loaded_model, vectors = _dense_vectors([text], model)
+    if model and loaded_model != model:
         raise ValueError("dense_index_unavailable")
-    return len(ordered[0])
+    return vectors[0]
 
 
-#: Where a search records the query vector it built, for the acceptance observer. A search that wants the vector puts
-#: a list here for the length of its own call; every other search leaves it None and nothing is recorded. It is the
-#: encoder's own output, so an observation names the encoder that actually ran rather than the one a label claims.
-_QUERY_VECTOR_SINK: ContextVar[list[list[float]] | None] = ContextVar("dense_query_vector_sink", default=None)
-
-
-def _dense_query_scores(index: Mapping[str, Any], chunks: Sequence[Mapping[str, Any]], query: str) -> list[float]:
-    """Query-embed only. Require chunk_id set identity; no positional fallback."""
+def _dense_query_scores(
+    index: Mapping[str, Any], chunks: Sequence[Mapping[str, Any]], query: str,
+) -> tuple[list[float], list[float]]:
+    """The cosine of each chunk with ``query``, none below zero, and the query's vector. Vectors are matched to chunks
+    by id, never by position."""
+    import numpy
     dense = index.get("dense") or {}
     vectors = list(dense.get("vectors") or [])
-    if len(vectors) != len(chunks):
+    recorded_ids = [str(item) for item in dense.get("chunk_ids") or []]
+    chunk_ids = [str(chunk["chunk_id"]) for chunk in chunks]
+    if not recorded_ids or not len(recorded_ids) == len(vectors) == len(chunks) or set(recorded_ids) != set(chunk_ids):
         raise ValueError("dense_index_unavailable")
-    store_ids = [str(chunk["chunk_id"]) for chunk in chunks]
-    recorded_ids = dense.get("chunk_ids")
-    if not recorded_ids:
+    by_id = dict(zip(recorded_ids, vectors))
+    ordered = [by_id[chunk_id] for chunk_id in chunk_ids]
+    query_vector = _query_vector(dense, query)
+    dim = len(ordered[0]) if dense.get("dim") is None else int(dense["dim"])
+    if any(len(vector) != dim for vector in (query_vector, *ordered)):
         raise ValueError("dense_index_unavailable")
-    recorded_ids = [str(item) for item in recorded_ids]
-    if set(recorded_ids) != set(store_ids):
-        raise ValueError("dense_index_unavailable")
-    if len(recorded_ids) != len(vectors):
-        raise ValueError("dense_index_unavailable")
-    by_id = {chunk_id: vector for chunk_id, vector in zip(recorded_ids, vectors)}
-    ordered = [by_id[chunk_id] for chunk_id in store_ids]
-    expected_model = dense.get("model")
-    query_text = str(dense.get("query_instruction") or "") + query
-    onnx = _onnx_query_encoder() if expected_model == _BGE_MODEL_ID else None
-    if onnx is not None:
-        loaded_model = _BGE_MODEL_ID
-        query_vectors = [[round(float(value), 8) for value in row] for row in onnx.encode([query_text])]
-    else:
-        loaded_model, query_vectors = _dense_vectors([query_text], expected_model)
-    if expected_model and loaded_model != expected_model:
-        raise ValueError("dense_index_unavailable")
-    query_vector = query_vectors[0]
-    expected_dim = _dense_recorded_dim(dense, ordered)
-    if len(query_vector) != expected_dim or any(len(vector) != expected_dim for vector in ordered):
-        raise ValueError("dense_index_unavailable")
-    recorded_dim = dense.get("dim")
-    if recorded_dim is not None and int(recorded_dim) != expected_dim:
-        raise ValueError("dense_index_unavailable")
-    sink = _QUERY_VECTOR_SINK.get()
-    if sink is not None:
-        sink.append([float(value) for value in query_vector])
-    import numpy
     query_row = numpy.array(query_vector, dtype=float)
     cosines = (value for block in _row_blocks(ordered) for value in _sums_in_order(block * query_row).tolist())
-    return [max(0.0, value) for value in cosines]
+    return [max(0.0, value) for value in cosines], query_vector
 
 
 def _section_boost(chunk: Mapping[str, Any]) -> float:
@@ -2685,15 +2655,12 @@ def _section_boost(chunk: Mapping[str, Any]) -> float:
 
 
 def _population_zscores(values: Sequence[float]) -> list[float]:
-    sequence = [float(value) for value in values]
-    if len(sequence) < 2:
-        return [0.0] * len(sequence)
-    variance = statistics.pvariance(sequence)
+    """Standard deviations above the mean; zeros where the values do not differ."""
+    variance = statistics.pvariance(values) if len(values) > 1 else 0.0
     if variance <= 0.0:
-        return [0.0] * len(sequence)
-    mean = statistics.fmean(sequence)
-    scale = math.sqrt(variance)
-    return [(value - mean) / scale for value in sequence]
+        return [0.0] * len(values)
+    mean, scale = statistics.fmean(values), math.sqrt(variance)
+    return [(value - mean) / scale for value in values]
 
 
 def _bge10_recipe_identity(index: Mapping[str, Any]) -> bool:
@@ -2716,29 +2683,11 @@ def _bge10_recipe_identity(index: Mapping[str, Any]) -> bool:
     )
 
 
-def _bge10_hybrid_fusion_enabled(index: Mapping[str, Any]) -> bool:
-    return _bge10_recipe_identity(index)
-
-
-def _hybrid_passage_parts(
-    index: dict[str, Any], query: str,
-) -> list[tuple[float, float, float, dict[str, Any]]]:
-    """Sparse-gated hybrid signals. Coefficients are applied by the caller."""
-    chunks = list(index.get("chunks") or [])
-    sparse_raw = _query_sparse_raw(query, _passage_terms(chunks))
-    if max(sparse_raw, default=0.0) <= 0:
-        return []
-    sparse_max = max(sparse_raw)
-    sparse = [value / sparse_max for value in sparse_raw]
-    dense_scores = _dense_query_scores(index, chunks, query)
-    parts: list[tuple[float, float, float, dict[str, Any]]] = []
-    for chunk, sparse_raw_score, sparse_score, dense_score in zip(
-        chunks, sparse_raw, sparse, dense_scores,
-    ):
-        if sparse_raw_score <= 0:
-            continue
-        parts.append((sparse_score, dense_score, _section_boost(chunk), chunk))
-    return parts
+def _rerank_mode(index: Mapping[str, Any], mode: str) -> str:
+    """The reranker of a search: the pinned one after a hybrid ranking on BGE vectors, unless it is switched off."""
+    if mode == "hybrid" and _bge10_recipe_identity(index) and pair_rerank_enabled():
+        return PAIR_RERANK_MODE
+    return "off"
 
 
 #: A search returns each chunk whole. The excerpt used to stop at 600 characters, which cut 1,676 of the 1,841 then served
@@ -2750,13 +2699,14 @@ EXCERPT_LIMIT = 8_000
 
 def _ranked_search_rows(
     index: dict[str, Any],
-    ranked: list[tuple[Any, ...]],
+    ranked: list[Candidate],
     top_k: int,
     coverage_by_id: Mapping[str, float] | None = None,
     floor: float | None = None,
 ) -> list[dict[str, Any]]:
     rows = []
-    for index_number, (score, sparse_score, dense_score, boost, chunk, sparse_raw_score) in enumerate(ranked[:top_k], 1):
+    for index_number, candidate in enumerate(ranked[:top_k], 1):
+        chunk = candidate.chunk
         origin = chunk.get("section_origin")
         if origin == "inherited_from_stack":
             served_section = None
@@ -2783,157 +2733,127 @@ def _ranked_search_rows(
             "basis": chunk.get("basis"),
             "footnotes": chunk.get("footnotes"),
             "excerpt": excerpt[:EXCERPT_LIMIT], "excerpt_complete": len(excerpt) <= EXCERPT_LIMIT,
-            "sparse_score": round(sparse_score, 6), "dense_score": round(dense_score, 6),
-            "sparse_raw_score": round(sparse_raw_score, 6),
+            "sparse_score": round(candidate.sparse, 6), "dense_score": round(candidate.dense, 6),
+            "sparse_raw_score": round(candidate.sparse_raw, 6),
             "query_idf_coverage": round(coverage, 6),
             "floor": None if floor is None else round(float(floor), 6),
-            "section_boost": boost, "final_score": round(score, 6),
+            "section_boost": candidate.boost, "final_score": round(candidate.score, 6),
         })
     return rows
 
 
 @dataclass
 class _RankedCandidates:
-    """One search's whole ranked candidate list, and the evidence that produced it.
+    """One search: what the query's words say about the corpus, then the ranking. The served tool renders ``ranked``
+    into rows and the observer reads the same object, so an observation cannot drift from what the tool answers.
 
-    The served tool renders `ranked` into rows; the acceptance observer reads the same object. Neither ranks anything
-    of its own, so an observation cannot drift from what the tool answers (FINAL_RAG_EVALUATION_CONTRACT v3 §2).
-
-    `coverage_star` is the gate statistic: the largest query-IDF coverage over the lexically eligible chunks, computed
-    from the same expanded BM25 scores the gate reads. That is not the `coverage_star()` helper a served result
-    displays, which recomputes eligibility from the unexpanded query.
+    ``coverage_star``, which the gate reads, is the largest share of the query's word weight that a passage matched by
+    the expanded query holds. The ``coverage_star()`` that a served result displays goes by the query as it was typed.
     """
 
-    ranked: list[tuple[Any, ...]]
+    chunks: list[dict[str, Any]]
+    sparse_raw: list[float]
     coverage_by_id: dict[str, float]
     coverage_star: float
     floor: float | None
-    gated: bool
-    zero_hit_reason: str | None
+    ranked: list[Candidate] = field(default_factory=list)
     pair_logits: dict[str, float] = field(default_factory=dict)
     query_vector: list[float] | None = None
 
+    @property
+    def gated(self) -> bool:
+        return self.floor is not None and self.coverage_star < self.floor
+
+    def zero_hit_reason(self, *, gate: bool = True) -> str | None:
+        """Why nothing is ranked, if nothing is; ``gate`` says whether the floor is applied."""
+        if not self.chunks:
+            return "empty_corpus"
+        if gate and self.gated:
+            return "abstained_below_floor"
+        if max(self.sparse_raw) <= 0:
+            return "no_sparse_match"
+        return None
+
+
+def _match_words(index: Mapping[str, Any], query: str) -> _RankedCandidates:
+    """A search before anything is ranked."""
+    chunks = list(index.get("chunks") or [])
+    terms = _passage_terms(chunks)
+    sparse_raw = _query_sparse_raw(query, terms)
+    coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
+    return _RankedCandidates(chunks, sparse_raw, coverage_by_id, star, _abstention_floor(index))
+
+
+def _best_first(candidates: Iterable[Candidate]) -> list[Candidate]:
+    return sorted(candidates, key=lambda item: (-item.score, str(item.chunk.get("title")), item.chunk["chunk_id"]))
+
+
+def _zscore_ranking(
+    chunks: Sequence[Mapping[str, Any]], sparse_raw: Sequence[float], dense: Sequence[float],
+    w_dense: float, w_sparse: float,
+) -> list[Candidate]:
+    """The served hybrid: word score and cosine, each standardized over the passages with a word of the query."""
+    matched = [number for number, raw in enumerate(sparse_raw) if raw > 0]
+    z_dense = _population_zscores([dense[number] for number in matched])
+    z_sparse = _population_zscores([sparse_raw[number] for number in matched])
+    return _best_first(
+        Candidate(w_dense * dense_z + w_sparse * sparse_z, sparse_z, dense_z, 0.0, chunks[number], sparse_raw[number])
+        for number, dense_z, sparse_z in zip(matched, z_dense, z_sparse)
+    )
+
+
+def _boosted_ranking(
+    chunks: Sequence[Mapping[str, Any]], sparse_raw: Sequence[float], dense: Sequence[float],
+    w_dense: float, w_sparse: float, *, words_only: bool = False,
+) -> list[Candidate]:
+    """Sparse and dense search, and the hybrid of a library built with another encoder: the word score as a share of
+    the best one, the cosine as it is, and a boost for some sections. A passage without a word of the query is left out,
+    except that by ``words_only`` its boost can bring it in."""
+    best = max(sparse_raw)
+    candidates = []
+    for chunk, raw, cosine in zip(chunks, sparse_raw, dense):
+        sparse, boost = raw / best, _section_boost(chunk)
+        score = w_dense * cosine + w_sparse * sparse + boost
+        if (score if words_only else raw) > 0:
+            candidates.append(Candidate(score, sparse, cosine, boost, chunk, raw))
+    return _best_first(candidates)
+
 
 def _rank_candidates(
-    index: dict[str, Any],
+    index: Mapping[str, Any],
     query: str,
     mode: str,
     *,
-    w_dense: float | None = None,
-    w_sparse: float | None = None,
+    w_dense: float = _HYBRID_DENSE_WEIGHT,
+    w_sparse: float = _HYBRID_SPARSE_WEIGHT,
     rerank_mode: str = "off",
     apply_gate: bool = True,
 ) -> _RankedCandidates:
     """Rank one query against one index, and record what the ranking rested on.
 
-    With `apply_gate`, an abstaining query stops before any ranking, exactly as the served tool stops. The observer
-    clears it to record the ranking the gate suppressed; the gate decision travels with the result either way, so
-    the served ranking is always this list or nothing.
+    With ``apply_gate`` a query below the floor stops before any ranking, as the served tool stops. The observer clears
+    it to record the ranking that the gate suppressed.
     """
-    sink: list[list[float]] = []
-    token = _QUERY_VECTOR_SINK.set(sink)
-    try:
-        result = _rank_candidate_tuples(
-            index, query, mode,
-            w_dense=w_dense, w_sparse=w_sparse, rerank_mode=rerank_mode, apply_gate=apply_gate,
-        )
-    finally:
-        _QUERY_VECTOR_SINK.reset(token)
-    if sink:
-        result.query_vector = sink[0]
-    return result
-
-
-def _rank_candidate_tuples(
-    index: dict[str, Any],
-    query: str,
-    mode: str,
-    *,
-    w_dense: float | None,
-    w_sparse: float | None,
-    rerank_mode: str,
-    apply_gate: bool,
-) -> _RankedCandidates:
-    dense_w = _HYBRID_DENSE_WEIGHT if w_dense is None else float(w_dense)
-    sparse_w = _HYBRID_SPARSE_WEIGHT if w_sparse is None else float(w_sparse)
-    chunks = list(index.get("chunks") or [])
-    terms = _passage_terms(chunks)
-    sparse_raw = _query_sparse_raw(query, terms)
-    coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
-    floor = _abstention_floor(index)
-    gated = floor is not None and star < floor
-    no_sparse_match = max(sparse_raw, default=0.0) <= 0
-    if not chunks:
-        reason: str | None = "empty_corpus"
-    elif gated:
-        reason = "abstained_below_floor"
-    elif no_sparse_match:
-        reason = "no_sparse_match"
-    else:
-        reason = None
-    state = {
-        "coverage_by_id": coverage_by_id, "coverage_star": star, "floor": floor,
-        "gated": gated, "zero_hit_reason": reason,
-    }
-    if (apply_gate and gated) or no_sparse_match:
-        return _RankedCandidates(ranked=[], **state)
-    if mode == "hybrid":
-        if _bge10_hybrid_fusion_enabled(index):
-            dense_scores = _dense_query_scores(index, chunks, query)
-            eligible = [i for i, raw in enumerate(sparse_raw) if float(raw) > 0]
-            clipped = [max(0.0, float(dense_scores[i])) for i in eligible]
-            sparse_values = [float(sparse_raw[i]) for i in eligible]
-            z_dense = _population_zscores(clipped)
-            z_sparse = _population_zscores(sparse_values)
-            ranked = []
-            for i, dense_z, sparse_z in zip(eligible, z_dense, z_sparse):
-                chunk = chunks[i]
-                score = dense_w * dense_z + sparse_w * sparse_z
-                ranked.append((
-                    score, sparse_z, dense_z, 0.0, chunk, float(sparse_raw[i]),
-                ))
-            ranked.sort(key=lambda item: (-item[0], str(item[4].get("title")), item[4]["chunk_id"]))
-            window_n = min(WINDOW, len(ranked))
-            before = list(ranked[:window_n])
-            ranked = reorder_window(query, ranked, rerank_mode)
-            pair_logits: dict[str, float] = {}
-            if rerank_mode == PAIR_RERANK_MODE:
-                #: reorder_window carries each pair score in slot 0 until RRF60 replaces it with the fused score.
-                pair_logits = {str(item[4]["chunk_id"]): float(item[0]) for item in ranked[:window_n]}
-                ranked = fuse_rrf60(before, list(ranked[:window_n])) + list(ranked[window_n:])
-            return _RankedCandidates(ranked=ranked, pair_logits=pair_logits, **state)
-        raw_by_id = {str(chunk["chunk_id"]): float(raw) for chunk, raw in zip(chunks, sparse_raw)}
-        ranked = []
-        for sparse_score, dense_score, boost, chunk in _hybrid_passage_parts(index, query):
-            score = dense_w * dense_score + sparse_w * sparse_score + boost
-            ranked.append((
-                score, sparse_score, dense_score, boost, chunk,
-                raw_by_id[str(chunk["chunk_id"])],
-            ))
-        ranked.sort(key=lambda item: (-item[0], str(item[4].get("title")), item[4]["chunk_id"]))
-        ranked = reorder_window(query, ranked, rerank_mode)
-        return _RankedCandidates(ranked=ranked, **state)
-    sparse_max = max(sparse_raw)
-    sparse = [value / sparse_max for value in sparse_raw]
-    dense_scores = [0.0] * len(chunks)
+    found = _match_words(index, query)
+    if found.zero_hit_reason(gate=apply_gate):
+        return found
+    chunks, sparse_raw = found.chunks, found.sparse_raw
+    if mode == "sparse":
+        found.ranked = _boosted_ranking(chunks, sparse_raw, [0.0] * len(chunks), 0.0, 1.0, words_only=True)
+        return found
+    dense, found.query_vector = _dense_query_scores(index, chunks, query)
     if mode == "dense":
-        dense_scores = _dense_query_scores(index, chunks, query)
-    ranked = []
-    for chunk, sparse_raw_score, sparse_score, dense_score in zip(
-        chunks, sparse_raw, sparse, dense_scores,
-    ):
-        boost = _section_boost(chunk)
-        if mode == "dense" and sparse_raw_score <= 0:
-            continue
-        if mode == "dense":
-            score = dense_score + boost
-        else:
-            score = sparse_score + boost
-            if score <= 0:
-                continue
-        ranked.append((score, sparse_score, dense_score, boost, chunk, sparse_raw_score))
-    ranked.sort(key=lambda item: (-item[0], str(item[4].get("title")), item[4]["chunk_id"]))
-    return _RankedCandidates(ranked=ranked, **state)
+        found.ranked = _boosted_ranking(chunks, sparse_raw, dense, 1.0, 0.0)
+    elif not _bge10_recipe_identity(index):
+        found.ranked = _boosted_ranking(chunks, sparse_raw, dense, w_dense, w_sparse)
+    else:
+        fused = _zscore_ranking(chunks, sparse_raw, dense, w_dense, w_sparse)
+        found.ranked = reorder_window(query, fused, rerank_mode)
+        if rerank_mode == PAIR_RERANK_MODE:
+            window = found.ranked[:WINDOW]
+            found.pair_logits = {item.chunk_id: item.score for item in window}
+            found.ranked = fuse_rrf60(fused[:WINDOW], window) + fused[WINDOW:]
+    return found
 
 
 def _search_index(
@@ -2942,8 +2862,8 @@ def _search_index(
     top_k: int,
     mode: str,
     *,
-    w_dense: float | None = None,
-    w_sparse: float | None = None,
+    w_dense: float = _HYBRID_DENSE_WEIGHT,
+    w_sparse: float = _HYBRID_SPARSE_WEIGHT,
     rerank_mode: str = "off",
     apply_gate: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -2984,23 +2904,9 @@ def _rag90_rows(index: dict[str, Any], query: str, top_k: int) -> list[dict[str,
     if frozenset(chunks) != rag90_search.chunk_ids():
         raise RuntimeError("rag90_corpus_mismatch")
     ids = rag90_search.search(query, int(top_k) * RAG90_CHARS_PER_PASSAGE)
-    ranked = [(round(1.0 / rank, 6), 0.0, 0.0, 0.0, chunks[chunk_id], 0.0) for rank, chunk_id in enumerate(ids, 1)]
+    ranked = [Candidate(round(1.0 / place, 6), 0.0, 0.0, 0.0, chunks[chunk_id], 0.0)
+              for place, chunk_id in enumerate(ids, 1)]
     return _ranked_search_rows(index, ranked, len(ranked))
-
-
-def _zero_hit_reason(index: Mapping[str, Any], query: str, *, gate: bool = True) -> str | None:
-    chunks = list(index.get("chunks") or [])
-    if not chunks:
-        return "empty_corpus"
-    terms = _passage_terms(chunks)
-    sparse_raw = _query_sparse_raw(query, terms)
-    _coverage_by_id, star = _coverage_from_sparse(query, chunks, terms, sparse_raw)
-    floor = _abstention_floor(index)
-    if gate and floor is not None and star < floor:
-        return "abstained_below_floor"
-    if max(sparse_raw, default=0.0) <= 0:
-        return "no_sparse_match"
-    return None
 
 
 _PAPER_RECORDS: dict[tuple[str, float], dict[str, Any]] = {}
@@ -3177,11 +3083,8 @@ def search_literature_corpus(
     if engine == "rag90":
         extra["literature_engine"] = RAG90_ENGINE_ID
     try:
-        rerank_mode = "off"
-        if mode == "hybrid" and _bge10_hybrid_fusion_enabled(index) and pair_rerank_enabled():
-            rerank_mode = PAIR_RERANK_MODE
+        rerank_mode = "off" if engine == "rag90" else _rerank_mode(index, mode)
         if engine == "rag90":
-            rerank_mode = "off"
             rows = _rag90_rows(index, query, max(1, min(int(top_k), 20)))
         elif strict_verifier is None:
             rows = _search_index(index, query, max(1, min(int(top_k), 20)), mode, rerank_mode=rerank_mode,
@@ -3209,7 +3112,7 @@ def search_literature_corpus(
     floor = _abstention_floor(index)
     served_floor = None if floor is None else round(float(floor), 6)
     if not rows and "reason" not in extra:
-        refusal = _zero_hit_reason(index, query, gate=gate)
+        refusal = _match_words(index, query).zero_hit_reason(gate=gate)
         if refusal:
             extra["reason"] = refusal
     if not gate:
@@ -3269,9 +3172,7 @@ def observe_search_ranking(
     if not str(query or "").strip():
         raise ValueError("empty_query")
     index = _load_index(knowledgebase)
-    rerank_mode = "off"
-    if mode == "hybrid" and _bge10_hybrid_fusion_enabled(index) and pair_rerank_enabled():
-        rerank_mode = PAIR_RERANK_MODE
+    rerank_mode = _rerank_mode(index, mode)
     ranking = _rank_candidates(index, query, mode, rerank_mode=rerank_mode, apply_gate=False)
     depth = max(1, int(top_k))
     window = ranking.ranked[:depth]
@@ -3281,24 +3182,24 @@ def observe_search_ranking(
         "knowledgebase": index["knowledgebase"],
         "retrieval_mode": mode,
         "depth": depth,
-        "ranked_chunk_ids": [str(item[4]["chunk_id"]) for item in window],
+        "ranked_chunk_ids": [candidate.chunk_id for candidate in window],
         "eligible_count": len(ranking.ranked),
         "coverage_star": ranking.coverage_star,
         "floor": ranking.floor,
         "gated": ranking.gated,
-        "reason": ranking.zero_hit_reason,
+        "reason": ranking.zero_hit_reason(),
         "components": [
             {
                 "rank": rank,
-                "chunk_id": str(item[4]["chunk_id"]),
-                "final_score": float(item[0]),
-                "sparse_score": float(item[1]),
-                "dense_score": float(item[2]),
-                "section_boost": float(item[3]),
-                "sparse_raw_score": float(item[5]),
-                "pair_logit": ranking.pair_logits.get(str(item[4]["chunk_id"])),
+                "chunk_id": candidate.chunk_id,
+                "final_score": candidate.score,
+                "sparse_score": candidate.sparse,
+                "dense_score": candidate.dense,
+                "section_boost": candidate.boost,
+                "sparse_raw_score": candidate.sparse_raw,
+                "pair_logit": ranking.pair_logits.get(candidate.chunk_id),
             }
-            for rank, item in enumerate(window, 1)
+            for rank, candidate in enumerate(window, 1)
         ],
         "query_vector_sha256": None if vector is None else hashlib.sha256(
             struct.pack(f"<{len(vector)}f", *vector),

@@ -110,10 +110,7 @@ def search_papers(query: str, *, limit: int = 20, per_paper: int = 3, depth: int
     if research.literature_engine() == "rag90":
         rows = research._rag90_rows(index, query, depth)
     else:
-        mode, rerank = "hybrid", "off"
-        if research._bge10_hybrid_fusion_enabled(index) and research.pair_rerank_enabled():
-            rerank = research.PAIR_RERANK_MODE
-        rows = research._search_index(index, query, depth, mode, rerank_mode=rerank)
+        rows = research._search_index(index, query, depth, "hybrid", rerank_mode=research._rerank_mode(index, "hybrid"))
     by_sha = {str(chunk["chunk_id"]): str(chunk.get("paper_sha256") or "") for chunk in index.get("chunks") or []}
     papers = {row["sha256"]: row for row in load_papers(index)["papers"]}
     grouped: dict[str, dict[str, Any]] = {}

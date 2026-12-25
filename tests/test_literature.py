@@ -1948,14 +1948,14 @@ def _install_scores(monkeypatch, dense, sparse):
 
     def fake_dense(index, chunks, query):
         dense_calls.append(query)
-        return [float(value) for value in dense]
+        return [float(value) for value in dense], None
 
     def fake_sparse(query, rows):
         sparse_calls.append(query)
         return [float(value) for value in sparse]
 
     def fake_reorder(query, ranked, rerank_mode="off"):
-        rerank_captures.append([item[4]["chunk_id"] for item in ranked])
+        rerank_captures.append([item.chunk_id for item in ranked])
         return ranked
 
     monkeypatch.setattr(research, "_dense_query_scores", fake_dense)
@@ -2029,7 +2029,7 @@ def test_a_host_without_torch_encodes_queries_with_the_pinned_int8_model(monkeyp
     chunks = _three()
     index = _index_bge_fusion(chunks)
     index["dense"]["vectors"] = [[1.0 if i == axis else 0.0 for i in range(research._BGE_DIM)] for axis in range(3)]
-    assert research._dense_query_scores(index, chunks, "polystyrene") == [0.0, 1.0, 0.0]
+    assert research._dense_query_scores(index, chunks, "polystyrene")[0] == [0.0, 1.0, 0.0]
     research._dense_query_scores(index, chunks, "polypropylene")
     assert built == [("bge-base.int8.onnx", "tokenizer.json")]
     assert encoded[0][0] == research._BGE_QUERY_INSTRUCTION + "polystyrene"
@@ -2251,7 +2251,11 @@ class TestBgeFusion:
 
     def test_dense_clip_before_standardization_changes_order(self, monkeypatch):
         index = _index_bge_fusion(_three())
-        rows, _counters = _search(index, monkeypatch, [-1.0, 0.0, 0.2], [1.0, 4.0, 1.0])
+        along_first = [1.0] + [0.0] * (research._BGE_DIM - 1)
+        index["dense"]["vectors"] = [[cosine * value for value in along_first] for cosine in (-1.0, 0.0, 0.2)]
+        monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: (model_name, [along_first]))
+        _install_sparse(monkeypatch, [1.0, 4.0, 1.0])
+        rows = research._search_index(index, QUERY, 10, "hybrid")
         assert _ids(rows) == ["c2", "c1", "c0"]
         clipped = _zscores([0.0, 0.0, 0.2])
         assert rows[0]["dense_score"] == round(clipped[2], 6)
@@ -2482,8 +2486,8 @@ def _chunk_bge_reranker(
     return payload
 
 
-def _row(chunk_id: str, **chunk_fields) -> tuple:
-    return (0.0, 0.0, 0.0, 0.0, _chunk_bge_reranker(chunk_id, **chunk_fields), 0.0)
+def _row(chunk_id: str, **chunk_fields) -> research.Candidate:
+    return research.Candidate(0.0, 0.0, 0.0, 0.0, _chunk_bge_reranker(chunk_id, **chunk_fields), 0.0)
 
 
 def _index_bge_reranker(
@@ -2512,8 +2516,8 @@ def _index_bge_reranker(
     return payload
 
 
-def _ranked_ids(ranked: list[tuple]) -> list[str]:
-    return [item[4]["chunk_id"] for item in ranked]
+def _ranked_ids(ranked: list[research.Candidate]) -> list[str]:
+    return [item.chunk_id for item in ranked]
 
 
 class FakeScalar:
@@ -2691,7 +2695,7 @@ def _install_scores_bge_reranker(monkeypatch, dense, sparse):
 
     def fake_dense(index, chunks, query):
         dense_calls.append(query)
-        return [float(value) for value in dense]
+        return [float(value) for value in dense], None
 
     def fake_sparse(query, rows):
         sparse_calls.append(query)
@@ -3152,7 +3156,8 @@ class TestBgeReranker:
         assert expected != "BODY-ONLY"
         backend = PairBackend(logits_by_passage={expected: 1.5, "BODY-ONLY": 9.0, "TEXT-ONLY": 8.0})
         _install_backend(monkeypatch, tmp_path, backend)
-        out = research.reorder_window(QUERY, [(0.0, 0.0, 0.0, 0.0, chunk, 0.0)], research.PAIR_RERANK_MODE)
+        ranked = [research.Candidate(0.0, 0.0, 0.0, 0.0, chunk, 0.0)]
+        out = research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
         assert FakeTokenizer.encode_calls
         queries, passages, _kwargs = FakeTokenizer.encode_calls[0]
         assert passages == [expected]
@@ -4416,8 +4421,8 @@ class TestAcceptanceObserver:
 
         def reranked(query, ranked, rerank_mode="off"):
             assert rerank_mode == research.PAIR_RERANK_MODE
-            window = [(logits[str(item[4]["chunk_id"])], *item[1:6]) for item in ranked[:research.WINDOW]]
-            window.sort(key=lambda item: -item[0])
+            window = [item._replace(score=logits[item.chunk_id]) for item in ranked[:research.WINDOW]]
+            window.sort(key=lambda item: -item.score)
             return window + list(ranked[research.WINDOW:])
 
         monkeypatch.setattr(research, "reorder_window", reranked)
