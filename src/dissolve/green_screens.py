@@ -520,7 +520,7 @@ class _GScoreRule:
 
     def order(self, row: dict[str, Any]) -> tuple[Any, ...]:
         return (
-            not row["higher_g_score"], -float(row["g_score_change"] or -math.inf),
+            not row["higher_g_score"], row["g_score_change"] is None, -(row["g_score_change"] or 0.0),
             float(row["selectivity_loss_points"]), str(row.get("solvent") or ""),
         )
 
@@ -768,7 +768,7 @@ def screen_route_solvent_substitutions(
             solvent = str(candidate["solvent"])
             if (
                 thermo.resolve_solvent(solvent) == worst["solvent_data_key"]
-                or float(candidate.get("selectivity_pct") or -math.inf) < minimum_selectivity
+                or candidate["selectivity_pct"] < minimum_selectivity
                 or (max_retained_pct is not None and candidate["max_off_target_solubility_pct"] > max_retained_pct)
             ):
                 continue

@@ -2127,3 +2127,23 @@ def test_a_green_screen_leaves_out_chlorinated_solvents_that_have_no_g_score():
         structure = safety._grid_gscore(solvent).get("smiles")
         if structure and "chlor" in thermo.canonical_solvent_name(solvent).casefold():
             assert "Cl" in structure, solvent
+
+
+def test_a_g_score_change_or_a_gap_of_zero_is_a_value():
+    def substitutes(**request):
+        with thermo.bind_query_solvent_scope("common"):
+            return parse_tool_result(green_screens.screen_route_solvent_substitutions(
+                require_atmospheric=False, include_pubchem=False, **request))["data"]
+
+    data = substitutes(feed_polymers=["HDPE", "NYLON66"], min_selectivity_retention_fraction=0.01, route_steps=[
+        {"dissolved_polymer": "HDPE", "solvent": "dodecane", "temperature_c": 60}])
+    changes = {row["solvent"]: row["g_score_change"] for row in data["candidate_substitutions"]}
+    assert changes["Octane"] == 0 and changes["Dipentene (Dl-Limonene)"] is None
+    assert list(changes)[-5:] == [  # an equal score before the lower ones, an unknown one last
+        "Octane", "Cyclohexane", "1,8-Cineole (Eucalyptol)", "Hexane", "Dipentene (Dl-Limonene)"]
+    # The stage dissolves less PC than PVC, so a solvent that dissolves both completely keeps more than its gap.
+    data = substitutes(feed_polymers=["PC", "PS", "PVC"], max_retained_pct=None, min_selectivity_retention_fraction=0.3,
+                       route_steps=[{"dissolved_polymer": "PC", "solvent": "methylacetate", "temperature_c": 160}])
+    assert data["minimum_comparable_selectivity_points"] < 0
+    assert {row["solvent"]: row["selectivity_pct"] for row in data["candidate_substitutions"]}[
+        "Tetrahydrofuran (THF)"] == 0

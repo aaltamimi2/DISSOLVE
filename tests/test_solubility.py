@@ -998,3 +998,18 @@ def test_an_order_dropped_only_by_the_recovery_window_was_found():
     assert narrowed["excluded_for_recovery_window"] == narrowed["evaluated_candidate_count"]
     assert free["requested_direction_found"] is narrowed["requested_direction_found"] is True
     assert screen(solvents=[narrowed["opposite_order_examples"][0]["solvent"]])["requested_direction_found"] is False
+
+
+def test_a_boiling_point_margin_of_zero_is_a_margin():
+    # Of solvents that are equal otherwise, the one furthest below its boiling point comes first, an unknown one last.
+    # Camphene boils at 160 C and is used at 160 C.
+    data = _data(precipitation_order.screen_precipitation_order(
+        ["EVOH", "HDPE"], "EVOH", "HDPE", require_atmospheric=False, top_k=10, solvent_scope="all"))
+    margins = [(row["solvent"], row["boiling_point_margin_c"]) for row in data["candidate_solvents"]]
+    assert margins[-3:] == [("Camphene", 0.0), ("1-Nonene", -13.1), ("1-Octene", -38.8)]
+    data = _data(precipitation_order.screen_precipitation_order(
+        ["HDPE", "PP", "PVC"], "HDPE", "PP", require_atmospheric=False, top_k=10, solvent_scope="all",
+        include_full_feed_order=True))
+    rows = data["full_feed_proxy_order_candidates"]
+    assert {row["minimum_adjacent_proxy_window_c"] for row in rows} == {35}
+    assert [row["boiling_point_margin_c"] for row in rows][-4:] == [0.0, -25.8, -49.9, None]

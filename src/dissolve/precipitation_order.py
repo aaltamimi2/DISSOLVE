@@ -502,7 +502,7 @@ def screen_precipitation_order(
             -item["ordering_window_c"],
             item["dissolution_value_clipped"],
             item["dissolution_temperature_c"],
-            -float(item["boiling_point_margin_c"] or -math.inf),
+            item["boiling_point_margin_c"] is None, -(item["boiling_point_margin_c"] or 0.0),
             str(item["solvent"]),
         ),
     )
@@ -524,7 +524,7 @@ def screen_precipitation_order(
             key=lambda item: (
                 -item["minimum_adjacent_proxy_window_c"],
                 item["dissolution_value_clipped"],
-                -float(item["boiling_point_margin_c"] or -math.inf),
+                item["boiling_point_margin_c"] is None, -(item["boiling_point_margin_c"] or 0.0),
                 str(item["solvent"]),
             ),
         )
