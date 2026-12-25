@@ -13,6 +13,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -22,7 +23,7 @@ from guards import block_network, block_processes
 from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 
-from dissolve import agent, chem21, green_screens, pubchem_readers, safety, separation, tea, tea_plan_ranking
+from dissolve import agent, chem21, green_screens, pubchem_readers, safety, safety_snapshot, separation, tea, tea_plan_ranking
 from dissolve import thermodynamics as thermo
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
 from dissolve.cli import CliApp
@@ -205,15 +206,9 @@ def test_snapshot_data_gap_payload_has_every_key():
     out = safety.score_chem21_she("toluene")
     for key in _PAYLOAD_KEYS:
         assert key in out
-    if out["chem21_safety_score"] is None:
-        assert out["chem21_unavailable_reason"] == "flash_point_missing"
-    else:
-        assert 1 <= out["chem21_safety_score"] <= 10
-        assert out["chem21_safety_score"] == chem21._chem21_safety_basic(
-            out["chem21_inputs"]["flash_point_c"]
-        ) + int(out["chem21_adjustments"]["ait_adjustment_applied"]) + int(
-            out["chem21_adjustments"]["euh019_adjustment_applied"]
-        ) + int(out["chem21_adjustments"]["resistivity_adjustment_applied"])
+    assert out["chem21_safety_score"] == 4 == chem21._chem21_safety_basic(out["chem21_inputs"]["flash_point_c"])
+    for name in ("ait_adjustment_applied", "euh019_adjustment_applied", "resistivity_adjustment_applied"):
+        assert out["chem21_adjustments"][name] is False
     assert out["chem21_ghs_source"] == "pubchem_safety_snapshot"
     assert out["chem21_inputs"]["reach_registration"] == "registered"  # from ECHA CHEM (eu_classification.v2.json)
     assert out["chem21_inputs"]["resistivity_ohm_m"] is None
@@ -221,13 +216,9 @@ def test_snapshot_data_gap_payload_has_every_key():
 
 def test_g_score_and_chem21_are_not_aliases():
     profile = safety.build_safety_profile("toluene", include_pubchem=True)
-    assert "g_score" in (profile.get("gscore") or {}) or profile.get("gscore")
-    g_value = (profile.get("gscore") or {}).get("g_score")
-    chem21 = profile["chem21_safety_score"]
-    assert "chem21_safety_score" in profile
-    assert chem21 != g_value
-    assert profile.get("g_score") is None or profile["g_score"] == g_value
-    assert "chem21_g_score" not in profile
+    assert profile["gscore"]["g_score"] == pytest.approx(5.960945133)
+    assert profile["chem21_safety_score"] == 4
+    assert "g_score" not in profile and "chem21_g_score" not in profile
     assert profile["chem21_recipe"] == "Prat2016_CHEM21_GreenChem_18_288"
 
 
@@ -238,7 +229,7 @@ def test_signal_word_disagreement_still_scores():
     assert out["chem21_signal_word_agreement"] is False
     out = safety.score_chem21_she("1-butanol")
     assert out["chem21_signal_word_agreement"] is True
-    assert out["chem21_safety_score"] is None or 1 <= out["chem21_safety_score"] <= 10
+    assert out["chem21_safety_score"] == 3
 
 
 def test_r1_gap_cids_use_repaired_ladder():
@@ -489,7 +480,6 @@ _SEVEN = [
 
 
 def test_v2_schema_statements_never_truncated():
-    from dissolve import thermodynamics as thermo
     for key in thermo._solvent_admission_rows():
         out = safety.score_chem21_she(key)
         assert out["chem21_inputs"]["statements_truncated"] is False
@@ -511,9 +501,6 @@ def test_truncation_schema_must_fire_two_sided():
 
 
 def test_ghs_basis_distribution_production():
-    from collections import Counter
-
-    from dissolve import thermodynamics as thermo
     counts = Counter()
     for key in thermo._solvent_admission_rows():
         out = safety.score_chem21_she(key)
@@ -527,7 +514,6 @@ def test_ghs_basis_distribution_production():
 
 
 def test_nonbasis_severe_count_production():
-    from dissolve import thermodynamics as thermo
     n = 0
     for key in thermo._solvent_admission_rows():
         out = safety.score_chem21_she(key)
@@ -729,87 +715,23 @@ def test_decoy_same_size_file_is_digest_mismatch(tmp_path, monkeypatch):
     assert payload.get("digest") != _SNAPSHOT_SHA256
 
 
-def test_snapshot_internal_mismatch_count_for_all_987():
+def test_a_card_shows_what_the_snapshot_stores_for_all_987():
     loaded = safety._load_snapshot()
-    connection = loaded["connection"]
-    typed_rows = connection.execute("SELECT * FROM pubchem_safety").fetchall()
-    columns = loaded["columns"]
-    mismatches = 0
-    for values in typed_rows:
-        record = dict(zip(columns, values))
-        cid = int(record["cid"])
-        served = safety._snapshot_pubchem(cid)
-        typed_map = {
-            "flash_point_c": record.get("flash_point_c"),
-            "autoignition_c": record.get("autoignition_c"),
-            "vapor_pressure_kpa": record.get("vapor_pressure_kpa"),
-            "ghs_signal_word": record.get("ghs_signal_word"),
-            "ghs_pictograms": safety._json_field(record.get("ghs_pictograms")) or [],
-            "ghs_hazard_statements": safety._json_field(
-                record.get("ghs_hazard_statements")
-            ) or [],
-            "occupational_exposure_limits": safety._json_field(
-                record.get("occupational_exposure_limits")
-            ) or [],
-            "ld50_values": safety._json_field(record.get("ld50_values")) or [],
-            "lc50_values": safety._json_field(record.get("lc50_values")) or [],
-            "biodegradation": safety._json_field(record.get("biodegradation")) or [],
-        }
-        if isinstance(typed_map["biodegradation"], str):
-            typed_map["biodegradation"] = [typed_map["biodegradation"]]
-        pairs = (
-            ("flash_point_c", served.get("flash_point_c"), typed_map["flash_point_c"]),
-            ("autoignition_c", served.get("autoignition_c"), typed_map["autoignition_c"]),
-            (
-                "vapor_pressure_kpa",
-                served.get("vapor_pressure_kpa"),
-                typed_map["vapor_pressure_kpa"],
-            ),
-            (
-                "ghs_signal_word",
-                (served.get("ghs") or {}).get("signal_word"),
-                typed_map["ghs_signal_word"],
-            ),
-            (
-                "ghs_pictograms",
-                (served.get("ghs") or {}).get("pictograms") or [],
-                typed_map["ghs_pictograms"] if isinstance(typed_map["ghs_pictograms"], list) else [],
-            ),
-            (
-                "ghs_hazard_statements",
-                (served.get("ghs") or {}).get("hazard_statements") or [],
-                typed_map["ghs_hazard_statements"] if isinstance(typed_map["ghs_hazard_statements"], list) else [],
-            ),
-            (
-                "occupational_exposure_limits",
-                served.get("occupational_exposure_limits") or [],
-                typed_map["occupational_exposure_limits"] if isinstance(typed_map["occupational_exposure_limits"], list) else [],
-            ),
-            (
-                "ld50_values",
-                served.get("ld50_values") or [],
-                typed_map["ld50_values"] if isinstance(typed_map["ld50_values"], list) else [],
-            ),
-            (
-                "lc50_values",
-                served.get("lc50_values") or [],
-                typed_map["lc50_values"] if isinstance(typed_map["lc50_values"], list) else [],
-            ),
-            (
-                "biodegradation",
-                served.get("biodegradation") or [],
-                typed_map["biodegradation"] if isinstance(typed_map["biodegradation"], list) else [],
-            ),
-        )
-        for _name, got, want in pairs:
-            if _empty(got) and _empty(want):
-                continue
-            if _empty(want) and not _empty(got):
-                mismatches += 1
-                continue
-            if not _same(got, want):
-                mismatches += 1
-    assert mismatches == 0
+    rows = [dict(zip(loaded["columns"], values))
+            for values in loaded["connection"].execute("SELECT * FROM pubchem_safety").fetchall()]
+    assert len(rows) == 987
+    lists = ("ghs_pictograms", "ghs_hazard_statements", "occupational_exposure_limits", "ld50_values", "lc50_values",
+             "biodegradation")
+    wrong = []
+    for stored in rows:
+        served = safety._snapshot_pubchem(int(stored["cid"]))
+        ghs = {f"ghs_{name}": value for name, value in (served.get("ghs") or {}).items()}
+        for name in ("flash_point_c", "autoignition_c", "vapor_pressure_kpa", "ghs_signal_word", *lists):
+            shown = (ghs if name.startswith("ghs_") else served).get(name)
+            held = safety._json_field(stored[name]) if name in lists else stored[name]
+            if not (_empty(shown) and _empty(held)) and (_empty(held) or not _same(shown, held)):
+                wrong.append((stored["cid"], name, shown, held))
+    assert wrong == []
 
 
 def _empty(value) -> bool:
@@ -1539,13 +1461,13 @@ def test_the_green_screen_serves_one_polymer():
     now ranks the greener solvents that dissolve it; there is nothing to keep undissolved, so no selectivity."""
     one = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH"], target_polymer="EVOH", limit=5))["data"]
     assert one["success"] is True and one["other_polymers"] == []
-    rows = one.get("candidates") or one.get("ranked_candidates") or one.get("rows")
+    rows = one["ranked_candidates"]
     assert rows and all(row["selectivity_pct"] is None and row["target_solubility_pct"] >= 5.0 for row in rows)
     assert [row["g_score"] for row in rows] == sorted((row["g_score"] for row in rows), reverse=True)
     assert "higher solubility of the polymer" in one["ranking_basis"]
     assert not any("selectivity references" in warning for warning in one["warnings"])
     two = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=["EVOH", "LDPE"], target_polymer="EVOH", limit=3))["data"]
-    rows = two.get("candidates") or two.get("ranked_candidates") or two.get("rows")
+    rows = two["ranked_candidates"]
     assert rows and all(row["selectivity_pct"] >= 5.0 for row in rows)
     empty = json.loads(green_screens.screen_green_solvent_candidates(feed_polymers=[], target_polymer="EVOH"))["data"]
     assert empty["error_code"] == "invalid_feed"
@@ -1584,9 +1506,6 @@ def test_six_grid_solvents_get_their_published_g_scores_on_the_screen_and_the_ca
 
 def test_the_screen_and_the_card_score_the_same_grid_solvents():
     """The card missed H2S and dichloromethyl methyl ether, which the screen finds under their published names."""
-    from collections import Counter
-
-    from dissolve import thermodynamics as thermo
     counts = {"screen": Counter(), "card": Counter()}
     for key in sorted(thermo.get_available_solvents()):
         screen = safety._grid_gscore(key)
@@ -1656,7 +1575,9 @@ def _heading_payload(*pairs):
 
 
 def test_readers_parse_the_strings_that_broke_the_v2_snapshot():
-    read = lambda *pairs: pubchem_readers._source_strings(_heading_payload(*pairs))  # noqa: E731
+    def read(*pairs):
+        return pubchem_readers._source_strings(_heading_payload(*pairs))
+
     # Nitromethane: "95-96 °F" is a range; v2 read -96 °F and stored -71 °C.
     nitromethane = read(("CAMEO", "95-96 °F"), ("HSDB", "95 °F (35 °C) (Closed Cup)"), ("ICSC", "35 °C c.c."))
     assert pubchem_readers._flash_point_reading(nitromethane)["value_c"] == pytest.approx(35.0)
@@ -1715,36 +1636,40 @@ def test_ghs_leaves_out_another_substances_eu_entry_and_derives_the_signal_word(
     assert ghs["skipped_other_substance_entries"] == [{"entry": "607-403-00-6", "name": "reaction mass of:..."}]
 
 
+def _hazard_codes(cid: int) -> set[str]:
+    return {code for text in safety._snapshot_pubchem(cid)["ghs"]["hazard_statements"]
+            for code in pubchem_readers._GHS_CODE.findall(text)}
+
+
 def test_v3_snapshot_serves_the_corrected_values():
     served = {cid: safety._snapshot_pubchem(cid) for cid in (6375, 174, 15413, 3283, 3776, 7843, 241)}
     assert served[6375]["flash_point_c"] == pytest.approx(35.0)      # nitromethane; v2 -71
     assert served[174]["flash_point_c"] == pytest.approx(111.0)      # ethylene glycol; v2 -323
     assert served[15413]["flash_point_c"] == pytest.approx(-28.0)    # MTBE; v2 -80
     assert served[3283]["autoignition_c"] == pytest.approx(160.0)    # diethyl ether; v2 -180
-    codes = lambda cid: {code for text in served[cid]["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in pubchem_readers._GHS_CODE.findall(text)}
-    assert codes(3776) == {"H225", "H319", "H336"}                    # isopropanol's own EU entry only
-    assert not codes(7843) & {"H340", "H350"}                        # butane is not a carcinogen
+    assert _hazard_codes(3776) == {"H225", "H319", "H336"}                    # isopropanol's own EU entry only
+    assert not _hazard_codes(7843) & {"H340", "H350"}                        # butane is not a carcinogen
     niosh = [item for item in served[241]["occupational_exposure_limits"] if item["authority"] == "NIOSH REL"]
     assert (niosh[0]["basis"], niosh[0]["ppm"]) == ("10-hour TWA", 0.1)   # benzene
-    from dissolve import safety_snapshot
     assert safety_snapshot.check(safety._SNAPSHOT_DEFAULT) == []
+
+
+def _chem21_scores(cid: int) -> list:
+    stored = safety._snapshot_chem21(cid)
+    return [stored[key] for key in ("chem21_safety_score", "chem21_health_score", "chem21_environment_score",
+                                    "chem21_default_ranking")]
 
 
 def test_chem21_scores_are_stored_and_follow_the_guide_where_the_data_allow():
     """The build stores every solvent's CHEM21 scores, and answers read them. Non-flammable solvents score Safety 1
     and EU EUH019 peroxide formers get the guide's extra point: dichloromethane and THF now equal the published
     guide. The guide agreement is a floor to raise when REACH registration status arrives."""
-    scores = lambda cid: (lambda c: [c["chem21_safety_score"], c["chem21_health_score"],  # noqa: E731
-                                     c["chem21_environment_score"], c["chem21_default_ranking"]])(
-        safety._snapshot_chem21(cid))
-    assert scores(6344) == [1, 7, 7, "hazardous"]        # dichloromethane: no flash point, no flammability code
-    assert scores(8028) == [6, 7, 5, "problematic"]      # THF: flash -14.5 °C gives 5, +1 for EUH019
-    assert scores(962) == [1, 1, 1, "recommended"]       # water
-    assert scores(174)[0] == 1                           # ethylene glycol, 7 in v2 from its misread flash point
+    assert _chem21_scores(6344) == [1, 7, 7, "hazardous"]        # dichloromethane: no flash point, no flammability code
+    assert _chem21_scores(8028) == [6, 7, 5, "problematic"]      # THF: flash -14.5 °C gives 5, +1 for EUH019
+    assert _chem21_scores(962) == [1, 1, 1, "recommended"]       # water
+    assert _chem21_scores(174)[0] == 1                           # ethylene glycol, 7 in v2 from its misread flash point
     stored = safety.score_chem21_she("thf")
     assert stored["chem21_adjustments"]["peroxide_point"] == "applied (EU EUH019)"
-    from dissolve import safety_snapshot
     agreement = safety_snapshot.guide_agreement(safety._SNAPSHOT_DEFAULT)
     assert agreement["flash_same_band"] >= 59 and agreement["flash_points"] == 62
     # 37 and 57 before the lead registrants' own records were read: their current classifications add hazards the
@@ -1753,7 +1678,9 @@ def test_chem21_scores_are_stored_and_follow_the_guide_where_the_data_allow():
 
 
 def test_peroxide_classes_come_from_the_sourced_lists():
-    risk = lambda name: safety.build_safety_profile(name, include_pubchem=True)["peroxide_risk"]  # noqa: E731
+    def risk(name):
+        return safety.build_safety_profile(name, include_pubchem=True)["peroxide_risk"]
+
     assert risk("2-propanol")["peroxide_former_class"] == "B"          # v2: unknown
     assert risk("tetralin")["peroxide_former_class"] == "B" and "EUH019" in risk("tetralin")["peroxide_notes"]
     assert risk("tetrahydropyran")["peroxide_former_class"] == "D"      # v2 said "not listed", against its source
@@ -1790,13 +1717,10 @@ def test_hazard_statements_read_every_lead_registrant_record_for_the_substance_i
     entry alone, so dichloromethane was served as 'suspected of causing cancer' only and o-xylene without its
     aspiration hazard. Now every record for the substance itself counts, and a record for a special grade is left out
     (toluene's '>= 0.1 % benzene' commercial grade would add carcinogenicity and mutagenicity)."""
-    codes = lambda cid: {code for text in safety._snapshot_pubchem(cid)["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in pubchem_readers._GHS_CODE.findall(text)}
-    assert codes(6344) == {"H315", "H319", "H336", "H351"}                  # dichloromethane
-    assert {"H304", "H319", "H335"} <= codes(7237)                          # o-xylene
-    assert "H318" in codes(7967) and safety._snapshot_pubchem(7967)["ghs"]["signal_word"] == "Danger"  # cyclohexanone
-    assert not {"H340", "H350"} & codes(1140)                               # toluene
-    from dissolve import safety_snapshot
+    assert _hazard_codes(6344) == {"H315", "H319", "H336", "H351"}                  # dichloromethane
+    assert {"H304", "H319", "H335"} <= _hazard_codes(7237)                          # o-xylene
+    assert "H318" in _hazard_codes(7967) and safety._snapshot_pubchem(7967)["ghs"]["signal_word"] == "Danger"  # cyclohexanone
+    assert not {"H340", "H350"} & _hazard_codes(1140)                               # toluene
     rows = {row["cid"]: row for row in json.loads(safety_snapshot.EU_CLASSIFICATION.read_text())["rows"]}
     assert rows[1140]["lead_records_left_out"] == [
         "003 | Toluene (commercial grade) self-classification (>= 0.1% Benzene)"]
@@ -1823,7 +1747,6 @@ def test_a_closed_cup_flash_point_may_lower_the_reading_never_raise_it():
 def test_abbreviations_and_spelled_out_names_find_their_solvent():
     """"Is NMP safe to use?" got "DISSOLVE has no safety values for NMP": the record is filed as
     "N-Methyl-2-Pyrrolidone (NMP)" and neither "NMP" nor "N-methyl-2-pyrrolidone" reached it."""
-    from dissolve import thermodynamics as thermo
     for name in ("NMP", "N-methyl-2-pyrrolidone"):
         assert thermo.resolve_solvent(name) == "n-methyl-2-pyrrolidinone"
         assert safety._local_properties(name)["cas_number"] == "872-50-4"
@@ -1838,20 +1761,16 @@ def test_hazard_statements_follow_each_solvents_own_eu_classification():
     compound: formic acid carried "fatal if swallowed/inhaled" from a thallium formate notification, water "irritant"
     from a polymer entry, and propylene glycol "Danger" from Japan's list against the EU's "not classified". The
     snapshot now serves each solvent's own EU classification, with REACH status for CHEM21."""
-    codes = lambda cid: {code for text in safety._snapshot_pubchem(cid)["ghs"]["hazard_statements"]  # noqa: E731
-                         for code in pubchem_readers._GHS_CODE.findall(text)}
-    assert codes(284) == {"H226", "H290", "H302", "H314", "H318", "H331"}   # formic acid: its harmonised entry
-    assert codes(962) == set() and safety._snapshot_pubchem(962)["ghs"]["signal_word"] is None   # water
-    assert codes(1030) == set()                                              # propylene glycol: not classified
+    assert _hazard_codes(284) == {"H226", "H290", "H302", "H314", "H318", "H331"}   # formic acid: its harmonised entry
+    assert _hazard_codes(962) == set() and safety._snapshot_pubchem(962)["ghs"]["signal_word"] is None   # water
+    assert _hazard_codes(1030) == set()                                              # propylene glycol: not classified
     # butane: its "containing >= 0.1 % butadiene" entry is not it; H280 is its registrant's record for the pure grade
-    assert codes(7843) == {"H220", "H280"}
+    assert _hazard_codes(7843) == {"H220", "H280"}
     ethanol = safety._snapshot_pubchem(702)
     assert ethanol["eu_code_sources"] == {"H225": "EU harmonised (CLP Annex VI)", "H319": "lead REACH registrant"}
-    stored = safety._snapshot_chem21(702)
     # Registered and without an environmental statement, ethanol gets its boiling-point band (3), not the untested 5:
     # 4/3/3 recommended, the published CHEM21 guide's scores.
-    assert [stored[key] for key in ("chem21_safety_score", "chem21_health_score", "chem21_environment_score",
-                                    "chem21_default_ranking")] == [4, 3, 3, "recommended"]
+    assert _chem21_scores(702) == [4, 3, 3, "recommended"]
 
 
 def test_ranked_routes_carry_each_step_temperature_and_the_capped_flag():

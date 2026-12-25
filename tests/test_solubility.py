@@ -14,7 +14,7 @@ from guards import forbid_live_tea as _forbid_live
 from rich.console import Console
 
 from dissolve import agent, analysis, tea
-from dissolve import getter_cycle, green_screens, polymer_screens, precipitation_order, thermodynamics as thermo
+from dissolve import getter_cycle, green_screens, polymer_screens, precipitation_order, separation, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -75,7 +75,6 @@ def test_missing_polymer_is_named_not_a_cache_dump(monkeypatch):
     for payload in (omitted, blank, empty_list, whitespace, wrapped):
         assert payload.get("success") is False
         assert payload.get("error_code") == "missing_target_polymer"
-        assert payload.get("error_code") != "invalid_admitted_record_query"
         assert "comparison_rows" not in payload
         assert payload.get("record_count") is None
     unknown = _data(tea.lookup_admitted_process_records(
@@ -83,7 +82,6 @@ def test_missing_polymer_is_named_not_a_cache_dump(monkeypatch):
     ))
     assert unknown.get("success") is False
     assert unknown.get("error_code") == "invalid_admitted_record_query"
-    assert unknown.get("error_code") != "missing_target_polymer"
     wrapped_unknown = _data(tea.evaluate_process(
         mode="lookup",
         lookup_filter={"target_polymer": "not-a-stored-polymer"},
@@ -375,8 +373,6 @@ def test_omit_solvents_common_shrinks_axis_not_fitted_count():
     assert payload["success"] is True
     assert payload["selection"]["solvent_count"] == 69
     assert payload["solvent_scope_n"] == 69
-    provenance = payload.get("solvent_catalog_provenance") or {}
-    # query payload may not include provenance; fitted stays 990 on the API
     assert thermo.get_solvent_catalog_provenance()["fitted_solvent_count"] == 990
 
 
@@ -404,11 +400,8 @@ def test_session_default_and_clear(tmp_path, monkeypatch):
     app, _buf = _app(monkeypatch, store_root=tmp_path, session_id="solvents-session")
     assert SOLVENTS.parse([]) is None
     assert SOLVENTS.parse(["common"]) == {"scope": "common"}
-    try:
+    with pytest.raises(ValueError):
         SOLVENTS.parse(["nope"])
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
     assert app.handle_command("/solvents all") is False
     assert app.session["solvent_scope"] == {"scope": "all"}
     assert app.handle_command("/solvents common") is False
@@ -563,10 +556,7 @@ def _result(raw: str) -> dict:
 
 
 def test_a2_function_still_imports_and_computes_hdpe():
-    from dissolve.analysis import estimate_thermal_properties
-
-    assert callable(estimate_thermal_properties)
-    tm_c = _result(estimate_thermal_properties(_HDPE_PSMILES))["tm_c"]
+    tm_c = _result(analysis.estimate_thermal_properties(_HDPE_PSMILES))["tm_c"]
     assert abs(tm_c - 131) < 2
 
 
@@ -621,7 +611,6 @@ def test_pet_group_matched_psmiles_pins_373_c_not_the_344_c_ester_form():
 def test_a_shortlist_says_how_many_solvents_qualified():
     """Validation 2026-09-25: the PS-but-not-PP screen returned its default shortlist of three and the answer
     called them "the 3 screened solvents"; seven qualified. The screen now reports the total per target."""
-    from dissolve import polymer_screens, thermodynamics as thermo
     with bind_tool_session(new_session()):
         with thermo.bind_query_solvent_scope("common"):
             data = _data(polymer_screens.screen_polymer_separation(
@@ -684,8 +673,9 @@ def test_a_short_glass_transition_query_matches_whole_words_only():
     """"PE" returned the polyethylene row and also PEO, poly(pentadecalactone) and perfluoroalkoxy resin, whose names
     merely contain the letters (review finding A08-R1, live-checked). A partial match must be a whole word of at least
     three characters; "HDPE" still finds the row named "High-density polyethylene (HDPE)"."""
-    names = lambda query: [(m["names"][0], m["match_type"]) for m in  # noqa: E731
-                           parse_tool_result(analysis.lookup_glass_transition(query))["data"]["matches"]]
+    def names(query):
+        return [(match["names"][0], match["match_type"]) for match in _data(analysis.lookup_glass_transition(query))["matches"]]
+
     assert names("PE") == [("PE", "exact_name_or_tag")]
     assert ("High-density polyethylene (HDPE)", "name_contains_word") in names("HDPE")
     assert all("PEO" != name for name, _ in names("PE"))
@@ -695,7 +685,6 @@ def test_a_precipitation_crossing_is_a_grid_node_with_its_bracket():
     """LDPE in toluene passes 1 wt% between the 60 and 65 °C nodes. The tool published 61.16 °C, an interpolation the
     grid cannot back, and the solubility states at that temperature then came back empty (review finding A04-R1).
     The crossing is now the first node below the threshold on cooling, with its bracket."""
-    from dissolve import precipitation_order
     crossing = precipitation_order._threshold_crossing("LDPE", "toluene", 60.0, 100.0, 1.0)
     assert crossing == {"temperature_c": 60.0, "bracket_c": [60.0, 65.0], "status": "crossing_within_screen",
                         "method": thermo.GRID_EXACT}
@@ -706,9 +695,9 @@ def test_a_screen_and_a_plan_say_which_temperature_each_row_stands_at():
     """With no temperature in the question each solvent sits at its own best grid point on 25-160 °C: 'which solvent
     separates PS from PVC?' came back as 145-160 °C conditions, and nothing told the answer to say so (review
     findings A03-R1, A04-R2)."""
-    from dissolve import separation
-    basis = lambda **kw: parse_tool_result(polymer_screens.screen_polymer_separation(  # noqa: E731
-        feed_polymers=["PS", "PVC"], **kw))["data"]["temperature_basis"]
+    def basis(**temperatures):
+        return _data(polymer_screens.screen_polymer_separation(feed_polymers=["PS", "PVC"], **temperatures))["temperature_basis"]
+
     assert basis() == "not stated: each solvent at its own best grid temperature between 25 and 160 °C"
     assert basis(temperature_min_c=25.0, temperature_max_c=25.0) == "stated: 25 °C"
     assert basis(temperature_min_c=60.0, temperature_max_c=120.0).startswith("range: ")

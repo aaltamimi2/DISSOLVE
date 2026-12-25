@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from pathlib import Path
 
 import pytest
@@ -153,7 +152,6 @@ def test_strap_at_a_stage_reports_absent_evidence_as_not_checkable():
     assert (unknown_solvent["verdict"], unknown_solvent["reason"]) == ("not_checkable", "no_contaminant_data_for_solvent")
     cold = contaminant_workbook.strap_at_stage("LDPE", "toluene", ["EVOH"], [DEHP], 25.0)
     assert cold["verdict"] in {"fail", "not_checkable"} and cold["dissolution_c"] == 25.0
-    assert not math.isnan(float(cold["dissolution_c"]))
 
 
 @pytest.mark.parametrize("route", ["auto", "strap", "wash"])

@@ -1,8 +1,10 @@
 """Contaminants tests."""
 from __future__ import annotations
 
+import csv
 import errno
 import fcntl
+import gzip
 import hashlib
 import inspect
 import io
@@ -177,11 +179,9 @@ def test_every_row_has_a_three_token_resolution_basis():
         "alias", "contaminant_key", "canonical_name", "family",
         "cas_number", "resolution_basis", "pubchem_cid",
     }
-    assert "cas_status" not in columns
     keys_by_basis: dict[str, set[str]] = defaultdict(set)
     for alias, key, _name, family, cas, basis, cid in _rows():
         assert basis in _BASIS
-        assert basis
         keys_by_basis[basis].add(key)
         if basis == "cas_verified":
             assert family == "Phthalates"
@@ -204,7 +204,7 @@ def test_every_row_has_a_three_token_resolution_basis():
 def test_cas_discipline_on_rows_that_have_one():
     folded: dict[str, set[tuple[str, str | None]]] = defaultdict(set)
     cas_keys: dict[str, set[str]] = defaultdict(set)
-    for alias, key, name, _family, cas, basis, cid in _rows():
+    for alias, key, _name, _family, cas, basis, cid in _rows():
         folded[_key(alias)].add((key, cas))
         if cas:
             cas_keys[cas].add(key)
@@ -214,7 +214,6 @@ def test_cas_discipline_on_rows_that_have_one():
         else:
             assert basis == "catalog_declared"
             assert cid is None
-        assert _key(name) or name
     assert all(len(group) == 1 for group in folded.values())
     assert all(len(group) == 1 for group in cas_keys.values())
 
@@ -358,11 +357,8 @@ def test_only_logp_parses_every_other_token_gets_the_note():
     and stores nothing; logp still parses its own arguments."""
     for tokens in ([], ["off"], ["leaching"], ["strap"], ["swing"], ["compare"], ["bind"], ["banana"]):
         assert _parse_contaminant_slash(tokens) is None
-    try:
+    with pytest.raises(ValueError, match="--smiles.*--file"):
         _parse_contaminant_slash(["logp"])
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "--smiles" in str(error) and "--file" in str(error)
 
 
 def test_old_setting_commands_print_the_note_and_store_nothing(tmp_path, monkeypatch):
@@ -441,9 +437,7 @@ def test_logp_solvents_report_routes_and_refuse_a_cousin_substitute(tmp_path, mo
     assert "solvent=xylene" in text
     assert "water" in text
     assert "24a" in text
-    for line in text.splitlines():
-        if "xylene" in line and "delta_logd=" in line:
-            raise AssertionError(line)
+    assert [line for line in text.splitlines() if "xylene" in line and "delta_logd=" in line] == []
 
 
 def test_logp_absolute_is_refused_and_does_not_persist(tmp_path, monkeypatch):
@@ -486,9 +480,7 @@ def test_logp_prints_delta_against_named_water_when_gamma_is_mocked(
     unwrapped = " ".join(text.split())
     for solvent, parameterisation in (("dichloromethane", "24a"), ("toluene", "2002")):
         assert re.search(row.format(solvent, parameterisation), unwrapped)
-    for line in text.splitlines():
-        if "xylene" in line and "delta_logd=" in line:
-            raise AssertionError(line)
+    assert [line for line in text.splitlines() if "xylene" in line and "delta_logd=" in line] == []
 
 
 def test_logp_unknown_smiles_is_no_validation_basis(tmp_path, monkeypatch, held_surfaces, held_files_only):
@@ -537,11 +529,8 @@ def test_logp_file_is_not_a_persistent_mode_and_continues_after_a_refusal(
 
 
 def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
-    try:
+    with pytest.raises(ValueError, match="logp"):
         _parse_contaminant_slash(["logp", "--smiles", "CC", "--file", "x.smi"])
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "logp" in str(error)
     app, buf = _app(tmp_path, monkeypatch)
     missing = tmp_path / "missing.smi"
     assert app.handle_command(f"/contaminant logp --file {missing} --solvents toluene") is False
@@ -549,16 +538,9 @@ def test_logp_file_xor_smiles_and_missing_file_are_named(tmp_path, monkeypatch):
 
 
 def test_logp_job_xor_and_status_query(tmp_path, monkeypatch, held_files_only):
-    try:
-        _parse_contaminant_slash(["logp", "--smiles", "CC", "--job", "abc"])
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "--smiles" in str(error) or "logp" in str(error)
-    try:
-        _parse_contaminant_slash(["logp", "--smiles", "CC", "--solvent-dft", "1-octanol"])
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "logp" in str(error)
+    for second in (["--job", "abc"], ["--solvent-dft", "1-octanol"]):
+        with pytest.raises(ValueError, match="logp"):
+            _parse_contaminant_slash(["logp", "--smiles", "CC", *second])
     parsed = _parse_contaminant_slash(["logp", "--job", "missing-handle"])
     assert parsed["job"] == "missing-handle"
     assert parsed["smiles"] is None
@@ -664,13 +646,8 @@ def test_logp_literature_is_a_sanity_check_never_a_gate(tmp_path, monkeypatch, h
     )
     assert parsed["smiles"] == "CCO"
     assert parsed["literature_logp"] == -0.31
-    try:
-        _parse_contaminant_slash(
-            ["logp", "--solvent-dft", "octanol", "--literature-logp", "1.2"],
-        )
-        raise AssertionError("expected ValueError")
-    except ValueError as error:
-        assert "usage: /contaminant logp" in str(error)
+    with pytest.raises(ValueError, match="usage: /contaminant logp"):
+        _parse_contaminant_slash(["logp", "--solvent-dft", "octanol", "--literature-logp", "1.2"])
 
     monkeypatch.setattr(
         cl, "submit_solute_dft_job",
@@ -853,13 +830,9 @@ def test_pfoa_cyclohexanol_pet_still_refuses_and_names_leaching():
     assert "steps" not in payload
 
 
-def test_constructed_empty_leaching_basis_still_has_both_fields():
-    original = contaminant_workbook._logd
-    contaminant_workbook._logd = lambda *_args, **_kwargs: None
-    try:
-        payload = _pfoa_unspecified_strap()
-    finally:
-        contaminant_workbook._logd = original
+def test_constructed_empty_leaching_basis_still_has_both_fields(monkeypatch):
+    monkeypatch.setattr(contaminant_workbook, "_logd", lambda *_args, **_kwargs: None)
+    payload = _pfoa_unspecified_strap()
     assert payload["success"] is False
     assert payload["error_code"] == "unspecified_not_a_strap_basis"
     assert payload["leaching_basis_available"] is False
@@ -1065,7 +1038,6 @@ def test_bfr_class_uses_family_code_not_junk_code():
     assert bfr["unsupported_families"] == ["BFR"]
     assert bfr["supported_families"] == ["PFAS", "Phthalates"]
     assert junk["error_code"] == "unsupported_contaminants"
-    assert junk["error_code"] != bfr["error_code"]
 
 
 def test_brominated_flame_retardants_alias_is_the_family_code():
@@ -1540,7 +1512,6 @@ def test_ingest_smiles_binds_inchikey_and_does_not_run_dft(held_files_only):
     decoy = cl.ingest_smiles(decoy_smiles)
     assert decoy["success"] is True
     assert decoy["inchikey"] == decoy_key
-    assert decoy["inchikey"] != dep["inchikey"]
     refused = cl.ingest_smiles("not_a_smiles")
     assert refused["success"] is False
     assert refused["error_code"] == "invalid_smiles"
@@ -1559,7 +1530,6 @@ def test_table_solvent_set_is_thirty_three_and_orca_route_is_five():
     coverage = cl.solvent_route_coverage(solvents_dir=Path("/tmp/dissolve-missing-cosmobase"))
     assert coverage["n_table"] == 33
     assert coverage["n_orca"] == 5
-    assert coverage["n_orca"] != 9
     assert coverage["dft_ran"] is False
     assert coverage["orca_parameterisation"] == "24a"
     assert coverage["cosmobase_parameterisation"] == "2002"
@@ -1614,7 +1584,6 @@ def test_real_cosmobase_covers_thirty_two_table_solvents_and_not_xylene():
     assert dcm["orca"]["available"] is True
     assert dcm["cosmobase"]["available"] is True
     assert dcm["cosmobase"]["parameterisation"] == "2002"
-    assert dcm["cosmobase"]["parameterisation"] != "24a"
 
 
 def test_no_dft_override_knobs_on_the_parameterised_level():
@@ -1751,14 +1720,12 @@ def test_single_solvent_vs_default_water_is_not_an_absolute(held_surfaces):
     payload = cl.compute_delta_logd(cl.DEP_SMILES, ["toluene"], ln_gamma=lambda *a, **k: 1.0)
     assert payload["success"] is True
     assert payload["reference"] == "water"
-    assert payload["error_code"] != "absolute_logp_refused"
     row = payload["results"][0]
     assert row["success"] is True
     assert row["solvent_key"] == "toluene"
     assert row["reference"] == "water"
     assert row["route"] == cl.COSMOBASE_ROUTE
     assert row["parameterisation"] == "2002"
-    assert row["parameterisation"] != "24a"
     assert row["engine"] == "turbomole"
     assert row["dft_ran"] is False
     assert "delta_logd" in row
@@ -1824,8 +1791,6 @@ def test_dep_matching_anchors_is_validated_and_visually_distinct(held_surfaces):
     payload = cl.compute_delta_logd(cl.DEP_SMILES, ["dichloromethane"], ln_gamma=ln_gamma)
     assert payload["validation_status"] == cl.VALIDATION_VALIDATED
     assert payload["validated_ok"] is True
-    assert payload["validation_status"] != cl.VALIDATION_COMPUTED_UNVALIDATED
-    assert payload["validation_status"] != cl.VALIDATION_NO_BASIS
 
 
 def test_one_octanol_is_labelled_2002_and_does_not_start_dft(held_surfaces, held_files_only):
@@ -1873,7 +1838,6 @@ def test_batch_one_failure_does_not_abort_and_names_the_skip(tmp_path, held_file
     toluene = next(r for r in by_line[1]["results"] if r.get("solvent_key") == "toluene")
     assert toluene["success"] is True
     assert toluene["parameterisation"] == "2002"
-    assert toluene["parameterisation"] != "24a"
     xylene = next(r for r in by_line[1]["results"] if r.get("query") == "xylene")
     assert xylene["error_code"] == "solvent_not_available"
     assert by_line[4]["success"] is True
@@ -2155,7 +2119,6 @@ def test_p4b_main_env_matches_direct_venv_dep_counterfactual():
     for row in (dcm, hexane):
         assert row["route"] == cl.ORCA_ROUTE
         assert row["parameterisation"] == "24a"
-        assert row["parameterisation"] != "2002"
         assert row["validation_status"] == cl.VALIDATION_VALIDATED
         assert row["dft_ran"] is False
         assert row["n_conformers"] == 1
@@ -2228,7 +2191,6 @@ def test_p4c_new_smiles_job_does_not_block_and_reaches_done_with_held_orca(held_
     assert row["success"] is True
     assert row["route"] == cl.ORCA_ROUTE
     assert row["parameterisation"] == "24a"
-    assert row["parameterisation"] != "2002"
     assert row["delta_logd"] is not None
     reused = cl.submit_solute_dft_job(
         "CCO",
@@ -2431,10 +2393,7 @@ def test_p4c_fifth_orca_slot_blocks_on_flock(tmp_path, monkeypatch):
         held.append(cm)
         cm.__enter__()
     try:
-        try:
-            with cl.acquire_dft_slot(blocking=False, slots_dir=slots):
-                raise AssertionError("fifth slot must not start")
-        except BlockingIOError:
+        with pytest.raises(BlockingIOError), cl.acquire_dft_slot(blocking=False, slots_dir=slots):
             pass
         blocked = []
 
@@ -2487,7 +2446,6 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(held_surfaces):
     assert record["error_code"] is None
     assert record["route"] == cl.ORCA_ROUTE
     assert record["parameterisation"] == "24a"
-    assert record["parameterisation"] != "2002"
     surface = held_surfaces / "octanol_cosmo.solute.orcacosmo"
     assert surface.is_file()
     stamped = surface.read_text()
@@ -2504,7 +2462,6 @@ def test_p4d_wave0_octanol_job_does_not_block_and_stamps_24a(held_surfaces):
     assert row["success"] is True
     assert row["route"] == cl.ORCA_ROUTE
     assert row["parameterisation"] == "24a"
-    assert row["parameterisation"] != "2002"
 
 
 def test_a_computed_octanol_surface_is_served_without_cosmobase(tmp_path):
@@ -2555,7 +2512,6 @@ def test_p4d_wave1_and_xylene_do_not_start_dft(held_surfaces, held_files_only):
     row = still_2002["results"][0]
     assert row["route"] == cl.COSMOBASE_ROUTE
     assert row["parameterisation"] == "2002"
-    assert row["parameterisation"] != "24a"
     coverage = cl.solvent_route_coverage()
     assert coverage["n_orca"] == 5
     water = cl.submit_solvent_dft_job("water", runner=_no_calculation, background=False)
@@ -3197,7 +3153,6 @@ def test_derived_temperature_not_produced_is_mismatch(lookup, tmp_path):
 
 def _plastchem_release(root, *, status="complete", logp=None, name="release", solvents=("dodecane", "toluene")):
     """A five-contaminant release in the campaign's delivery schema: one failed calculation, two solvents, PE and PP."""
-    import csv, gzip, hashlib
     rel = root / name
     rel.mkdir()
     header = ["input_inchikey", "name", "smiles", "cas", "plastchem_id", "molecular_weight_g_mol", "tier",
@@ -3308,7 +3263,6 @@ def test_plastchem_contaminants_are_found_by_common_abbreviation(tmp_path, monke
     asset = tmp_path / "asset.duckdb"
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     rel = _plastchem_release(tmp_path)
-    import gzip
     text = gzip.decompress((rel / "contaminants.csv.gz").read_bytes()).decode().replace(",111-11-1,", ",117-81-7,")
     (rel / "contaminants.csv.gz").write_bytes(gzip.compress(text.encode()))
     _reseal(rel)
@@ -3877,7 +3831,6 @@ def test_family_builder_takes_a_matching_structure_outside_the_plastchem_group(t
 
 def _reseal(rel, rows=None, files=None):
     """Rewrite a test release's contaminant rows ({inchikey: {column: value}}) and extra files, then its manifest."""
-    import csv, gzip, hashlib
     with gzip.open(rel / "contaminants.csv.gz", "rt", newline="") as handle:
         reader = csv.DictReader(handle)
         header, cohort = reader.fieldnames, list(reader)
@@ -3904,7 +3857,6 @@ def test_a_joined_cas_field_answers_to_each_number_and_tbbpa_finds_it(tmp_path, 
     "25639-54-7;79-94-7"), and only the joined string was an alias: 79-94-7 and 66 other single numbers found nothing
     (2026-10-08). Each number answers now, and an abbreviation maps by each number ("TBBPA", 79-94-7). An abbreviation
     whose number two contaminants hold is refused rather than given to either."""
-    import gzip
     asset = tmp_path / "asset.duckdb"
     monkeypatch.setenv("DISSOLVE_PLASTCHEM_ASSET", str(asset))
     rel = _plastchem_release(tmp_path)
@@ -4083,7 +4035,6 @@ def test_screened_rows_and_lookups_carry_each_contaminants_smiles():
     assert tri["computed"] is True and tri["campaign_status"] == "converged" and tri["smiles"]
     empty = _data(contaminants.lookup_plastchem_contaminants([]))
     assert empty["error_code"] == "no_contaminants_named"
-    from dissolve import agent
     assert agent.source_basis_for("lookup_plastchem_contaminants", {}, {}) == "plastchem_identity"
     prompt = " ".join(agent.SYSTEM_PROMPT.split())
     assert "table column headed SMILES, each in backticks" in prompt and "lookup_plastchem_contaminants" in prompt
@@ -4110,7 +4061,6 @@ def test_a_contaminant_in_one_solvent_needs_no_polymer():
     assert all("in_solvent" in row for row in found["rows"])
     plain = _data(contaminants.lookup_plastchem_contaminants("erucamide"))
     assert "in_solvent" not in plain["rows"][0] and "solvent" not in plain  # identity alone without a solvent
-    from dissolve import agent
     assert "needs no polymer" in " ".join(agent.SYSTEM_PROMPT.split())
     assert agent.source_basis_for("lookup_plastchem_contaminants", {}, {"solvent": "o-xylene"}) == "opencosmo_24a"
 
@@ -4118,10 +4068,8 @@ def test_a_contaminant_in_one_solvent_needs_no_polymer():
 def test_a_hot_wash_runs_at_a_grid_node_10_c_below_the_boiling_point():
     """Ethanol boils at 78.2 °C. A wash first failed at the 1 °C cap (not a grid node: review finding A06-R1), then ran at
     75 °C, 3 °C from boiling. It now runs at the hottest stored node at least 10 °C below boiling (owner D1)."""
-    from dissolve import contaminant_workbook as screens
-    from dissolve.contracts import parse_tool_result as parse
-    data = parse(screens.screen_contaminant_leaching(
-        target_polymer="LDPE", contaminants=["PFOA"], solvents=["ethanol"]))["data"]
+    data = _data(contaminant_workbook.screen_contaminant_leaching(
+        target_polymer="LDPE", contaminants=["PFOA"], solvents=["ethanol"]))
     row = next(row for row in data["candidate_solvents"] if row["solvent"] == "ethanol")
     assert (row["operating_temperature_c"], row["boiling_margin_c"]) == (65.0, 13.2)
     assert "10 °C below the boiling point" in row["operating_temperature_basis"]
