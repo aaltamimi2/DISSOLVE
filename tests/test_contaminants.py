@@ -23,7 +23,9 @@ from guards import block_conformers, block_processes
 from rich.console import Console
 from standin_tea import patch_everywhere
 
-from dissolve import agent, contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking
+from dissolve import (
+    agent, contaminant_removal, contaminants, plastchem_release, separation, tea, tea_ranking, thermodynamics,
+)
 from dissolve import contaminants as C
 from dissolve import cosmo_logp as cl
 from dissolve.cli import (
@@ -1962,6 +1964,18 @@ def test_table_solvent_set_is_thirty_three_and_orca_route_is_five():
     assert coverage["dft_ran"] is False
     assert coverage["orca_parameterisation"] == "24a"
     assert coverage["cosmobase_parameterisation"] == "2002"
+
+
+def test_the_solvent_names_kept_in_cosmo_logp_agree_with_the_packages_own():
+    """cosmo_logp loads without the package, so it carries its own copy of the solvent names."""
+    for table in ("logd", "miscibility"):
+        assert cl.TABLE_SOLVENT_KEYS == {key for (key,) in contaminants._connection().execute(
+            f"SELECT DISTINCT solvent_key FROM {table}").fetchall()}
+    file_stems = {stem: key for key, stem in cl.SOLVENT_FILE_ALIASES.items()}
+    for name, key in {**cl.SOLVENT_IDENTITY_ALIASES, **file_stems}.items():
+        solvent = thermodynamics.resolve_solvent(key)
+        assert solvent is not None, key
+        assert thermodynamics.resolve_solvent(name) in (None, solvent), name  # None: a name it does not know
 
 
 def test_xylene_does_not_silently_become_o_xylene(tmp_path):
