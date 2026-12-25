@@ -29,12 +29,10 @@ from dissolve import (
 )
 from dissolve import contaminant_workbook as C
 from dissolve import cosmo_logp as cl
-from dissolve.cli import (
-    CliApp,
-    _parse_contaminant_slash,
-)
+from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
 from dissolve.cosmo_logp import Atom
+from dissolve.logp_command import _parse_contaminant_slash
 from dissolve.session import bind_tool_session, new_session
 
 

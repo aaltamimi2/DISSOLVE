@@ -17,9 +17,10 @@ from tool_roster import EXPECTED_REGISTRY_NAMES
 from dissolve import agent, analysis, tea, tea_ranking
 from dissolve import thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
-from dissolve.cli import SOLVENTS, CliApp
+from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session
+from dissolve.session_settings import SOLVENTS, _solvents_picker_options
 from dissolve.thermodynamics import solubility_query
 
 
@@ -630,8 +631,6 @@ def test_bare_solvents_picker_sets_common(tmp_path, monkeypatch):
     import io
 
     from rich.console import Console
-
-    from dissolve.cli import _solvents_picker_options
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     options, selected = _solvents_picker_options("all")

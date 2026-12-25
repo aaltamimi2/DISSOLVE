@@ -22,7 +22,7 @@ from rich.console import Console
 from standin_tea import patch_everywhere
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
-from dissolve import agent, cli, contaminant_workbook, contaminants, research, tea
+from dissolve import agent, cli, contaminant_workbook, contaminants, research, session_store, tea
 from dissolve import session as sess
 from dissolve.agent import (
     LITERATURE_AGENT_TOOLS,
@@ -43,15 +43,10 @@ from dissolve.agent import (
     tool_schema_for,
     tool_schemas,
 )
-from dissolve.cli import (
-    LITERATURE,
-    CliApp,
-    _parse_breadth_slash,
-    doctor_report,
-    main,
-    resolve_model,
-)
+from dissolve.cli import CliApp, main
 from dissolve.contracts import parse_tool_result
+from dissolve.doctor import doctor_report
+from dissolve.models import resolve_model
 from dissolve.session import (
     CompactionBudgetError,
     append_reported,
@@ -67,6 +62,13 @@ from dissolve.session import (
     open_turn_record,
     primary_row_key,
     store_handle,
+)
+from dissolve.session_settings import (
+    _PICKER_BREADTH_PRESETS,
+    LITERATURE,
+    _breadth_picker_options,
+    _parse_breadth_slash,
+    _parse_picker_custom_breadth,
 )
 from dissolve.thermodynamics import get_available_solvents
 
@@ -3256,7 +3258,7 @@ def test_usage_is_display_only_except_the_cost_line(tmp_path, monkeypatch):
             return datetime(2026, 8, 18, 6, 0, 0, tzinfo=tz or timezone.utc)
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr(cli, "datetime", FrozenDateTime)
+    monkeypatch.setattr(session_store, "datetime", FrozenDateTime)
     monkeypatch.setattr(cli.time, "monotonic", lambda: 1000.0)
 
     injected = [
@@ -6227,8 +6229,6 @@ def test_bare_breadth_picker_presets_and_all(tmp_path, monkeypatch):
 
     from rich.console import Console
 
-    from dissolve.cli import _PICKER_BREADTH_PRESETS, _breadth_picker_options
-
     options, selected = _breadth_picker_options(None)
     assert selected == 0
     values = [value for value, _label in options]
@@ -6258,8 +6258,6 @@ def test_bare_breadth_picker_custom_bound(tmp_path, monkeypatch):
     import io
 
     from rich.console import Console
-
-    from dissolve.cli import _parse_breadth_slash, _parse_picker_custom_breadth
 
     assert _parse_picker_custom_breadth("20")["breadth"] == 20
     try:

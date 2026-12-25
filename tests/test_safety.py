@@ -24,14 +24,14 @@ from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, safety, separation, tea
 from dissolve.agent import PUBCHEM, source_basis_for, tool_schemas
-from dissolve.cli import (
+from dissolve.cli import CliApp
+from dissolve.contracts import parse_tool_result
+from dissolve.doctor import (
     PUBLISHED_HAZARD_METHODS_COPY,
-    CliApp,
     doctor_report,
     format_published_hazard_methods_copy,
     published_hazard_methods_doctor_check,
 )
-from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session, store_handle
 
 
@@ -1640,7 +1640,8 @@ def _package_files_run_by(monkeypatch, call) -> set[str]:
 def test_safety_helper_is_format_only(tmp_path, monkeypatch):
     """/safety prints frozen numbers: it runs nothing of the package but the command line's own code."""
     app, buf = _app(tmp_path, monkeypatch)
-    assert _package_files_run_by(monkeypatch, lambda: app.handle_command("/safety")) == {"cli.py"}
+    assert _package_files_run_by(monkeypatch, lambda: app.handle_command("/safety")) == {
+        "cli.py", "doctor.py"}
     assert _plain(buf) == _FENCE
     assert _package_files_run_by(monkeypatch, lambda: safety.score_chem21_she("water", inputs=_inputs())) == {
         "safety.py"}
@@ -1692,7 +1693,7 @@ def test_doctor_check_helper_is_format_only(monkeypatch):
     rows = []
     files = _package_files_run_by(monkeypatch, lambda: rows.append(
         published_hazard_methods_doctor_check(asset_sha256=asset, census_json_path=_CENSUS_JSON)))
-    assert files == {"cli.py"}
+    assert files == {"doctor.py"}
     assert rows[0]["status"] == "pass" and rows[0]["detail"] == _DOCTOR_DETAIL
 
 
