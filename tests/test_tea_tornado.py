@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from dissolve import agent, tea_tornado as tt, tea_tornado_plot as plot, waste_pathway_data as dl
+from dissolve import agent, figure_support, tea_tornado as tt, tea_tornado_plot as plot, waste_pathway_data as dl
+import figure_python as figures
 import standin_tea
+from standin_tea import patch_everywhere
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
+figure_python = figures.figure_python
 
 
 def _toy_row(cfg, engine_mode="live"):
@@ -203,14 +205,7 @@ def test_an_unwritable_results_folder_never_fails_the_analysis(toy, monkeypatch,
     assert out["success"] is True and out["figure_data_file"] is None and out["figure_file"] is None
 
 
-def _matplotlib_python():
-    from dissolve import figure_support
-    return figure_support._python_with_matplotlib.__wrapped__()
-
-
-def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(toy):
-    if _matplotlib_python() is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(toy, figure_python):
     out = _call(parameters=["irr", "dissolution_capacity", "operating_days"], draw_plot=True)
     figure = Path(out["figure_file"])
     assert figure.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and figure.stat().st_size > 10_000 and out["figure_opened"] is False
@@ -218,8 +213,7 @@ def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(toy)
 
 
 def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_plot(toy, monkeypatch):
-    from dissolve import figure_support
-    monkeypatch.setattr(figure_support, "_python_with_matplotlib", lambda: None)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
     out = _call(parameters=["irr"], draw_plot=True)
     assert out["success"] is True and out["figure_file"] is None and "matplotlib" in out["figure_note"] and "figure_opened" not in out
 
@@ -280,16 +274,12 @@ def test_a_file_that_is_not_a_saved_tornado_is_refused(tmp_path):
     assert plot.main([str(tmp_path / "missing.json")]) == 1
 
 
-def test_the_tornado_is_drawn_from_the_command_line(tmp_path):
-    exe = next((shutil.which(n) for n in ("python3", "python")
-                if shutil.which(n) and subprocess.run([shutil.which(n), "-c", "import matplotlib"], capture_output=True).returncode == 0), None)
-    if exe is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_the_tornado_is_drawn_from_the_command_line(tmp_path, figure_python):
     saved = tmp_path / "latest_tornado.json"
     saved.write_text(json.dumps(_data()))
     out = tmp_path / "t.png"
     script = Path(__file__).resolve().parents[1] / "scripts" / "plot_tornado.py"
-    done = subprocess.run([exe, str(script), str(saved), "--out", str(out)], capture_output=True, text=True)
+    done = subprocess.run([figure_python, str(script), str(saved), "--out", str(out)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and (tmp_path / "t.md").exists()
 

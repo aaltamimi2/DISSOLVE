@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from dissolve import agent, waste_pathway as tool, waste_pathway_data as dl, waste_pathway_milp as wp
+from dissolve import agent, figure_support, waste_pathway as tool, waste_pathway_data as dl, waste_pathway_milp as wp
 from dissolve.cli import EXPECTED_REGISTRY_NAMES
+import figure_python as figures
 import standin_tea
+from standin_tea import patch_everywhere
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
+figure_python = figures.figure_python
 
 FRACTIONS = {"LDPE": 0.6, "PET": 0.2, "NYLON6": 0.1, "EVOH": 0.1}
 REQUEST = {"feed_mass_fractions": FRACTIONS, "feed_tonnes_per_year": 8000}
@@ -787,18 +790,12 @@ def test_the_system_prompt_tells_the_agent_to_point_to_the_plot_script():
     assert "do not claim a plot" in agent.SYSTEM_PROMPT
 
 
-def _matplotlib_python():
-    return tool._python_with_matplotlib.__wrapped__()
-
-
 def test_no_plot_is_drawn_unless_asked(monkeypatch):
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")["data"]
     assert "figure_file" not in data and data["figure_data_file"]
 
 
-def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(monkeypatch):
-    if _matplotlib_python() is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(monkeypatch, figure_python):
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
     from pathlib import Path
     figure = Path(data["figure_file"])
@@ -808,15 +805,13 @@ def test_draw_plot_writes_the_figure_and_its_table_without_opening_a_window(monk
     assert "Plot:" in _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["display"]
 
 
-def test_draw_plot_also_works_for_a_single_objective_answer(monkeypatch):
-    if _matplotlib_python() is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_draw_plot_also_works_for_a_single_objective_answer(monkeypatch, figure_python):
     data = _call(monkeypatch, _stub_table(), objective="max_profit", draw_plot=True)["data"]
     assert data["success"] is True and data["figure_file"] and data["selected"]
 
 
 def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_plot(monkeypatch):
-    monkeypatch.setattr(tool, "_python_with_matplotlib", lambda: None)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
     assert data["success"] is True and data["figure_file"] is None and "matplotlib" in data["figure_note"]
     assert "figure_opened" not in data
@@ -824,7 +819,7 @@ def test_without_matplotlib_anywhere_the_tool_says_so_and_claims_no_plot(monkeyp
 
 def test_a_drawing_failure_never_fails_the_optimization(monkeypatch):
     import sys
-    monkeypatch.setattr(tool, "_python_with_matplotlib", lambda: sys.executable)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: sys.executable)
     monkeypatch.setattr(tool.plotting, "write", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_plot=True)["data"]
     assert data["success"] is True and data["figure_file"] is None and "boom" in data["figure_note"]
@@ -906,11 +901,12 @@ def test_a_reused_wash_is_counted_as_reused_not_as_simulated(monkeypatch):
     assert sims["live_simulations"] == 1  # the repeat call must not understate the simulations behind the answer
 
 
-def test_draw_summary_writes_the_figure_only_when_asked(monkeypatch):
+def test_no_summary_is_drawn_unless_asked(monkeypatch):
     plain = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit")["data"]
     assert "summary_figure_file" not in plain
-    if _matplotlib_python() is None:
-        pytest.skip("no Python with matplotlib on this machine")
+
+
+def test_draw_summary_writes_only_the_figure_that_was_asked_for(monkeypatch, figure_python):
     from pathlib import Path
     data = _call(monkeypatch, _stub_table(), pareto="emissions_vs_profit", draw_summary=True)["data"]
     figure = Path(data["summary_figure_file"])
@@ -921,7 +917,7 @@ def test_draw_summary_writes_the_figure_only_when_asked(monkeypatch):
 
 
 def test_without_matplotlib_the_summary_says_so_and_claims_no_figure(monkeypatch):
-    monkeypatch.setattr(tool, "_python_with_matplotlib", lambda: None)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: None)
     data = _call(monkeypatch, _stub_table(), draw_summary=True)["data"]
     assert data["success"] is True and data["summary_figure_file"] is None and "matplotlib" in data["summary_figure_note"]
 
@@ -961,7 +957,7 @@ def test_scenario_artifact_paths_are_immutable(monkeypatch, tmp_path):
     assert saved.read_bytes() == before
     assert _saved(tmp_path)["request"] == "objective=min_emissions"
     paths = []
-    monkeypatch.setattr(tool, "_python_with_matplotlib", lambda: tool.sys.executable)
+    patch_everywhere(monkeypatch, figure_support, "_python_with_matplotlib", lambda: tool.sys.executable)
     monkeypatch.setattr(tool.plotting, "write", lambda source, dest: paths.append((source, dest)))
     monkeypatch.setattr(tool, "_open_file", lambda path: False)
     a = tool._render_figure(first["figure_data_file"])

@@ -3,14 +3,16 @@ Pythons have, so that part runs in a subprocess with whichever Python has it and
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "plot_pareto.py"
 from dissolve import waste_pathway_plot as plot
+import figure_python as figures
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "plot_pareto.py"
+figure_python = figures.figure_python
 
 
 def _cand(label, washes, key, profit, emissions, circ):
@@ -63,22 +65,11 @@ def test_with_no_saved_request_the_script_says_so(tmp_path, monkeypatch, capsys)
     assert plot.main([]) == 1 and "ask optimize_waste_pathway" in capsys.readouterr().err
 
 
-def _python_with_matplotlib():
-    for name in ("python3", "python"):
-        exe = shutil.which(name)
-        if exe and subprocess.run([exe, "-c", "import matplotlib"], capture_output=True).returncode == 0:
-            return exe
-    return None
-
-
-def test_the_figure_and_table_are_written(tmp_path):
-    exe = _python_with_matplotlib()
-    if exe is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_the_figure_and_table_are_written(tmp_path, figure_python):
     saved = tmp_path / "latest.json"
     saved.write_text(json.dumps(DATA))
     out = tmp_path / "fronts.png"
-    done = subprocess.run([exe, str(SCRIPT), str(saved), "--out", str(out)], capture_output=True, text=True)
+    done = subprocess.run([figure_python, str(SCRIPT), str(saved), "--out", str(out)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert out.stat().st_size > 10_000 and out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert (tmp_path / "fronts_fronts.md").read_text().startswith("# Pareto fronts: 8,000 t/yr")
@@ -145,13 +136,10 @@ def test_a_request_saved_before_work_summaries_existed_is_refused_with_a_reason(
     assert "no work summary" in str(stop.value)
 
 
-def test_the_summary_figure_is_drawn_from_the_command_line(tmp_path):
-    exe = _python_with_matplotlib()
-    if exe is None:
-        pytest.skip("no Python with matplotlib on this machine")
+def test_the_summary_figure_is_drawn_from_the_command_line(tmp_path, figure_python):
     saved = tmp_path / "latest.json"
     saved.write_text(json.dumps({**DATA, "work_summary": SUMMARY}))
     out = tmp_path / "work.png"
-    done = subprocess.run([exe, str(SCRIPT), str(saved), "--summary", "--out", str(out)], capture_output=True, text=True)
+    done = subprocess.run([figure_python, str(SCRIPT), str(saved), "--summary", "--out", str(out)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and out.stat().st_size > 10_000
