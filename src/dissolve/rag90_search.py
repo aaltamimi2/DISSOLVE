@@ -28,7 +28,7 @@ import sys
 import threading
 from pathlib import Path
 
-ROOT = Path(__file__).with_name("data") / "rag90"
+ROOT = (Path(__file__).with_name("data") / "rag90").resolve()
 #: Each design and its folder under data/rag90/candidates.
 DESIGNS = {"rag90-final-v1": "rag90-final-v1-r03-sol", "ensemble-v4": "ensemble-v4-r03-sol"}
 DEFAULT_DESIGN = "rag90-final-v1"
@@ -36,6 +36,29 @@ _LOCK = threading.Lock()
 _MODULES: dict[str, object] = {}
 _CHUNK_IDS: frozenset[str] | None = None
 _SESSIONS: dict[tuple, object] = {}
+#: The environment variables that the frozen code sets, after the one that tells it where it lives.
+_FROZEN_VARIABLES = ("DISSOLVE_RAG90_ROOT", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                     "NUMEXPR_NUM_THREADS", "CUDA_VISIBLE_DEVICES")
+
+
+@contextlib.contextmanager
+def _process_kept():
+    """The frozen code sets thread counts, hides the GPU, extends sys.path and turns bytecode files off, some of it only
+    on its first search. All of that is undone after the block: Docling and the programs started later (TEA, COSMO) must
+    not run with it. Callers hold _LOCK."""
+    variables = {name: os.environ.get(name) for name in _FROZEN_VARIABLES}
+    dont_write_bytecode = sys.dont_write_bytecode
+    os.environ["DISSOLVE_RAG90_ROOT"] = str(ROOT)
+    try:
+        yield
+    finally:
+        for name, value in variables.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        sys.path[:] = [entry for entry in sys.path if not str(entry).startswith(str(ROOT))]
+        sys.dont_write_bytecode = dont_write_bytecode
 
 
 @contextlib.contextmanager
@@ -82,7 +105,6 @@ def _module(design: str):
     if module is None:
         if not (os.getenv("DISSOLVE_BGE_ONNX_INT8") or "").strip():
             raise RuntimeError("rag90 search needs DISSOLVE_BGE_ONNX_INT8, the pinned int8 BGE encoder")
-        os.environ["DISSOLVE_RAG90_ROOT"] = str(ROOT)
         name = "dissolve_" + design.replace("-", "_")
         spec = importlib.util.spec_from_file_location(name, ROOT / "candidates" / DESIGNS[design] / "search.py")
         module = importlib.util.module_from_spec(spec)
@@ -106,7 +128,7 @@ def search(query: str, budget_chars: int, design: str = DEFAULT_DESIGN) -> list[
     and opens its encoder sessions on first use."""
     if design not in DESIGNS:
         raise ValueError(f"unknown rag90 design: {design}")
-    with _LOCK, _shared_sessions():
+    with _LOCK, _shared_sessions(), _process_kept():
         try:
             return list(_module(design).search(query, int(budget_chars)))
         finally:

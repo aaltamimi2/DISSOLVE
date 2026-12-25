@@ -142,16 +142,22 @@ class _StoredVectors:
 
 def _stored_vector_lists() -> dict:
     """Both designs' lists for the known-answer questions, with stored vectors for the queries. Run in a process of its
-    own: the frozen code changes the environment, sys.path and sys.modules."""
+    own: the frozen code fills sys.modules. What else it changes must be back after a search."""
     import huggingface_hub
     sys.modules["onnxruntime"] = types.SimpleNamespace(InferenceSession=None)
     huggingface_hub.hf_hub_download = lambda *args, **kwargs: "no-tokenizer"
     os.environ["DISSOLVE_BGE_ONNX_INT8"] = "no-encoder"
+    os.environ["OMP_NUM_THREADS"] = "3"
+    for name in ("CUDA_VISIBLE_DEVICES", "MKL_NUM_THREADS"):
+        os.environ.pop(name, None)
+    before = (dict(os.environ), list(sys.path), sys.dont_write_bytecode)
     lists = {}
     for design in rag90_search.DESIGNS:
-        module = rag90_search._module(design)
-        ensemble = module._ensemble() if design == "rag90-final-v1" else module
-        for arm in ensemble._rankers().values():
+        with rag90_search._process_kept():
+            module = rag90_search._module(design)
+            ensemble = module._ensemble() if design == "rag90-final-v1" else module
+            rankers = ensemble._rankers()
+        for arm in rankers.values():
             frozen = arm.Searcher.__init__.__globals__
             tokenizer = json.loads((Path(arm.__file__).parent / "index" / "meta.json").read_text(encoding="utf-8"))
             frozen["sha256_file"] = lambda path, real=frozen["sha256_file"], wanted=tokenizer["tokenizer_sha256"]: (
@@ -160,11 +166,13 @@ def _stored_vector_lists() -> dict:
         known = json.loads(FIXTURE.read_text(encoding="utf-8"))
         lists[design] = [[rag90_search.search(case["query"], budget, design=design) for budget in known["budgets"]]
                          for case in known["cases"]]
+        assert (dict(os.environ), list(sys.path), sys.dont_write_bytecode) == before
     return lists
 
 
 def test_the_ranking_is_unchanged_with_stored_vectors_for_the_queries():
-    """The known answers above need the pinned encoder; this check of the same questions runs everywhere."""
+    """The known answers above need the pinned encoder; this check of the same questions runs everywhere. It also checks
+    that a search leaves the environment, sys.path and the bytecode switch of its process as they were."""
     done = subprocess.run([sys.executable, __file__], capture_output=True, text=True,
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert done.returncode == 0, done.stderr
