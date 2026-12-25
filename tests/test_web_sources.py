@@ -218,6 +218,26 @@ def test_the_sources_take_turns_before_the_cut(web):
         "Polymer dissolution & recovery", "Polyolefin solvents"]
 
 
+@pytest.mark.parametrize("years,sent", [
+    ({"year_low": 2020, "year_high": 2021}, "submittedDate:[202001010000 TO 202112312359]"),
+    ({"year_low": 2020}, "submittedDate:[202001010000 TO 210012312359]"),
+    ({"year_high": 2019}, "submittedDate:[190001010000 TO 201912312359]"),
+])
+def test_arxiv_is_asked_for_the_years(web, years, sent):
+    web.pages["export.arxiv.org"] = _atom()
+    _scholarly(**years)
+    [(_, asked, _)] = web.asked
+    assert asked["search_query"] == f"all:ldpe AND all:dissolution AND {sent}"
+
+
+def test_the_arxiv_search_page_is_cut_after_the_years(web):
+    page = "".join(f'<li class="arxiv-result"><p class="title is-5 mathjax">Page {year}</p>'
+                   f'<p class="is-size-7">Submitted 5 June, {year}</p></li>' for year in (2024, 2023, 2020, 2019))
+    web.pages.update({"export.arxiv.org": 503, "arxiv.org": page.encode()})
+    found = _scholarly(max_results=2, year_high=2020)
+    assert [row["title"] for row in found["results"]] == ["Page 2020", "Page 2019"]
+
+
 PATENTS = {"organic_results": [
     {"patent_id": "patent/US1234567B2/en", "title": "Film recycling",
      "link": "https://patents.google.com/patent/US1234567B2", "inventor": "Ann One, Bo Two and Cy Three",

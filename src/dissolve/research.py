@@ -140,7 +140,7 @@ def search_scholarly_literature(
     completed: list[str] = []
     unavailable: list[dict[str, str]] = []
     clients = {
-        "arxiv": lambda: _search_arxiv(query, limit),
+        "arxiv": lambda: _search_arxiv(query, limit, year_low, year_high),
         "google_scholar": lambda: _search_google_scholar(query, limit, year_low, year_high),
         "web_of_science": lambda: _search_wos(query, limit, year_low, year_high),
     }

@@ -158,23 +158,25 @@ class _ArxivHTMLParser(HTMLParser):
             self.row[self.field].append(data)
 
 
-def _search_arxiv_html(query: str, limit: int) -> list[dict[str, Any]]:
+def _search_arxiv_html(query: str, limit: int, year_low: int | None, year_high: int | None) -> list[dict[str, Any]]:
     parser = _ArxivHTMLParser()
     payload = _request_bytes("https://arxiv.org/search/", source="arXiv search",
         params={"query": query, "searchtype": "all", "abstracts": "show", "size": 25, "order": ""})
     parser.feed(payload.decode("utf-8", errors="replace"))
-    return parser.rows[:limit]
+    return [row for row in parser.rows if _in_years(row, year_low, year_high)][:limit]
 
 
-def _search_arxiv(query: str, limit: int) -> list[dict[str, Any]]:
+def _search_arxiv(query: str, limit: int, year_low: int | None, year_high: int | None) -> list[dict[str, Any]]:
     terms = _tokens(query)[:10]
     search = " AND ".join(f"all:{term}" for term in terms) or f'all:"{query.strip()}"'
+    if year_low or year_high:
+        search += f" AND submittedDate:[{year_low or 1900}01010000 TO {year_high or 2100}12312359]"
     try:
         payload = _request_bytes("https://export.arxiv.org/api/query", source="arXiv",
             params={"search_query": search, "start": 0, "max_results": limit, "sortBy": "relevance"})
         root = ElementTree.fromstring(payload)
     except (ResearchNetworkError, ElementTree.ParseError):
-        return _search_arxiv_html(query, limit)
+        return _search_arxiv_html(query, limit, year_low, year_high)
     atom = "{http://www.w3.org/2005/Atom}"
     arxiv = "{http://arxiv.org/schemas/atom}"
     rows: list[dict[str, Any]] = []
