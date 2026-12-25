@@ -381,6 +381,29 @@ def test_sensitivity_selector_stays_on_lookup_filter():
     assert "ldpe-route-c1" in {item.casefold() for item in labels}
 
 
+def _looked_up(**asked) -> dict:
+    return _data(tea.evaluate_process(mode="lookup", lookup_filter=asked))
+
+
+def test_an_energy_case_filters_the_records_of_a_sensitivity_axis():
+    """The stored price sweep of LDPE was run as a C1 plant, so no record of it answers a question about C2."""
+    axis = {"target_polymer": "LDPE", "sensitivity_axes": ["solvent_price"]}
+    every, c1, c2 = (_looked_up(**axis, energy_cases=cases) for cases in (None, ["C1", "C3"], ["C2"]))
+    assert [row["label"] for row in every["comparison_rows"]] == ["ldpe-route-c1", "ldpe-price-low", "ldpe-price-high"]
+    assert c1["comparison_rows"] == every["comparison_rows"]
+    assert (c2["error_code"], c2["requested_energy_cases"]) == ("admitted_process_record_gap", ["C2"])
+    named = _looked_up(target_polymer="LDPE", sensitivity_labels=["ldpe-route-c2", "price"], energy_cases=["C2"])
+    assert [row["label"] for row in named["comparison_rows"]] == ["ldpe-route-c2"]
+
+
+def test_a_level_selector_without_an_axis_is_refused():
+    refused = _looked_up(target_polymer="LDPE", sensitivity_level_selector="low_high")
+    assert (refused["error_code"], refused["mode"]) == ("not_applicable_in_mode", "lookup")
+    assert refused["inapplicable_fields"] == ["sensitivity_level_selector"]
+    for axis in ({"sensitivity_axes": ["feedstock_distance"]}, {"sensitivity_labels": ["distance"]}):
+        assert _looked_up(target_polymer="LDPE", sensitivity_level_selector="low_high", **axis)["record_count"] == 3
+
+
 def test_route_missing_handle_is_named_refuse(monkeypatch):
     _forbid_pair_record(monkeypatch)
     payload = _data(tea.evaluate_process(mode="route"))
@@ -8294,6 +8317,7 @@ def test_a_route_that_cannot_be_costed_says_why(tea_engine, code, args):
     ("invalid_admitted_energy_case", "lookup", {"energy_cases": ["C9"]}),
     ("unknown_admitted_sensitivity_label", "lookup", {"sensitivity_labels": ["colour"]}),
     ("unknown_sensitivity_level_selector", "lookup", {"sensitivity_level_selector": "sideways"}),
+    ("not_applicable_in_mode", "lookup", {"sensitivity_level_selector": "low_high"}),
     ("ambiguous_polymer", "evaluate", {"target_polymer": "nylon"}),
     ("unknown_solvent", "evaluate", {"solvent": "unobtainium"}),
 ])

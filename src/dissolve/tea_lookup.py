@@ -371,6 +371,15 @@ def _admitted_query(
     metrics = _admitted_metrics(requested_metrics)
     cases = _admitted_energy_cases(energy_cases)
     axes, labels = _admitted_sensitivity_labels(sensitivity_labels, sensitivity_axes)
+    level_selector = _admitted_level_selector(sensitivity_level_selector)
+    form = _admitted_record_form(record_form)
+    if level_selector and not (axes or labels):
+        raise _ScenarioInputError(
+            "sensitivity_level_selector is not applicable without sensitivity_axes or sensitivity_labels.",
+            error_code="not_applicable_in_mode",
+            mode="lookup",
+            inapplicable_fields=["sensitivity_level_selector"],
+        )
     return _AdmittedQuery(
         polymers=polymers,
         solvent=resolved_solvent,
@@ -382,8 +391,8 @@ def _admitted_query(
         labels=labels,
         supplied_labels=list(sensitivity_labels or []),
         sensitivity_requested=bool(sensitivity_labels or sensitivity_axes),
-        level_selector=_admitted_level_selector(sensitivity_level_selector),
-        record_form=_admitted_record_form(record_form),
+        level_selector=level_selector,
+        record_form=form,
     )
 
 
@@ -482,7 +491,10 @@ def _select_admitted_records(query: _AdmittedQuery) -> list[dict[str, Any]]:
 
 
 def _sensitivity_records(query: _AdmittedQuery, pair_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The records of the axes and labels asked for, with the C1 route record they are changed from."""
+    """The records of the axes and labels asked for, with the C1 route record they are changed from. Energy cases
+    filter all of them."""
+    if query.energy_cases:
+        pair_records = [record for record in pair_records if record["config"]["energy_case"] in query.energy_cases]
     selected = [
         record for record in pair_records
         if str(record.get("label") or "") in query.labels
