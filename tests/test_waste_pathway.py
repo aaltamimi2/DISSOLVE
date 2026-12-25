@@ -132,7 +132,7 @@ def test_stage_options_keep_each_solvents_lowest_qualifying_temperature(monkeypa
         120.0: [_row("ethylene glycol", 30.0, 2.0), _row("propylene glycol", 12.4, 3.23),  # over the retention limit
                 _row("flashing solvent", 40.0, 0.1, margin=4.0)],  # within 10 C of boiling
     }
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(table))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(table))
     specs = dl.stage_options(FEED, frozenset(), "EVOH", ["ethylene glycol", "toluene"], max_options=5,
                              temperature_min_c=90.0, temperature_max_c=120.0, temperature_step_c=10.0)
     found = {s.solvent: s for s in specs}
@@ -144,7 +144,7 @@ def test_stage_options_keep_each_solvents_lowest_qualifying_temperature(monkeypa
 
 
 def test_stage_options_for_the_last_polymer_or_an_absent_one_are_empty(monkeypatch):
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub({}))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub({}))
     assert dl.stage_options(FEED, frozenset({"LDPE", "PET", "NYLON6"}), "EVOH", ["toluene"], max_options=3) == []
     assert dl.stage_options(FEED, frozenset({"LDPE"}), "LDPE", ["toluene"], max_options=3) == []
 
@@ -305,7 +305,7 @@ def test_the_tool_is_registered_with_a_schema_and_a_declared_name():
 
 def test_a_refused_screen_is_reported_and_never_read_as_no_solvent(monkeypatch):
     refusal = json.dumps({"data": {"success": False, "error": "Solvent(s) not in the active solvent scope: pyridine"}})
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", lambda **kwargs: refusal)
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", lambda **kwargs: refusal)
     with pytest.raises(dl.StageUnavailable, match="thermodynamic_screen_failed"):
         dl.stage_options(FEED, frozenset(), "EVOH", ["toluene"], max_options=3)
     table = dl.build_stage_table(FEED, max_washes=1, solvents=["toluene"])
@@ -433,9 +433,9 @@ def test_a_wash_must_precipitate_its_polymer_when_it_cools(monkeypatch):
         75.0: [_row("dmso", 12.0, 1.0), _row("glycol", 12.0, 0.9)],
         120.0: [_row("glycol", 15.0, 1.0)],
     }
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(table))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(table))
     # at the 35 C cooling step DMSO keeps 2.1 wt% in solution (above the 1 wt% limit), glycol 0.01 wt%
-    monkeypatch.setattr(dl.thermodynamics, "solubility_query", _solubility_stub({"dmso": 2.1, "glycol": 0.01}))
+    monkeypatch.setattr(dl.solubility_table, "solubility_query", _solubility_stub({"dmso": 2.1, "glycol": 0.01}))
     specs = dl.stage_options(FEED, frozenset(), "EVOH", ["dmso", "glycol"], max_options=5, temperature_min_c=25.0,
                              temperature_max_c=120.0, temperature_step_c=25.0, precipitation_temperature_c=35.0)
     found = {s.solvent: s for s in specs}
@@ -449,15 +449,15 @@ def test_a_wash_must_precipitate_its_polymer_when_it_cools(monkeypatch):
 
 
 def test_a_missing_precipitation_temperature_in_the_grid_is_reported(monkeypatch):
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub({25.0: [_row("glycol", 12.0, 1.0)]}))
-    monkeypatch.setattr(dl.thermodynamics, "solubility_query", _solubility_stub({}))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub({25.0: [_row("glycol", 12.0, 1.0)]}))
+    monkeypatch.setattr(dl.solubility_table, "solubility_query", _solubility_stub({}))
     with pytest.raises(dl.StageUnavailable, match="precipitation_temperature_not_on_grid"):
         dl.stage_options(FEED, frozenset(), "EVOH", ["glycol"], max_options=3, temperature_min_c=25.0, temperature_max_c=25.0,
                          precipitation_temperature_c=33.0)
 
 
 def test_the_retained_pickup_bound_is_reported_not_enforced(monkeypatch):
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub({100.0: [_row("toluene", 12.7, 1.44)]}))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub({100.0: [_row("toluene", 12.7, 1.44)]}))
     spec = dl.stage_options(FEED, frozenset(), "LDPE", ["toluene"], max_options=1, temperature_min_c=100.0,
                             temperature_max_c=100.0)[0]
     bound = spec.thermo["retained_pickup_upper_bound_pct_of_product"]
@@ -561,8 +561,8 @@ def test_the_agent_is_told_never_to_invent_a_feed():
 
 def test_a_solvent_that_would_freeze_on_cooling_is_excluded(monkeypatch):
     table = {75.0: [_row("camphene", 12.0, 1.0), _row("toluene", 12.0, 1.0), _row("mystery solvent", 12.0, 1.0)]}
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(table))
-    monkeypatch.setattr(dl.thermodynamics, "solubility_query", _solubility_stub({"camphene": 0.1, "toluene": 0.1, "mystery solvent": 0.1}))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(table))
+    monkeypatch.setattr(dl.solubility_table, "solubility_query", _solubility_stub({"camphene": 0.1, "toluene": 0.1, "mystery solvent": 0.1}))
     ident = dl.thermodynamics.resolve_solvent
     monkeypatch.setattr(dl, "solvent_melting_points_c", lambda: {ident("camphene"): 46.0, ident("toluene"): -95.0})
     monkeypatch.setattr(dl.thermodynamics, "resolve_solvent", lambda n, known=None: {"camphene": "camphene", "toluene": "toluene"}.get(n, n))
@@ -883,7 +883,7 @@ def test_a_screen_reports_how_it_narrowed_the_solvent_pool(monkeypatch):
         100.0: [_row("ethylene glycol", 10.6, 0.94), _row("toluene", 20.0, 2.0), _row("flashing solvent", 40.0, 0.1, margin=4.0),
                 _row("propylene glycol", 12.4, 3.23)],  # over the retention limit
     }
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(table))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(table))
     options = dl.stage_options(FEED, frozenset(), "EVOH", ["ethylene glycol", "toluene", "flashing solvent", "propylene glycol"],
                                max_options=1, temperature_min_c=100.0, temperature_max_c=100.0)
     assert options.screened and options.pool == 4
@@ -894,7 +894,7 @@ def test_a_screen_reports_how_it_narrowed_the_solvent_pool(monkeypatch):
 
 def test_the_stage_table_logs_each_screen_and_marks_reused_washes(monkeypatch):
     screens = {120.0: [_row("ethylene glycol", 12.0, 1.0), _row("toluene", 30.0, 2.0)]}
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(screens))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(screens))
     monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
     monkeypatch.setattr(dl.tea, "evaluate_process", lambda **k: json.dumps(
         {"data": {"engine_mode": "live", "comparison_rows": [dict(ROW, success=True)]}}))
@@ -1073,7 +1073,7 @@ def test_a_failed_shredder_run_is_reported_with_its_reason(tea_engine):
 def _record_feedstock_prices(monkeypatch, shredder):
     prices = {}
     screens = {120.0: [_row("ethylene glycol", 12.0, 1.0), _row("toluene", 30.0, 2.0)]}
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(screens))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(screens))
     monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
 
     def fake_run(config, *, confirm_live_tea):
@@ -1190,7 +1190,7 @@ def test_the_agent_is_told_what_shredding_does_to_the_numbers():
 def _three_polymer_table(monkeypatch, **options):
     configs = []
     screens = {120.0: [_row("ethylene glycol", 12.0, 1.0)]}
-    monkeypatch.setattr(dl.thermodynamics, "screen_polymer_separation", _screen_stub(screens))
+    monkeypatch.setattr(dl.polymer_screens, "screen_polymer_separation", _screen_stub(screens))
     monkeypatch.setattr(dl, "precipitated_pct", lambda polymer, solvents, temperature: {name: 0.1 for name in solvents})
     monkeypatch.setattr(dl, "run_process_config", lambda config, *, confirm_live_tea: configs.append(dict(config)) or dict(ROW, engine_mode="live"))
     feed = wp.Feed(8000.0, {"LDPE": 0.5, "EVOH": 0.3, "PET": 0.2})

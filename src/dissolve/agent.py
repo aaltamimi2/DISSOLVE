@@ -52,12 +52,13 @@ from . import (
     contaminant_search,
     contaminant_workbook,
     contaminants,
+    polymer_screens,
     research,
     safety,
     separation,
+    solubility_table,
     tea,
     tea_tornado,
-    thermodynamics,
     waste_pathway,
 )
 
@@ -83,9 +84,9 @@ def _t(fn: Callable[..., Any], engine: str) -> Tool:
 
 REGISTRY: tuple[Tool, ...] = tuple([
     # --- thermodynamics: grid query and separation screens ---
-    _t(thermodynamics.solubility_query, "thermodynamics"),
-    _t(thermodynamics.screen_polymer_separation, "thermodynamics"),
-    _t(thermodynamics.screen_pairwise_solubility_overlap, "thermodynamics"),
+    _t(solubility_table.solubility_query, "thermodynamics"),
+    _t(polymer_screens.screen_polymer_separation, "thermodynamics"),
+    _t(polymer_screens.screen_pairwise_solubility_overlap, "thermodynamics"),
     # --- separation: routes, precipitation protocol, membership ---
     _t(separation.resolve_polymer_data_scope, "separation"),
     _t(separation.lookup_material_database_membership, "separation"),

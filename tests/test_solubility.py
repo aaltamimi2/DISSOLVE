@@ -15,13 +15,13 @@ from guards import forbid_live_tea as _forbid_live
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, analysis, tea, tea_ranking
-from dissolve import thermodynamics as thermo
+from dissolve import polymer_screens, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
 from dissolve.session import bind_tool_session, new_session
 from dissolve.session_settings import SOLVENTS, _solvents_picker_options
-from dissolve.thermodynamics import solubility_query
+from dissolve.solubility_table import solubility_query
 
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
@@ -450,7 +450,7 @@ def test_omit_solvents_common_shrinks_axis_not_fitted_count():
 
 
 def test_under_coverage_denominator_is_scope_n():
-    from dissolve.thermodynamics import screen_polymer_separation
+    from dissolve.polymer_screens import screen_polymer_separation
 
     payload = _data_solvent_scope(screen_polymer_separation(
         feed_polymers=["LDPE", "PP"],
@@ -469,7 +469,7 @@ def test_under_coverage_denominator_is_scope_n():
 
 
 def test_unknown_solvents_available_count_stays_on_the_990():
-    from dissolve.thermodynamics import screen_polymer_separation
+    from dissolve.polymer_screens import screen_polymer_separation
 
     query = _data_solvent_scope(solubility_query(
         polymers=["LDPE"], solvents=["not-a-real-solvent-xx"],
@@ -847,10 +847,10 @@ def test_pet_group_matched_psmiles_pins_373_c_not_the_344_c_ester_form():
 def test_a_shortlist_says_how_many_solvents_qualified():
     """Validation 2026-09-25: the PS-but-not-PP screen returned its default shortlist of three and the answer
     called them "the 3 screened solvents"; seven qualified. The screen now reports the total per target."""
-    from dissolve import thermodynamics as thermo
+    from dissolve import polymer_screens, thermodynamics as thermo
     with bind_tool_session(new_session()):
         with thermo.bind_query_solvent_scope("common"):
-            data = _data_solvent_scope(thermo.screen_polymer_separation(
+            data = _data_solvent_scope(polymer_screens.screen_polymer_separation(
                 feed_polymers=["PS", "PP"], target_polymers=["PS"], require_atmospheric=True,
                 temperature_min_c=25.0, temperature_max_c=25.0))
     assert data["shortlist_is_default"] is True and data["shortlist_per_target"] == 3
@@ -876,7 +876,7 @@ def test_saturation_ceilings_do_not_crowd_resolved_values_out_of_the_shortlist()
     no resolved value to lead with (the prompt shows a capped option after resolved ones; review finding A03-R2).
     The ceilings keep their places (the planner and the TEA design points rely on them), and as many of the next
     resolved rows that meet the threshold follow them."""
-    rows = parse_tool_result(thermo.screen_polymer_separation(
+    rows = parse_tool_result(polymer_screens.screen_polymer_separation(
         feed_polymers=["EVOH"], temperature_min_c=25.0, temperature_max_c=25.0,
         ranking_mode="absolute_solubility", require_atmospheric=True))["data"]["ranked_candidates"]
     ceilings = [row for row in rows if row["is_clipped"]]
@@ -895,10 +895,10 @@ def test_keeping_a_polymer_intact_is_a_screen_limit_not_a_selectivity_cutoff():
                 "tetrahydropyran", "toluene"]
     query = dict(feed_polymers=["PS", "PP"], target_polymers=["PS"], temperature_min_c=25.0, temperature_max_c=25.0,
                  require_atmospheric=True, solvents=solvents, top_k=10)
-    plain = parse_tool_result(thermo.screen_polymer_separation(**query))["data"]
+    plain = parse_tool_result(polymer_screens.screen_polymer_separation(**query))["data"]
     assert plain["qualifying_total_by_target"] == {"PS": 6}
     assert plain["retained_intact_total_by_target"] == {"PS": 7}
-    intact = parse_tool_result(thermo.screen_polymer_separation(**query, max_retained_pct=1.0))["data"]
+    intact = parse_tool_result(polymer_screens.screen_polymer_separation(**query, max_retained_pct=1.0))["data"]
     assert intact["qualifying_total_by_target"] == {"PS": 7}
     qualifying = [row["solvent"] for row in intact["ranked_candidates"] if row["meets_intact_limits"]]
     assert "Ethyl acetate" in qualifying and "Tetrahydrofuran (THF)" not in qualifying
@@ -933,7 +933,7 @@ def test_a_screen_and_a_plan_say_which_temperature_each_row_stands_at():
     separates PS from PVC?' came back as 145-160 °C conditions, and nothing told the answer to say so (review
     findings A03-R1, A04-R2)."""
     from dissolve import separation
-    basis = lambda **kw: parse_tool_result(thermo.screen_polymer_separation(  # noqa: E731
+    basis = lambda **kw: parse_tool_result(polymer_screens.screen_polymer_separation(  # noqa: E731
         feed_polymers=["PS", "PVC"], **kw))["data"]["temperature_basis"]
     assert basis() == "not stated: each solvent at its own best grid temperature between 25 and 160 °C"
     assert basis(temperature_min_c=25.0, temperature_max_c=25.0) == "stated: 25 °C"

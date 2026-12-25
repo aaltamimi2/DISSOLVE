@@ -21,17 +21,16 @@ import duckdb
 from . import thermodynamics as thermo
 from .chem21 import _chem21_score_from_inputs, _chem21_worst, _signal_words_agree
 from .contracts import tool_error, tool_success
+from .polymer_screens import _DirectionGrid, _rank_screen_candidates
 from .pubchem_readers import _HEADINGS, _key, _number, _pubchem
 from .session import candidate_evidence, current_tool_session, resolve_candidate_argument
 from .thermodynamics import (
     _answers_refusals,
     _atmospheric_exclusion_counts,
-    _DirectionGrid,
     _excluded_at_every_temperature,
     _grid_polymers,
     _InputError,
     _lowest_qualifying,
-    _rank_screen_candidates,
     _require_point_polymer,
     _retained_limit,
     _temperature_grid,

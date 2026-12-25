@@ -1,7 +1,7 @@
 """Explore branch (2026-10-15): two tool outputs that agents misread on the agent benchmark."""
 import json
 
-from dissolve import thermodynamics as t
+from dissolve import polymer_screens
 
 
 def _data(raw):
@@ -10,21 +10,21 @@ def _data(raw):
 
 def test_pair_screen_says_which_pressure_it_assumed():
     # An echoed require_atmospheric null (the 1 atm default) was read as "pressure allowed".
-    default = _data(t.screen_pairwise_solubility_overlap(["PC", "PS", "PVC"], 25, 95))
+    default = _data(polymer_screens.screen_pairwise_solubility_overlap(["PC", "PS", "PVC"], 25, 95))
     assert default["require_atmospheric"] is None
     assert default["pressure_basis"].startswith("1 atm (the default)")
     assert "send require_atmospheric false" in default["pressure_basis"]
     assert default["excluded_for_boiling_point"] > 0
-    allowed = _data(t.screen_pairwise_solubility_overlap(["PC", "PS", "PVC"], 25, 95, require_atmospheric=False))
+    allowed = _data(polymer_screens.screen_pairwise_solubility_overlap(["PC", "PS", "PVC"], 25, 95, require_atmospheric=False))
     assert allowed["pressure_basis"].startswith("Pressure allowed")
     assert allowed["excluded_for_boiling_point"] == 0
-    assert _data(t.screen_polymer_separation(["PC", "PS"], 25, 95, require_atmospheric=True))[
+    assert _data(polymer_screens.screen_polymer_separation(["PC", "PS"], 25, 95, require_atmospheric=True))[
         "pressure_basis"].startswith("1 atm, strict")
 
 
 def test_separation_gap_splits_its_qualifying_count_by_direction():
     # separation_gap is unsigned; its qualifying total was read as "solvents that dissolve the target away".
-    raw = t.screen_polymer_separation(["LDPE", "PVC"], 25, 145, target_polymers=["LDPE"],
+    raw = polymer_screens.screen_polymer_separation(["LDPE", "PVC"], 25, 145, target_polymers=["LDPE"],
                                       ranking_mode="separation_gap", require_atmospheric=True, top_k=60)
     data = _data(raw)
     direction = data["screened_directions"][0]
@@ -44,7 +44,7 @@ def test_separation_gap_splits_its_qualifying_count_by_direction():
 
 
 def test_target_dissolution_is_unchanged_by_the_split():
-    data = _data(t.screen_polymer_separation(["LDPE", "PVC"], 25, 145, target_polymers=["LDPE"],
+    data = _data(polymer_screens.screen_polymer_separation(["LDPE", "PVC"], 25, 145, target_polymers=["LDPE"],
                                              require_atmospheric=True))
     assert "qualifying_by_gap_direction" not in data["screened_directions"][0]
     assert "qualifying_by_gap_direction_by_target" not in data

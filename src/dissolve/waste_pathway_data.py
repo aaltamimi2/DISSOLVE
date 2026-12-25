@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
-from . import safety, tea, thermodynamics
+from . import polymer_screens, safety, solubility_table, tea, thermodynamics
 from .waste_pathway_milp import Economics, Feed, Impacts, Pathway, Technology, WashStage
 
 # Defaults of the published case study (Munoz-Briones et al.).
@@ -363,7 +363,7 @@ def precipitated_pct(polymer: str, solvents: Sequence[str], temperature_c: float
     found: dict[str, float] = {}
     offset = 0
     while True:
-        payload = json.loads(thermodynamics.solubility_query(
+        payload = json.loads(solubility_table.solubility_query(
             polymers=[polymer], solvents=list(solvents), temperatures=[float(temperature_c)],
             top_k=50, offset=offset,
         ))
@@ -465,7 +465,7 @@ def stage_options(
         raise StageUnavailable("thermodynamic_screen_failed",
                                "feed_mass_fractions contains an unknown polymer or invalid value")
     conditions = _lowest_dissolving_conditions(
-        thermodynamics.screen_polymer_separation, thermodynamics.resolve_solvent_scope()[0], tuple(sorted(masses)),
+        polymer_screens.screen_polymer_separation, thermodynamics.resolve_solvent_scope()[0], tuple(sorted(masses)),
         polymer, tuple(solvents), temperature_min_c, temperature_max_c, temperature_step_c, min_solubility_pct,
         max_retained_pct, precipitation_temperature_c)
     left_dissolved: dict[str, float] = {}
