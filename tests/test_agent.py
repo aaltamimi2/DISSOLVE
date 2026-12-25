@@ -7,9 +7,10 @@ import inspect
 import io
 import json
 import math
+import os
 import re
+import subprocess
 import sys
-import textwrap
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -843,46 +844,26 @@ def test_answer_matcher_does_not_split_a_nested_exact_name():
 
 
 # --- from test_agent_tools.py: Dispatch, result_read, handle issue, and the loop — chunk 2 obligations.
-def _loop_call_graph():
-    """Functions in the harness/wrapper/session modules reachable from run_turn."""
-    mods = (agent, agent, sess)
-    catalog = {
-        name: obj
-        for mod in mods for name, obj in vars(mod).items()
-        if inspect.isfunction(obj) and inspect.getmodule(obj) in mods
-    }
-    seen: set = set()
-    stack = [agent.run_turn]
-    while stack:
-        fn = stack.pop()
-        if fn in seen:
+def _functions_naming(name: str) -> set[str]:
+    """Functions of the package, in any of its modules, whose code uses ``name``: as a variable, an attribute, a key
+    or a keyword argument."""
+    found = set()
+    for path in Path(agent.__file__).parent.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if name not in text:
             continue
-        seen.add(fn)
-        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else (
-                func.attr if isinstance(func, ast.Attribute) else None
-            )
-            nxt = catalog.get(name) if name else None
-            if nxt is not None:
-                stack.append(nxt)
-    return seen
-
-
-def _archive_readers_in_loop_graph():
-    """Names in run_turn's graph that read turn_records, excluding the writers."""
-    writers = {"open_turn_record", "record_tool_call", "bind_tool_session", "new_session"}
-    found = []
-    for fn in _loop_call_graph():
-        if fn.__name__ in writers:
-            continue
-        src = inspect.getsource(fn)
-        if "turn_records" in src or "load_turn_record" in src:
-            found.append(fn.__name__)
+        for function in ast.walk(ast.parse(text)):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(name in (getattr(node, "id", None), getattr(node, "attr", None), getattr(node, "arg", None),
+                                getattr(node, "value", None)) for node in ast.walk(function)):
+                    found.add(function.name)
     return found
+
+
+def _assert_only_the_writers_touch_the_archive():
+    writers = {"new_session", "bind_tool_session", "open_turn_record", "record_tool_call"}
+    assert _functions_naming("turn_records") == writers | {"load_turn_record"}
+    assert _functions_naming("load_turn_record") == set()
 
 
 class ArchiveReadError(RuntimeError):
@@ -895,26 +876,35 @@ class ArchiveTrap(dict):
     Installed as the *value* of session['turn_records'] so bind_tool_session's
     shallow copy keeps the same object. open_turn_record / record_tool_call
     use len, `in`, __setitem__, and setdefault. Row reads via get, item
-    access, iteration, values, or items raise.
+    access, iteration, values, or items raise, and are kept in ``reads``:
+    dispatch turns an error raised inside a tool into a refusal.
     """
 
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+
+    def _refuse(self, how):
+        self.reads.append(how)
+        raise ArchiveReadError(f"archive rows consumed via {how}")
+
     def values(self):
-        raise ArchiveReadError("archive rows consumed via values")
+        self._refuse("values")
 
     def items(self):
-        raise ArchiveReadError("archive rows consumed via items")
+        self._refuse("items")
 
     def keys(self):
-        raise ArchiveReadError("archive rows consumed via keys")
+        self._refuse("keys")
 
     def __iter__(self):
-        raise ArchiveReadError("archive rows consumed via iter")
+        self._refuse("iter")
 
     def __getitem__(self, key):
-        raise ArchiveReadError("archive rows consumed via item access")
+        self._refuse("item access")
 
     def get(self, *args, **kwargs):
-        raise ArchiveReadError("archive rows consumed via get")
+        self._refuse("get")
 
     def setdefault(self, key, default=None):
         if super().__contains__(key):
@@ -1285,19 +1275,22 @@ def test_loop_prose_does_not_gate_or_read_record(monkeypatch):
     assert result.turn_record
     assert load_turn_record(session, result.turn_record) == []
     assert "_turn" not in session
-    src = Path(agent.__file__).read_text()
-    assert "numeral_scan" not in src
-    assert "Callable[[ToolEvent], None]" in inspect.getsource(run_turn)
-    assert "bound[\"tool_rounds\"]" not in src
-    assert "provider_tokens" not in src
+    assert set(session) == set(new_session())  # nothing about the answer, the rounds or the tokens is kept there
     assert result.status != "verifier_failed"
-    graph = _loop_call_graph()
-    assert sess.compact_messages in graph
-    assert sess._summary_text in graph
-    assert agent._emit in graph
-    assert sess.load_turn_record not in graph
-    assert _archive_readers_in_loop_graph() == []
-    assert "result_read" not in inspect.getsource(agent._emit)
+    _assert_only_the_writers_touch_the_archive()
+
+
+def test_recording_a_result_does_not_page_it(monkeypatch):
+    def paged(**kwargs):
+        raise AssertionError("result_read ran")
+
+    monkeypatch.setattr(agent, "result_read", paged)
+    with _bound() as rec:
+        with pytest.raises(AssertionError, match="result_read ran"):
+            dispatch("result_read", handle="calm-blue-cat")
+        screen = dispatch("screen_polymer_separation", feed_polymers=["LDPE", "PP"], temperature_min_c=80.0,
+                          temperature_max_c=140.0, top_k=20)
+        assert screen["handle"] in rec["handles"] and rec["reported"]
 
 
 def test_system_prompt_reports_engine_inclusivity_not_user_strictness():
@@ -1790,11 +1783,51 @@ def test_context_window_defaults_only_when_alias_omits_it():
 
 
 def test_compaction_does_not_read_turn_records():
-    assert "turn_records" not in inspect.getsource(sess._summary_text)
-    assert "turn_records" not in inspect.getsource(sess.compact_messages)
-    assert "turn_records" not in inspect.getsource(sess.append_reported)
-    assert "turn_records" not in inspect.getsource(sess.note_in_play)
-    assert _archive_readers_in_loop_graph() == []
+    record = {**new_session(), "turn_records": ArchiveTrap()}
+    sess.note_in_play(record, {"polymers": ["LDPE"], "temperatures": [140.0]})
+    sess.append_reported(record, {"source_basis": "cosmo_rs_grid", "top": [{"solubility_pct": 92.5}]})
+    messages = [{"role": "user", "content": "x" * 4000}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "q"}]
+    sess.compact_messages(messages, record, window=400, reserve=0)
+    assert messages[0]["content"] == sess._summary_text(record)
+    assert all(part in messages[0]["content"] for part in ("LDPE", "140.0", "92.5 (source_basis=cosmo_rs_grid)"))
+    assert record["turn_records"].reads == []
+    _assert_only_the_writers_touch_the_archive()
+
+
+def test_no_part_of_a_turn_reads_the_archive(monkeypatch):
+    """A turn that makes a handle, pages it, feeds it to another tool, meets refusals, is compacted and ends at the
+    round limit. The archive holds an earlier turn, and its rows stay unread."""
+    trap = ArchiveTrap()
+    dict.__setitem__(trap, "turn-1", [{"tool": "solubility_query", "exact": {"results": [{"solubility_pct": 1.0}]}}])
+    session = {**new_session(), "turn_records": trap}
+    screen = {"id": "1", "name": "screen_polymer_separation", "args": {"feed_polymers": ["LDPE", "PP"], "top_k": 20}}
+    rounds = []
+
+    def model(messages, tools, **kwargs):
+        rounds.append(kwargs.get("tool_choice"))
+        if len(rounds) == 1:
+            return {"text": "", "tool_calls": [screen, {"id": "2", "name": "no_such_tool", "args": {}},
+                                               {"id": "3", "name": "calculate", "args": {}}]}
+        if len(rounds) == 2:
+            handle = next(iter(session_of_the_turn()["handles"]))
+            return {"text": "", "tool_calls": [
+                {"id": "4", "name": "result_read", "args": {"handle": handle, "limit": 2}},
+                {"id": "5", "name": "compare_solvent_safety_at_conditions", "args": {"handle": handle}}]}
+        return {"text": "done", "tool_calls": []}
+
+    session_of_the_turn = sess.current_tool_session
+    monkeypatch.setattr(agent, "complete", model)
+    monkeypatch.setenv("DISSOLVE_MAX_TOOL_ROUNDS", "2")
+    messages = [{"role": "user", "content": "OLD " + "x" * 490_000}, {"role": "assistant", "content": "old answer"}]
+    events = []
+    result = run_turn("q", session=session, model="openai:x", messages=messages, on_event=events.append)
+    assert rounds == [None, None, "none"] and result.status == "round_cap"
+    assert [event.result["available"] for event in events] == [True, False, False, True, True]
+    assert events == result.tool_trace and all(isinstance(event, ToolEvent) for event in events)
+    assert messages[1]["content"].startswith("Summary (do not continue the conversation")
+    assert trap.reads == []
+    assert len(trap) == 2 and len(dict.__getitem__(trap, result.turn_record)) == 5
 
 
 def test_reachable_compact_does_not_consume_archive_rows(monkeypatch):
@@ -2279,6 +2312,15 @@ def _ok_turn(query, *, session, model, messages, on_event, api_base, api_key_env
                       turn_record="turn-1", tool_rounds=1)
 
 
+def _asked_of_the_model(app, monkeypatch, line: str) -> list[str]:
+    """What the model gets when ``line`` arrives as a question: ask() takes a slash command as plain text."""
+    asked = []
+    monkeypatch.setattr(agent, "complete", lambda messages, tools, **kwargs: (
+        asked.append(messages[-1]["content"]) or {"text": "ok", "tool_calls": []}))
+    app.ask(line)
+    return asked
+
+
 def test_resolve_model_aliases_and_default():
     alias, spec = resolve_model("muse")
     assert alias == "muse-spark"
@@ -2311,20 +2353,26 @@ def test_luna_is_registered_through_openrouter_as_benchmarked():
         resolve_model("not-a-model")
 
 
-def test_cli_source_cuts_langchain_ingest_and_registry_call():
-    src = inspect.getsource(cli)
-    assert "langchain" not in src
-    assert "ingest-graph" not in src
-    assert "compare-rag" not in src
-    assert "registry.call" not in src
-    assert "AgentHarness" not in src
-    assert "SessionState" not in src
-    assert "candidate_evidence" not in src
-    assert "true_alias" not in src
-    assert "budget_profile" not in src
-    assert "result.tool_rounds" in src
-    assert "result.usage" in src
-    assert "last_provider_tokens" not in src
+def test_the_cli_stores_the_loops_session_and_counts_and_nothing_else(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "complete", _complete_one_tool(
+        "calculate", {"operation": "difference", "a": [189.0], "b": [25.0]}))
+    app, _buf = _app(tmp_path, monkeypatch)
+    result = app.ask("q")
+    stored = app.store.load()
+    assert set(stored) == {"messages", "session", "metadata", "schema_version", "session_id", "release", "updated_at"}
+    assert set(stored["session"]) == set(new_session()) | {"solvent_scope"}
+    assert stored["metadata"] == {
+        "model": app.model_alias, "model_id": app.model_spec.model, "mode": app.mode, "release": cli.RELEASE,
+        "last_status": "ok", "last_tool_calls": 1, "last_tool_rounds": result.tool_rounds, "last_usage": result.usage}
+    assert result.tool_rounds == 1
+
+
+def test_starting_the_cli_loads_no_langchain():
+    """Nothing here uses LangChain, and importing it would take most of the start-up time."""
+    code = "import sys, dissolve.cli; print([name for name in sys.modules if name.startswith('lang')])"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert (done.returncode, done.stdout.strip()) == (0, "[]"), done.stderr
 
 
 def test_main_rejects_ingest_verbs():
@@ -6187,7 +6235,8 @@ def test_slash_breadth_sets_and_clear_drops(tmp_path, monkeypatch):
     assert app.session["planner_breadth"]["breadth"] == "all"
     assert app.handle_command("/clear") is False
     assert "planner_breadth" not in app.session
-    assert "handle_command" not in inspect.getsource(app.ask)
+    assert _asked_of_the_model(app, monkeypatch, "/breadth 5") == ["/breadth 5"]
+    assert "planner_breadth" not in app.session
     assert _parse_breadth_slash([]) is None
     assert _parse_breadth_slash(["3"])["breadth"] == 3
 
@@ -7117,7 +7166,8 @@ def test_mode_does_not_leak_across_sessions(tmp_path, monkeypatch):
     assert "literature_mode=off" in buf_b.getvalue()
     assert app_a.handle_command("/clear") is False
     assert "literature_mode" not in app_a.session
-    assert "handle_command" not in inspect.getsource(app_a.ask)
+    assert _asked_of_the_model(app_a, monkeypatch, "/literature corpus") == ["/literature corpus"]
+    assert "literature_mode" not in app_a.session
 
 
 def test_dispatch_ingest_refuses_in_every_mode():
