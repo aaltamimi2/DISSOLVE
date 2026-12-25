@@ -1,0 +1,2789 @@
+{
+ "offered": {
+  "off": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "evaluate_process",
+   "rank_landscape",
+   "optimize_waste_pathway",
+   "tea_tornado",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants"
+  ],
+  "corpus": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "evaluate_process",
+   "rank_landscape",
+   "optimize_waste_pathway",
+   "tea_tornado",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ],
+  "strict": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "evaluate_process",
+   "rank_landscape",
+   "optimize_waste_pathway",
+   "tea_tornado",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ],
+  "scholarly": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "evaluate_process",
+   "rank_landscape",
+   "optimize_waste_pathway",
+   "tea_tornado",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_scholarly_literature",
+   "search_patent_literature",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ],
+  "off, TEA switched off": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "rank_landscape",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants"
+  ],
+  "corpus, TEA switched off": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "rank_landscape",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ],
+  "strict, TEA switched off": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "rank_landscape",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ],
+  "scholarly, TEA switched off": [
+   "result_read",
+   "solubility_query",
+   "screen_polymer_separation",
+   "screen_pairwise_solubility_overlap",
+   "resolve_polymer_data_scope",
+   "lookup_material_database_membership",
+   "plan_multistage_separation",
+   "screen_precipitation_order",
+   "screen_cool_then_reheat_getter",
+   "get_solvent_safety_card",
+   "compare_solvent_safety_at_conditions",
+   "screen_green_solvent_candidates",
+   "screen_route_solvent_substitutions",
+   "fetch_solvent_safety_by_cid",
+   "rank_landscape",
+   "lookup_hansen_parameters",
+   "screen_hansen_compatibility",
+   "lookup_glass_transition",
+   "list_thermal_evidence",
+   "analyze_numeric_samples",
+   "calculate",
+   "screen_contaminant_leaching",
+   "screen_contaminant_strap_removal",
+   "compare_contaminant_removal_modes",
+   "screen_contaminant_partitioning",
+   "lookup_plastchem_contaminants",
+   "find_plastchem_contaminants",
+   "search_scholarly_literature",
+   "search_patent_literature",
+   "search_literature_corpus",
+   "inspect_literature_corpus"
+  ]
+ },
+ "schemas": {
+  "result_read": {
+   "name": "result_read",
+   "description": "Page exact stored rows of a handle. Does not issue a second handle.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "handle": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "default": 0
+     },
+     "limit": {
+      "type": "integer",
+      "default": 20
+     },
+     "page": {
+      "type": "string",
+      "enum": [
+       "steps",
+       "top_k_sequences"
+      ]
+     }
+    },
+    "required": [
+     "handle"
+    ]
+   }
+  },
+  "solubility_query": {
+   "name": "solubility_query",
+   "description": "Query measured solubility cells across any combination of grid axes.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "polymers": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "solvents": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "temperatures": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "number"
+      }
+     },
+     "min_solubility_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "max_solubility_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "min_red": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "max_red": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "min_boiling_point_margin_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "order_by": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "solubility"
+     },
+     "descending": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": true
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 50
+     },
+     "offset": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 0
+     },
+     "solvent_scope": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   }
+  },
+  "screen_polymer_separation": {
+   "name": "screen_polymer_separation",
+   "description": "Adaptively screen absolute dissolution or target/off-target separation.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "target_polymers": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "solvents": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "ranking_mode": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "target_dissolution",
+       "separation_gap",
+       "absolute_solubility",
+       null
+      ],
+      "default": "target_dissolution"
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "feed_mass_fractions": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "min_solubility_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "minimum_qualifying_solvent_count": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "max_retained_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "solvent_scope": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "feed_polymers"
+    ]
+   }
+  },
+  "screen_pairwise_solubility_overlap": {
+   "name": "screen_pairwise_solubility_overlap",
+   "description": "Rank all feed pairs by best gap; not a directional X-from-Y process screen.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "solvents": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "solvent_scope": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "feed_polymers"
+    ]
+   }
+  },
+  "resolve_polymer_data_scope": {
+   "name": "resolve_polymer_data_scope",
+   "description": "Resolve labels, then use the HSP ML model only after a grid-data gap.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "operating_solvent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "operating_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "include_capability_inventory": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     }
+    },
+    "required": [
+     "feed_polymers"
+    ]
+   }
+  },
+  "lookup_material_database_membership": {
+   "name": "lookup_material_database_membership",
+   "description": "Check each label independently against polymer and solvent namespaces.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "material_names": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "material_names"
+    ]
+   }
+  },
+  "plan_multistage_separation": {
+   "name": "plan_multistage_separation",
+   "description": "Recursively rank complete or explicitly partial routes for any supported feed; name contaminants to have the best route assessed for STRAP or wash removal by a stated rule.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "min_target_solubility_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "min_selectivity_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "max_retained_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 3.0
+     },
+     "top_k_routes": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "feed_mass_fractions": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "breadth": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "string",
+        "enum": [
+         "all"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "branch_rule": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "count",
+       "window",
+       null
+      ]
+     },
+     "selectivity_window_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "require_complete_routes": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "contaminant_route": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "auto",
+       "strap",
+       "wash",
+       null
+      ],
+      "default": "auto"
+     },
+     "solvent_scope": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "feed_polymers"
+    ]
+   }
+  },
+  "screen_precipitation_order": {
+   "name": "screen_precipitation_order",
+   "description": "Screen a user-named polymer pair across the stored-grid solvent catalog.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "first_polymer": {
+      "type": "string"
+     },
+     "second_polymer": {
+      "type": "string"
+     },
+     "solvents": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "precipitation_threshold_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 1.0
+     },
+     "min_dissolution_solubility_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "min_ordering_window_c": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 0.0
+     },
+     "min_recovery_window_c": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 0.0
+     },
+     "max_first_precipitation_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 5
+     },
+     "include_full_feed_order": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "include_pubchem": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "solvent_scope": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "feed_polymers",
+     "first_polymer",
+     "second_polymer"
+    ]
+   }
+  },
+  "screen_cool_then_reheat_getter": {
+   "name": "screen_cool_then_reheat_getter",
+   "description": "Evaluate one named dissolve -> cool -> reheat cycle, or search polymers.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "recovered_polymer": {
+      "type": "string"
+     },
+     "sacrificial_getter_polymer": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "solvent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "dissolution_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "cool_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "reheat_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "capacity_threshold_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 1.0
+     },
+     "getter_disposition": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "reference_cycle_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "recovered_polymer"
+    ]
+   }
+  },
+  "get_solvent_safety_card": {
+   "name": "get_solvent_safety_card",
+   "description": "Build one merged solvent safety card and terminal artifact.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "solvent_name": {
+      "type": "string"
+     },
+     "operating_temp_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "include_pubchem": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     }
+    },
+    "required": [
+     "solvent_name"
+    ]
+   }
+  },
+  "compare_solvent_safety_at_conditions": {
+   "name": "compare_solvent_safety_at_conditions",
+   "description": "Compare process solvents at their own temperatures; rank_by (chem21, chem21_safety, g_score) ranks every candidate, ties shared and missing scores last.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "candidates": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "object"
+      }
+     },
+     "include_pubchem": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "limit": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 6
+     },
+     "rank_by": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "chem21",
+       "chem21_safety",
+       "g_score",
+       null
+      ]
+     },
+     "handle": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "screen_green_solvent_candidates": {
+   "name": "screen_green_solvent_candidates",
+   "description": "Apply sourced green/safety filters before thermodynamic tie-breaks; metric g_score (default) or chem21 = CHEM21 worst of Safety/Health/Environment, the default CHEM21 metric (chem21_safety opts into the Safety sub-score alone). One feed polymer screens greener solvents that dissolve it; several screen solvents that dissolve target_polymer selectively over the rest.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "target_polymer": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "exclude_chlorinated": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": true
+     },
+     "minimum_g_score": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "minimum_target_solubility_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "minimum_selectivity_points": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 5.0
+     },
+     "limit": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 5
+     },
+     "metric": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "g_score",
+       "chem21",
+       "chem21_safety",
+       "chem21_worst",
+       null
+      ]
+     },
+     "maximum_chem21_score": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "feed_polymers"
+    ]
+   }
+  },
+  "screen_route_solvent_substitutions": {
+   "name": "screen_route_solvent_substitutions",
+   "description": "Screen a whole route and replace its worst solvent without hard-coded candidates; metric g_score (default) or chem21 = CHEM21 worst of Safety/Health/Environment, the default CHEM21 metric; a replacement keeps every other polymer at that stage at or below max_retained_pct (default 3 wt%, as in the planner).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_polymers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "route_steps": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "temperature_min_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "temperature_max_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "min_selectivity_retention_fraction": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 0.8
+     },
+     "include_pubchem": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "metric": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "g_score",
+       "chem21",
+       "chem21_safety",
+       "chem21_worst",
+       null
+      ]
+     },
+     "maximum_chem21_score": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "max_retained_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 3.0
+     }
+    },
+    "required": [
+     "feed_polymers",
+     "route_steps"
+    ]
+   }
+  },
+  "fetch_solvent_safety_by_cid": {
+   "name": "fetch_solvent_safety_by_cid",
+   "description": "Fetch eight PubChem headings for an explicit CID. Default is fetch-and-serve.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "cid": {}
+    }
+   }
+  },
+  "evaluate_process": {
+   "name": "evaluate_process",
+   "description": "Plant economics (TEA/LCA) by mode. lookup: stored records; lookup_filter takes target_polymer, solvent, energy_cases, sensitivity_axes (such as [\"solvent_price\"]) and record_form, or source=\"campaign\" with campaign_fingerprint for a registered campaign of already-run plants (leave the fingerprint out to list campaigns). evaluate: process_config (one plant) or process_configs (several) with the public fields target_polymer, solvent, target_mass_percent, processing_capacity_mt_per_yr, energy_case, dissolution_temperature_c, precipitation_temperature_c, solvent_price_usd_per_kg, solvent_loss_pct, feedstock_distance_km, dissolution_capacity and labor_cost_usd_per_employee_yr, all required (flowsheet switches and financial coefficients left out take the first-run defaults). sensitivity: process_config plus the top-level parameter (a field such as solvent_price) and optional values. route: costs a route from plan_multistage_separation, given the top-level handle and row_id (the route's rank), with optional top-level processing_capacity_mt_per_yr, energy_case and precipitation_temperature_c. confirm_live_tea=true runs live BioSTEAM when no stored record matches.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "mode": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "lookup_filter": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "process_config": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "process_configs": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "object"
+      }
+     },
+     "screening_shortlist": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "held_process_basis": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "screen_to_economics_order": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "independent",
+       "thermo_then_economics",
+       "safety_then_economics",
+       null
+      ]
+     },
+     "confirm_live_tea": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "parameter": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "values": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "number"
+      }
+     }
+    }
+   }
+  },
+  "rank_landscape": {
+   "name": "rank_landscape",
+   "description": "Rank already-run process rows (a handle, or a registered campaign by campaign_fingerprint; leave both out to list campaigns), or rerank a plan handle (source=planner_routes; objective max_stage_chem21 = CHEM21 worst of S/H/E, the default CHEM21 rerank; max_stage_chem21_safety = Safety sub-score only). Does not spawn BioSTEAM.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "source": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "process_rows",
+       "planner_routes",
+       null
+      ],
+      "default": "process_rows"
+     },
+     "operation": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "sort",
+       "pareto_dominance",
+       null
+      ],
+      "default": "pareto_dominance"
+     },
+     "campaign_fingerprint": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "target_polymer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "solvent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "energy_cases": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string",
+       "enum": [
+        "C1",
+        "C2",
+        "C3"
+       ]
+      }
+     },
+     "process_config": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "polymer_grouping": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "per_target_polymer",
+       "mixed_polymer",
+       null
+      ],
+      "default": "per_target_polymer"
+     },
+     "allow_partial_campaign": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "handle": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "objective": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "x_metric": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "y_metric": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "screen_to_economics_order": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "independent",
+       "thermo_then_economics",
+       "safety_then_economics",
+       null
+      ]
+     }
+    }
+   }
+  },
+  "optimize_waste_pathway": {
+   "name": "optimize_waste_pathway",
+   "description": "Choose the solvent-wash sequence and downstream technology for a mixed plastic feed by profit, emissions or circularity. Call it only when the user has given the feed: the polymers, their mass fractions or percentages, and the amount per year. Never assume or invent a feed, a composition or a tonnage, and never split a generic name such as nylon or PE into grades yourself; if something is missing or unclear, ask. If the percentages do not add up to 100, ask which one is wrong instead of correcting it. Do not use it for a question about one solvent, a solubility, a solvent's price, safety or hazard, or the economics of one specified process: the screening, safety and process tools answer those. Use it when the user asks how a mixed or multilayer plastic stream should be processed: which polymers to recover by solvent washes, with which solvents, and where the rest should go (landfill, incineration, pyrolysis, three gasification routes, or selling a clean single-polymer residual as resin). feed_mass_fractions maps polymer names to fractions (or percentages summing to 100) and feed_tonnes_per_year is the annual amount (convert per-day or per-month amounts and say so). objective picks one answer and every result also carries the other two optima; pareto instead traces the trade-off between two metrics. Each wash is costed from stored records or a live BioSTEAM simulation; live simulations take about 15 seconds each and run only when confirm_live_tea is true, otherwise the tool lists how many it still needs and stops. Only solvents with a price and a life-cycle record can be costed; solvents limits the pool to the named ones, in any common spelling. A wash qualifies only if the target reaches min_solubility_pct in the solvent, every polymer left in the stream stays at or below max_retained_pct, and the target falls out of solution on cooling. Washes cap at max_washes per sequence and max_solvents_per_stage solvents are costed per polymer and stream. shared_plant_capacity_mt_per_yr sizes the wash plant for a larger shared facility (at least the feed) and charges the feed only its throughput share; omit it for a plant just for this feed. downstream_distances_mile gives miles from the plant to each downstream site (landfill, incineration, pyrolysis, gasification_energy, gasification_hydrogen, gasification_hydrogen_ccs); ones not given keep the published study's defaults (landfill 9.2, incineration 151, pyrolysis 1,034, hydrogen gasification 2,036, energy gasification on site); location_scenario B moves pyrolysis and hydrogen gasification to 76.1 miles. Ask the user for their distances or say which you assumed, in miles, not by scenario letter. polymer_prices_usd_per_t overrides recovered-resin prices (a polymer without a price earns nothing: the result warns). Revenue comes only from recovered resin and the downstream_technologies table in the result (incineration and hydrogen gasification earn a small amount per tonne, landfill and pyrolysis earn nothing): never say a technology earns nothing without checking that table, and answer a burn-or-recycle question from unwashed_feed_options (the feed sent whole to each destination) next to the washed pathways. residual_resale_price_fraction (default 1.0) sets the price of the washed residual sold as resin relative to recovered resin; when the answer sells it, the result carries resale_dependence (profit at full, half and no resale price), so say how much of the profit rests on that assumption. The thermodynamic screen does not judge solvent hazard, but each selected wash carries safety data and the result warns about GHS Danger solvents and high heating risk: report those warnings, and set avoid_danger_solvents to true when the user wants safer solvents. The circularity index barely changes with the solvent (about 0.01 between solvents for one resin), so to compare solvents or answer which solvent is best for a resin use wash_comparison, which gives each costed wash's energy, emissions, cost, solvent make-up, boiling margin, solvent life-cycle factor and hazard per kg of recovered resin, and say that the index does not separate them. Every result is also saved with all its candidate pathways and the three exact fronts (figure_data_file). Set draw_plot to true when the user asks to see, plot or draw the trade-off or Pareto front: the tool then draws emissions against profit, circularity against profit and emissions against circularity, with the numbered routes listed under each panel, and opens the figure in the user's image viewer (figure_file; the terminal cannot show it inline, so give the user the path and say it has opened, or if figure_note says it could not be drawn, say why). Every result carries work_summary (the solvent pool, what each screen let through, the simulations run or reused, the routes and candidates built, the front sizes): when the user asks what was done, how much work it took, how many options were considered or why there are that many candidates, answer from it and set draw_summary to true to draw it as a figure and open it (summary_figure_file; repeating a request in the same session costs no new simulations). later_wash_labor_fraction (default 1, the published convention) and later_wash_shared_capital_fraction (default 0) are assumptions that credit a later wash for the labor crew and utilities plant it would share with the first wash on one site; say so when you set them, and that by default multi-wash costs are conservative because every wash is costed as a full stand-alone plant. include_shredder (default true) costs shredding the film once, with a stand-alone shredder plant: its price per kg becomes the first wash's feedstock price, a later wash gets feed that is already bought (price zero), and the result's shredder block reports it, so say that shredding is included (it adds roughly $0.2 per kg of film to every pathway that washes) or, when false, that it is not. circularity_upper_bounds takes the bounds an earlier answer reported, to compare scenarios of one feed on one scale. A prediction is not a plant result: circularity is a screening index, the retention limit does not guarantee purity, and the downstream-technology data are partly recovered; read the warnings in the result and report them.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "feed_mass_fractions": {
+      "type": "object"
+     },
+     "feed_tonnes_per_year": {
+      "type": "number"
+     },
+     "objective": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "max_profit",
+       "min_emissions",
+       "max_circularity",
+       null
+      ],
+      "default": "max_profit"
+     },
+     "pareto": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "emissions_vs_profit",
+       "circularity_vs_profit",
+       "emissions_vs_circularity",
+       null
+      ]
+     },
+     "max_washes": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 2
+     },
+     "max_solvents_per_stage": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 3
+     },
+     "location_scenario": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "A",
+       "B",
+       null
+      ],
+      "default": "A"
+     },
+     "energy_case": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "C1",
+       "C2",
+       "C3",
+       null
+      ],
+      "default": "C1"
+     },
+     "confirm_live_tea": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "polymer_prices_usd_per_t": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "min_solubility_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 10.0
+     },
+     "max_retained_pct": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 3.0
+     },
+     "solvents": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "shared_plant_capacity_mt_per_yr": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "circularity_upper_bounds": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "downstream_distances_mile": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "residual_resale_price_fraction": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 1.0
+     },
+     "avoid_danger_solvents": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "include_shredder": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": true
+     },
+     "later_wash_labor_fraction": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 1.0
+     },
+     "later_wash_shared_capital_fraction": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 0.0
+     },
+     "draw_plot": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "draw_summary": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     }
+    },
+    "required": [
+     "feed_mass_fractions",
+     "feed_tonnes_per_year"
+    ]
+   }
+  },
+  "tea_tornado": {
+   "name": "tea_tornado",
+   "description": "Rank which process and economic parameters move the TEA/LCA results of one solvent wash most, as a tornado plot. Use it when the user asks for a sensitivity or tornado analysis of the cost, capital, operating cost, energy or global warming potential of washing one polymer with one solvent, or which parameters matter most; for a mixed feed or a choice of pathway use optimize_waste_pathway instead, and for a single parameter swept over many values use analyze_tea_sensitivity. polymer and solvent name the wash (LDPE, HDPE, PET, PC or EVOH, and a solvent with a price and a life-cycle record); target_mass_percent (default 60 when omitted) and processing_capacity_mt_per_yr (default 20,000 when omitted) size the base plant and dissolution_temperature_c defaults to the solvent's recorded process temperature, so state the base you used. parameters lists what to vary: solvent_price_usd_per_kg, solvent_loss_pct, dissolution_capacity, processing_capacity_mt_per_yr, dissolution_temperature_c, precipitation_temperature_c, feedstock_distance_km, centrifuged_plastic_solvent_content_pct, target_mass_percent, labor_cost_usd_per_employee_yr, irr, operating_days, feedstock_price_usd_per_kg, natural_gas_price_usd_per_m3, maintenance, contingency or income_tax (omit it for the default set: solvent price, solvent loss, polymer loading, plant capacity, both temperatures, labor cost and irr), or any other numeric process field given a range. ranges maps a parameter to [low, high] in its own units and relative_range (for example 0.2) moves every parameter by plus and minus that fraction of its base; without either, each parameter takes the default range the result reports, so ask the user for ranges they care about. metrics picks what to rank: msp_usd_per_kg, gwp_kg_co2e_per_kg, tci_usd, aoc_usd_per_yr and total_energy_mj_per_kg (default the first two). process_overrides sets other base fields. Every parameter needs two simulations (about 12 seconds each, run only when confirm_live_tea is true; otherwise the tool says how many it needs and stops), and one parameter is moved at a time, so interactions are not shown. Set draw_plot to true to draw the tornado figure with a table of the values and open it in the user's image viewer (figure_file; if figure_note says it could not be drawn, say why). The results describe one simulated wash plant, gate to gate, not a pathway's profit and not a plant measurement.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "polymer": {
+      "type": "string"
+     },
+     "solvent": {
+      "type": "string"
+     },
+     "parameters": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "ranges": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "relative_range": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "metrics": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "target_mass_percent": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "processing_capacity_mt_per_yr": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "dissolution_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "energy_case": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "C1"
+     },
+     "process_overrides": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "confirm_live_tea": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "draw_plot": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     }
+    },
+    "required": [
+     "polymer",
+     "solvent"
+    ]
+   }
+  },
+  "lookup_hansen_parameters": {
+   "name": "lookup_hansen_parameters",
+   "description": "Look up curated Hansen parameters without predicting temperature behavior.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "material_names": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "material_type": {
+      "type": "string",
+      "enum": [
+       "polymer",
+       "solvent"
+      ]
+     },
+     "include_qualified_records": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     }
+    },
+    "required": [
+     "material_names",
+     "material_type"
+    ]
+   }
+  },
+  "screen_hansen_compatibility": {
+   "name": "screen_hansen_compatibility",
+   "description": "Compute RED, optionally joined to thermodynamics at one temperature. Omit solvent_names to screen DISSOLVE's",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "polymer_names": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "solvent_names": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "include_qualified_records": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "polymer_names"
+    ]
+   }
+  },
+  "lookup_glass_transition": {
+   "name": "lookup_glass_transition",
+   "description": "Search the checksummed Tg snapshot while preserving row provenance.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "polymer_query": {
+      "type": "string"
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 5
+     }
+    },
+    "required": [
+     "polymer_query"
+    ]
+   }
+  },
+  "list_thermal_evidence": {
+   "name": "list_thermal_evidence",
+   "description": "Describe exactly which thermal evidence modes are and are not deployed.",
+   "parameters": {
+    "type": "object",
+    "properties": {}
+   }
+  },
+  "analyze_numeric_samples": {
+   "name": "analyze_numeric_samples",
+   "description": "Analyze explicit numeric samples; never execute database names or SQL.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "series": {
+      "type": "object"
+     },
+     "analysis_type": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "summary",
+       "correlation",
+       "group_comparison",
+       "regression",
+       null
+      ],
+      "default": "summary"
+     },
+     "x_name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "y_name": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "correlation_method": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "pearson",
+       "spearman",
+       null
+      ],
+      "default": "pearson"
+     },
+     "confidence_level": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 0.95
+     }
+    },
+    "required": [
+     "series"
+    ]
+   }
+  },
+  "calculate": {
+   "name": "calculate",
+   "description": "Do arithmetic on tool values, one number or a whole column: difference (a-b), ratio (a/b), sum, product, percent_change, absolute; min, max, total, count of a; keep_above/at_least/below/at_most/between a threshold (returns what is kept and how many); round, or round down/up/to a step. Give values as lists (a=[189.0], b=[25.0]) or take a column of a stored result with a_from='handle:column', narrowed by a_where=['polymer=PVC','temperature_c>=25'] and labelled by labels_from='temperature_c' (b_from, b_where likewise; with labels_from, b is matched to a by label). A one-value b applies to every a. A column result comes back with a handle whose column 'value' can feed the next call. Never interpolates or fits.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "operation": {
+      "type": "string",
+      "enum": [
+       "difference",
+       "ratio",
+       "sum",
+       "product",
+       "percent_change",
+       "absolute",
+       "min",
+       "max",
+       "total",
+       "count",
+       "keep_above",
+       "keep_at_least",
+       "keep_below",
+       "keep_at_most",
+       "keep_between",
+       "round",
+       "round_down_to_step",
+       "round_up_to_step",
+       "round_to_step"
+      ]
+     },
+     "a": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "number"
+      }
+     },
+     "b": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "number"
+      }
+     },
+     "labels": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "a_from": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "b_from": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "labels_from": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "a_where": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "b_where": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "threshold": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "upper": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "step": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "decimals": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "operation"
+    ]
+   }
+  },
+  "screen_contaminant_leaching": {
+   "name": "screen_contaminant_leaching",
+   "description": "Screen leaching. Computed Δ may inform only with field_origin. Never write logd.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "target_polymer": {
+      "type": "string"
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ]
+     },
+     "other_polymers": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "solvents": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "max_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "swelling_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "swelling_max_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "dissolution_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "computed_deltas": {
+      "anyOf": [
+       {
+        "type": "array",
+        "items": {
+         "type": "object"
+        }
+       },
+       {
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "target_polymer",
+     "contaminants"
+    ]
+   }
+  },
+  "screen_contaminant_strap_removal": {
+   "name": "screen_contaminant_strap_removal",
+   "description": "Screen a swing with optional active swelling/dissolution/cooling proxies.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "target_polymer": {
+      "type": "string"
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ]
+     },
+     "other_polymers": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "solvents": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "max_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "swelling_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "swelling_max_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "dissolution_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "precipitation_threshold_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "target_polymer",
+     "contaminants"
+    ]
+   }
+  },
+  "compare_contaminant_removal_modes": {
+   "name": "compare_contaminant_removal_modes",
+   "description": "Compare removing contaminants from one polymer by STRAP (dissolve and precipitate) or by a leaching wash: one row per route and solvent, and the route a stated rule picks.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "target_polymer": {
+      "type": "string"
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ]
+     },
+     "other_polymers": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "solvents": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "max_temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "strict_maximum": {
+      "type": [
+       "boolean",
+       "null"
+      ],
+      "default": false
+     },
+     "swelling_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "swelling_max_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "dissolution_min_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "precipitation_threshold_wt_pct": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "target_polymer",
+     "contaminants"
+    ]
+   }
+  },
+  "screen_contaminant_partitioning": {
+   "name": "screen_contaminant_partitioning",
+   "description": "Screen PlastChem contaminants for leaching from one polymer: with one solvent, all of them, those named, whole families (phthalates, terephthalates, bisphenols, alkylphenols, antioxidants, UV stabilizers, benzophenones, aromatic amines, slip agents, salicylates, parabens, organophosphates, siloxanes and silanes, azo dyes, benzothiazoles), or a structural class by elements, functional groups or molecular weight; leave the solvent out (or list several) to rank every panel solvent for the named contaminants in one call; temperature_c (25-160 °C in 5 °C steps, default 25) sets the temperature of the logP, the miscibility regime and the polymer state, and above 25 °C solvents that boil at or below it are left out unless require_atmospheric is false (the liquid under pressure).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "polymer": {
+      "type": "string"
+     },
+     "solvent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 25.0
+     },
+     "elements": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "exclude_elements": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "functional_groups": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "mw_min_g_mol": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "mw_max_g_mol": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "polymer"
+    ]
+   }
+  },
+  "lookup_plastchem_contaminants": {
+   "name": "lookup_plastchem_contaminants",
+   "description": "Look up PlastChem contaminants by name, CAS number, InChIKey, abbreviation or family (phthalates, antioxidants, ...): each one's name, CAS number, InChIKey, SMILES, molecular weight and families, and whether the openCOSMO-RS release computed it; with a solvent, also its miscibility with that solvent and its logP between the solvent and every polymer at temperature_c (25-160 °C in 5 °C steps, default 25; a solvent that boils at or below it is refused unless require_atmospheric is false, for the liquid under pressure), no polymer needed (to rank every solvent for one polymer at once, call screen_contaminant_partitioning without a solvent).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ]
+     },
+     "solvent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "temperature_c": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "default": 25.0
+     },
+     "require_atmospheric": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "contaminants"
+    ]
+   }
+  },
+  "find_plastchem_contaminants": {
+   "name": "find_plastchem_contaminants",
+   "description": "Find PlastChem contaminants by structure: elements they contain (Cl, N, 'halogen'...) or lack, functional groups (ester, phenol, amine, phthalate ester...), and a molecular-weight range in g/mol, optionally within named contaminants or families.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "elements": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "exclude_elements": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "functional_groups": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "mw_min_g_mol": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "mw_max_g_mol": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "contaminants": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   }
+  },
+  "search_literature_corpus": {
+   "name": "search_literature_corpus",
+   "description": "Retrieve bounded, citable passages; the parent model authors the answer.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "knowledgebase": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "t5-indexed-unsealed"
+     },
+     "top_k": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 5
+     },
+     "retrieval_mode": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "sparse",
+       "dense",
+       "hybrid",
+       null
+      ],
+      "default": "hybrid"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   }
+  },
+  "inspect_literature_corpus": {
+   "name": "inspect_literature_corpus",
+   "description": "Inspect corpus state and retrieval quality without manufacturing prose.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "operation": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "status",
+       "chunk_quality",
+       "retrieval_comparison",
+       "query_expansion",
+       "document_similarity",
+       null
+      ],
+      "default": "status"
+     },
+     "knowledgebase": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "user-library"
+     },
+     "query": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   }
+  },
+  "search_scholarly_literature": {
+   "name": "search_scholarly_literature",
+   "description": "Search arXiv, Google Scholar, and/or Web of Science with bounded metadata.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "sources": {
+      "type": [
+       "array",
+       "null"
+      ],
+      "items": {
+       "type": "string"
+      }
+     },
+     "max_results": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 6
+     },
+     "year_low": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "year_high": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "knowledgebase": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "user-library"
+     },
+     "max_save": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 2
+     }
+    },
+    "required": [
+     "query"
+    ]
+   }
+  },
+  "search_patent_literature": {
+   "name": "search_patent_literature",
+   "description": "Search patents or retrieve a known patent through one explicit source.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": ""
+     },
+     "source": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "google_patents",
+       "patentsview",
+       null
+      ],
+      "default": "google_patents"
+     },
+     "patent_number": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "max_results": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 6
+     },
+     "after": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "before": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "assignee": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "knowledgebase": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "default": "user-library"
+     },
+     "max_save": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "default": 2
+     }
+    }
+   }
+  }
+ }
+}

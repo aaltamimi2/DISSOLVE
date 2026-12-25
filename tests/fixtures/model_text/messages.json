@@ -1,0 +1,751 @@
+{
+ "prompt_endings": {
+  "review": "\n\nCLI interaction mode: review. A tool's own defaults are not your assumptions: answer with them and name them. Ask before making consequential process assumptions the user did not specify.",
+  "auto": "\n\nCLI interaction mode: auto. Make reasonable process assumptions when needed and label them explicitly.",
+  "review, TEA switched off": "\n\nCLI interaction mode: review. A tool's own defaults are not your assumptions: answer with them and name them. Ask before making consequential process assumptions the user did not specify.\n\nTEA is switched off on this deployment: say that a cost, selling price or GWP cannot be computed here, and give the solubility, safety and separation answers the tools can.",
+  "auto, TEA switched off": "\n\nCLI interaction mode: auto. Make reasonable process assumptions when needed and label them explicitly.\n\nTEA is switched off on this deployment: say that a cost, selling price or GWP cannot be computed here, and give the solubility, safety and separation answers the tools can."
+ },
+ "exchanges": {
+  "TEA switched off": [
+   {
+    "role": "user",
+    "content": "How large is it?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call-1",
+      "name": "evaluate_process",
+      "args": {
+       "mode": "evaluate"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-1",
+    "name": "evaluate_process",
+    "content": {
+     "available": false,
+     "refusal": "tea_switched_off",
+     "name": "evaluate_process",
+     "detail": "TEA is switched off on this deployment: no cost, selling price or GWP can be computed here. rank_landscape still ranks planner routes (source=planner_routes)."
+    }
+   }
+  ],
+  "refusals, results and the round limit": [
+   {
+    "role": "user",
+    "content": "How large is it?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call-1",
+      "name": "calculate",
+      "args": {
+       "operation": "difference",
+       "a": [
+        189.0
+       ],
+       "b": [
+        25.0
+       ]
+      }
+     },
+     {
+      "id": "call-3",
+      "name": "calculate",
+      "args": {
+       "operation": "difference",
+       "a": [
+        189.0
+       ],
+       "b": [
+        25.0
+       ],
+       "colour": "red"
+      }
+     },
+     {
+      "id": "call-4",
+      "name": "no_such_tool",
+      "args": {}
+     },
+     {
+      "id": "call-5",
+      "name": "screen_contaminant_leaching",
+      "args": {
+       "contaminants": [
+        "PFOA"
+       ]
+      }
+     },
+     {
+      "id": "call-6",
+      "name": "search_literature_corpus",
+      "args": {
+       "query": "LDPE"
+      }
+     },
+     {
+      "id": "call-7",
+      "name": "compare_solvent_safety_at_conditions",
+      "args": {}
+     },
+     {
+      "id": "call-8",
+      "name": "result_read",
+      "args": {
+       "handle": "no-such-handle"
+      }
+     },
+     {
+      "id": "call-9",
+      "name": "solubility_query",
+      "args": {
+       "polymers": [
+        "LDPE"
+       ],
+       "solvents": [
+        "dodecanel"
+       ],
+       "temperatures": [
+        140.0
+       ]
+      }
+     },
+     {
+      "id": "call-10",
+      "name": "solubility_query",
+      "args": {
+       "polymers": [
+        "LDPE"
+       ],
+       "solvents": [
+        "dodecane"
+       ],
+       "temperatures": [
+        137.3
+       ]
+      }
+     },
+     {
+      "id": "call-11",
+      "name": "solubility_query",
+      "args": {
+       "polymers": [
+        "LDPE"
+       ],
+       "solvents": [
+        "dodecane"
+       ],
+       "temperatures": [
+        140.0
+       ]
+      }
+     },
+     {
+      "id": "call-12",
+      "name": "calculate",
+      "args": {
+       "operation": "difference",
+       "a": [
+        10.0,
+        12.5
+       ],
+       "b": [
+        5.0
+       ],
+       "labels": [
+        "25",
+        "30"
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-1",
+    "name": "calculate",
+    "content": {
+     "available": true,
+     "data": {
+      "tool_name": "calculate",
+      "success": true,
+      "operation": "difference",
+      "evidence_class": "calculated_from_supplied_values",
+      "inputs": {
+       "a": "typed in the call",
+       "b": "typed in the call"
+      },
+      "n_values": 1,
+      "note": "Arithmetic on the values supplied; it is exactly as right as they are.",
+      "formula": "a - b",
+      "a": 189.0,
+      "b": 25.0,
+      "result": 164.0
+     },
+     "source_basis": "calculated_from_supplied_values",
+     "reply_note": "1 call(s) identical to an earlier call in this reply were not run again"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-3",
+    "name": "calculate",
+    "content": {
+     "available": false,
+     "refusal": "unexpected_argument",
+     "tool": "calculate",
+     "unexpected": "colour",
+     "accepted": [
+      "operation",
+      "a",
+      "b",
+      "labels",
+      "a_from",
+      "b_from",
+      "labels_from",
+      "a_where",
+      "b_where",
+      "threshold",
+      "upper",
+      "step",
+      "decimals"
+     ],
+     "detail": "calculate takes no argument 'colour'; it accepts operation, a, b, labels, a_from, b_from, labels_from, a_where, b_where, threshold, upper, step, decimals."
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-4",
+    "name": "no_such_tool",
+    "content": {
+     "available": false,
+     "refusal": "unknown_tool",
+     "name": "no_such_tool"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-5",
+    "name": "screen_contaminant_leaching",
+    "content": {
+     "available": false,
+     "refusal": "missing_argument",
+     "tool": "screen_contaminant_leaching",
+     "missing": [
+      "target_polymer"
+     ],
+     "required": [
+      "target_polymer",
+      "contaminants"
+     ],
+     "detail": "screen_contaminant_leaching needs target_polymer; call it again with every required argument (target_polymer, contaminants)."
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-6",
+    "name": "search_literature_corpus",
+    "content": {
+     "available": false,
+     "refusal": "literature_tools_not_offered",
+     "name": "search_literature_corpus",
+     "literature_mode": "off"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-7",
+    "name": "compare_solvent_safety_at_conditions",
+    "content": {
+     "available": false,
+     "refusal": "no_upstream_candidates"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-8",
+    "name": "result_read",
+    "content": {
+     "available": false,
+     "refusal": "unknown_handle",
+     "handle": "no-such-handle"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-9",
+    "name": "solubility_query",
+    "content": {
+     "available": false,
+     "refusal": "unknown_solvents",
+     "data": {
+      "tool_name": "solubility_query",
+      "success": false,
+      "error": "Unsupported solvents: 'dodecanel'",
+      "error_code": "unknown_solvents",
+      "total": 0,
+      "offset": 0,
+      "returned": 0,
+      "field": "solvents",
+      "unsupported": [
+       "dodecanel"
+      ],
+      "unsupported_count": 1,
+      "available_count": 990,
+      "unsupported_solvent_details": [
+       {
+        "solvent_name": "dodecanel",
+        "solvent_identity_status": "not_found",
+        "fitted_model_status": "unavailable",
+        "known_solvent_identity": null
+       }
+      ]
+     },
+     "near_miss_solvents": []
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-10",
+    "name": "solubility_query",
+    "content": {
+     "available": false,
+     "refusal": "temperature_off_grid",
+     "data": {
+      "tool_name": "solubility_query",
+      "success": false,
+      "error": "Requested temperature(s) are not stored grid nodes: 137.3 C.",
+      "error_code": "temperature_off_grid",
+      "total": 0,
+      "offset": 0,
+      "returned": 0,
+      "field": "temperatures",
+      "off_grid_temperatures_c": [
+       137.3
+      ],
+      "off_grid_temperature_count": 1,
+      "nearest_grid_temperatures_c": [
+       {
+        "temperature_c": 137.3,
+        "nearest_nodes_c": [
+         135.0,
+         140.0
+        ]
+       }
+      ],
+      "available_grid_temperatures_c": [
+       25.0,
+       30.0,
+       35.0,
+       40.0,
+       45.0,
+       50.0,
+       55.0,
+       60.0,
+       65.0,
+       70.0,
+       75.0,
+       80.0,
+       85.0,
+       90.0,
+       95.0,
+       100.0,
+       105.0,
+       110.0,
+       115.0,
+       120.0,
+       125.0,
+       130.0,
+       135.0,
+       140.0,
+       145.0,
+       150.0,
+       155.0,
+       160.0
+      ]
+     }
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-11",
+    "name": "solubility_query",
+    "content": {
+     "available": true,
+     "data": {
+      "tool_name": "solubility_query",
+      "success": true,
+      "results": [
+       {
+        "polymer": "LDPE",
+        "solvent": "dodecane",
+        "solvent_name": "Dodecane",
+        "temperature_c": 140.0,
+        "solubility_pct": 92.52845825,
+        "boiling_point_c": 216.3,
+        "boiling_point_margin_c": 76.30000000000001,
+        "atmospheric_operation": true,
+        "ghs_signal_word": "Danger",
+        "is_clipped": false,
+        "clip_limit_wt_percent": 100.0,
+        "source_table": "extended_solubility"
+       }
+      ],
+      "total": 1,
+      "offset": 0,
+      "returned": 1,
+      "top_k": 50,
+      "has_more": false,
+      "next_offset": null,
+      "order_by": "solubility",
+      "descending": true,
+      "constraints": {
+       "min_solubility_pct": null,
+       "max_solubility_pct": null,
+       "require_atmospheric": false,
+       "min_boiling_point_margin_c": null
+      },
+      "selection": {
+       "polymers": [
+        "LDPE"
+       ],
+       "solvents": [
+        "dodecane"
+       ],
+       "temperatures_c": [
+        140.0
+       ],
+       "polymer_count": 1,
+       "solvent_count": 1,
+       "temperature_count": 1,
+       "duplicate_polymers_removed": 0,
+       "duplicate_solvents_removed": 0,
+       "duplicate_temperatures_removed": 0
+      },
+      "selected_cell_count": 1,
+      "stored_cell_count": 1,
+      "evaluable_cell_count": 1,
+      "unavailable_cell_count": 0,
+      "unavailable_counts": {
+       "off_grid_temperature": 0,
+       "not_measured": 0,
+       "measurement_rejected": 0,
+       "measurement_rejected_by_reason": {}
+      },
+      "exclusion_counts": {
+       "below_min_solubility_pct": 0,
+       "above_max_solubility_pct": 0,
+       "failed_atmospheric_requirement": 0,
+       "unknown_boiling_point_for_atmospheric_requirement": 0,
+       "below_min_boiling_point_margin_c": 0,
+       "unknown_boiling_point_for_margin_requirement": 0,
+       "failed_any_constraint": 0
+      },
+      "exclusion_counts_are_independent_predicate_failures": true,
+      "solubility_unit": "wt_pct_solution_concentration",
+      "solvent_scope": "all",
+      "solvent_scope_origin": "built_in",
+      "solvent_scope_n": 990
+     },
+     "source_basis": "cosmo_rs_grid"
+    }
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-12",
+    "name": "calculate",
+    "content": {
+     "available": true,
+     "data": {
+      "tool_name": "calculate",
+      "success": true,
+      "operation": "difference",
+      "evidence_class": "calculated_from_supplied_values",
+      "inputs": {
+       "a": "typed in the call",
+       "b": "typed in the call"
+      },
+      "n_values": 2,
+      "note": "Arithmetic on the values supplied; it is exactly as right as they are.",
+      "formula": "a - b",
+      "rows": [
+       {
+        "label": "25",
+        "a": 10.0,
+        "b": 5.0,
+        "value": 5.0
+       },
+       {
+        "label": "30",
+        "a": 12.5,
+        "b": 5.0,
+        "value": 7.5
+       }
+      ]
+     },
+     "source_basis": "calculated_from_supplied_values",
+     "handle": "HANDLE",
+     "total": 2
+    }
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call-1",
+      "name": "result_read",
+      "args": {
+       "handle": "HANDLE",
+       "offset": 1,
+       "limit": 1
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-1",
+    "name": "result_read",
+    "content": {
+     "available": true,
+     "source_basis": "calculated_from_supplied_values",
+     "handle": "HANDLE",
+     "total": 2,
+     "offset": 1,
+     "returned": 1,
+     "data": {
+      "rows": [
+       {
+        "label": "30",
+        "a": 12.5,
+        "b": 5.0,
+        "value": 7.5
+       }
+      ]
+     }
+    }
+   },
+   {
+    "role": "user",
+    "content": "You have used all 2 tool rounds for this question and cannot call tools again. Answer now from the tool results above only: give what they establish, say plainly what you could not check, and do not invent values."
+   }
+  ],
+  "a literature search": [
+   {
+    "role": "user",
+    "content": "How large is it?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call-1",
+      "name": "search_literature_corpus",
+      "args": {
+       "query": "LDPE yield",
+       "knowledgebase": "mine",
+       "retrieval_mode": "sparse"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-1",
+    "name": "search_literature_corpus",
+    "content": {
+     "available": true,
+     "data": {
+      "tool_name": "search_literature_corpus",
+      "success": true,
+      "analysis_type": "corpus_retrieval",
+      "query": "LDPE yield",
+      "knowledgebase": "mine",
+      "retrieval_mode": "sparse",
+      "dense_index_available": false,
+      "refuse_rule": "sparse_gated",
+      "hybrid_weights": {
+       "dense": 0.55,
+       "sparse": 0.4
+      },
+      "pair_reranker": null,
+      "query_encoder": null,
+      "result_count": 2,
+      "results": [
+       {
+        "citation_id": "C1",
+        "chunk_id": "c-2",
+        "paper_sha256": "abababababababababababababababababababababababababababababababab",
+        "title": "Fixture",
+        "source": null,
+        "url": null,
+        "doi": null,
+        "year": null,
+        "page": 2,
+        "section": "methods",
+        "section_origin": "parser_supplied",
+        "char_start": 0,
+        "char_end": 26,
+        "caption": null,
+        "basis": null,
+        "footnotes": null,
+        "excerpt": "The LDPE yield was 98 wt%.",
+        "excerpt_complete": true,
+        "sparse_score": 1.0,
+        "dense_score": 0.0,
+        "sparse_raw_score": 0.875469,
+        "query_idf_coverage": 1.0,
+        "floor": null,
+        "section_boost": 0.05,
+        "final_score": 1.05
+       },
+       {
+        "citation_id": "C2",
+        "chunk_id": "c-1",
+        "paper_sha256": "abababababababababababababababababababababababababababababababab",
+        "title": "Fixture",
+        "source": null,
+        "url": null,
+        "doi": null,
+        "year": null,
+        "page": 1,
+        "section": "methods",
+        "section_origin": "parser_supplied",
+        "char_start": 0,
+        "char_end": 36,
+        "caption": null,
+        "basis": null,
+        "footnotes": null,
+        "excerpt": "LDPE dissolves in dodecane at 145 C.",
+        "excerpt_complete": true,
+        "sparse_score": 0.208256,
+        "dense_score": 0.0,
+        "sparse_raw_score": 0.182322,
+        "query_idf_coverage": 0.208256,
+        "floor": null,
+        "section_boost": 0.05,
+        "final_score": 0.258256
+       }
+      ],
+      "top_score": 1.05,
+      "coverage_star": 1.0,
+      "floor": null,
+      "literature_gate": "off",
+      "low_retrieval_confidence": false,
+      "evidence_scope": "retrieved_corpus_passages",
+      "warnings": [
+       "Cite passage identifiers and distinguish retrieved text from independent experimental validation.",
+       "Validation or external-test results in a passage are author-reported and were not independently reproduced by DISSOLVE.",
+       "Absence from the returned passages is not evidence that the corpus contains no relevant document."
+      ],
+      "answer_rule": "Answer only from these passages. If they do not establish every element the question asks for, say that the corpus passages do not support an answer, and do not answer from general knowledge."
+     },
+     "source_basis": "provider_metadata"
+    }
+   }
+  ],
+  "the strict check of its passages": [
+   {
+    "role": "user",
+    "content": "You check whether retrieved passages contain everything needed to answer a question, before any answer is written.\n\n1. List every element the question requests: each value, fact or relationship, for the material, property and conditions the question names. Split compound requests into separate elements.\n2. For each element, give the ids of the passages that state it for exactly that material and those conditions, or an empty list if no passage does. A passage about the right material but a different property, condition or value does not state the element. Topically similar text does not count.\nJudge only from the passage text; use no outside knowledge and no tools.\n\nReply with only this JSON object: {\"elements\": [{\"element\": \"short phrase\", \"passage_ids\": [\"P2\"]}]}\n\nQUESTION:\nHow large is it?\n\nPASSAGES:\n[P1] (Fixture, page 2)\nThe LDPE yield was 98 wt%.\n\n[P2] (Fixture, page 1)\nLDPE dissolves in dodecane at 145 C.\n"
+   }
+  ],
+  "a literature search the strict check refused": [
+   {
+    "role": "user",
+    "content": "How large is it?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call-1",
+      "name": "search_literature_corpus",
+      "args": {
+       "query": "LDPE yield",
+       "knowledgebase": "mine",
+       "retrieval_mode": "sparse"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call-1",
+    "name": "search_literature_corpus",
+    "content": {
+     "available": true,
+     "data": {
+      "tool_name": "search_literature_corpus",
+      "success": true,
+      "analysis_type": "corpus_retrieval",
+      "query": "LDPE yield",
+      "knowledgebase": "mine",
+      "retrieval_mode": "sparse",
+      "dense_index_available": false,
+      "refuse_rule": "sparse_gated",
+      "hybrid_weights": {
+       "dense": 0.55,
+       "sparse": 0.4
+      },
+      "pair_reranker": null,
+      "query_encoder": null,
+      "result_count": 0,
+      "results": [],
+      "top_score": 0.0,
+      "coverage_star": 1.0,
+      "floor": null,
+      "literature_gate": "off",
+      "low_retrieval_confidence": true,
+      "evidence_scope": "retrieved_corpus_passages",
+      "warnings": [
+       "Cite passage identifiers and distinguish retrieved text from independent experimental validation.",
+       "Validation or external-test results in a passage are author-reported and were not independently reproduced by DISSOLVE.",
+       "Absence from the returned passages is not evidence that the corpus contains no relevant document."
+      ],
+      "reason": "verified_insufficient",
+      "message": "The verifier found that the retrieved passages do not establish every requested element. Tell the user the corpus does not support an answer.",
+      "verification": {
+       "rule": "strict",
+       "verdict": "UNSUPPORTED",
+       "depth_used": null,
+       "checks": [
+        {
+         "depth": 5,
+         "passages": 2,
+         "verdict": "UNSUPPORTED",
+         "calls": 1
+        }
+       ]
+      },
+      "answer_rule": "Answer only from these passages. If they do not establish every element the question asks for, say that the corpus passages do not support an answer, and do not answer from general knowledge."
+     },
+     "source_basis": "provider_metadata"
+    }
+   }
+  ],
+  "a compacted chat": [
+   {
+    "role": "assistant",
+    "content": "Summary (do not continue the conversation, do not answer questions):\n- Polymers in play: LDPE, PP\n- Temperatures in play: 140.0\n- Live handles: calm-blue-cat (total=1, tool=solubility_query, source_basis=cosmo_rs_grid)\n- Numbers already reported: 92.5 (source_basis=cosmo_rs_grid, handle=calm-blue-cat), 164.0 (source_basis=calculated_from_supplied_values)"
+   },
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ]
+ }
+}
