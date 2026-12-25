@@ -3090,197 +3090,122 @@ def _live_cited_package_provenance(path: str) -> tuple[dict[str, Any], Optional[
     return provenance, None
 
 
+def _unavailable(reason: str, detail: str, provenance_status: str = "", **provenance: Any) -> dict[str, Any]:
+    """The status of an engine that cannot run, with what is known of its sources and how far they were verified."""
+    status = {"available": False, "reason": reason, "detail": detail}
+    if provenance_status:
+        status["live_provenance"] = {"status": provenance_status, **provenance}
+    return status
+
+
+def _process_model_problem(provenance: Mapping[str, Any]) -> tuple[str, str]:
+    """The reason a process model was not accepted, and how far it was verified."""
+    if provenance.get("expected_process_model_sha256") is None:
+        return "cache_provenance_missing", "unverifiable"
+    if provenance.get("unreadable_source"):
+        return "process_model_unreadable", "unverifiable"
+    if provenance.get("process_model_sha256") is None:
+        return "process_model_missing", "unverifiable"
+    return "process_model_checksum_mismatch", "mismatch"
+
+
+def _handshake_status(verified: dict[str, Any]) -> dict[str, Any]:
+    """The last check: a worker started as a run starts it, and refusing a polymer it has no model for."""
+    handshake = live_child_handshake({"status": "verified", **verified})
+    error_type = handshake.get("error_type")
+    started = _child_handshake_started(handshake)
+    provenance = {
+        **verified,
+        "child_handshake_target": LIVE_CHILD_HANDSHAKE_TARGET,
+        "child_handshake_error_type": error_type,
+        "child_handshake_ok": started,
+    }
+    if started:
+        return {
+            "available": True,
+            "reason": None,
+            "detail": f"subprocess engine ready; child handshake {LIVE_CHILD_HANDSHAKE_TARGET} {error_type}",
+            "live_provenance": {"status": "verified", **provenance},
+        }
+    error = str(handshake.get("error") or error_type or "")
+    return _unavailable(
+        "invalid_worker_output" if error_type == "invalid_worker_output" else "worker_child_handshake_failed",
+        "Live worker child did not start. Readiness launches the documented runpy path with refused target "
+        f"{LIVE_CHILD_HANDSHAKE_TARGET}; expected named JSON unsupported_live_target, got {error_type!r}"
+        + (f": {error[:300]}" if error else "."),
+        "unverifiable", **provenance,
+    )
+
+
 def live_engine_status() -> dict[str, Any]:
+    """Whether a live run can start now, and if not the first thing that is missing or does not match."""
     plastics = tea_polymer_parameters.resolve_plastics_path()
     path = str(plastics) if plastics is not None else ""
     configured_python = bool(_configured_tea_python())
     worker_python = _tea_worker_python()
     if not configured_python and sys.version_info < (3, 12):
-        return {
-            "available": False, "reason": "python_version",
-            "detail": (
-                "Live BioSTEAM execution requires Python 3.12 or newer. "
-                f"This process is Python {platform.python_version()}. "
-                "Build the worker environment with ./dissolve (.venv-tea: "
-                "requirements-tea.txt, biosteam==2.52.17, thermosteam==0.52.16) "
-                "or set DISSOLVE_TEA_PYTHON to one, and put unpublished plastics "
-                "0.1.4 in vendor/plastics or DISSOLVE_PLASTICS_PATH. "
-                "Public plastics 0.1.3 is incompatible."
-            ),
-        }
+        return _unavailable(
+            "python_version",
+            "Live BioSTEAM execution requires Python 3.12 or newer. "
+            f"This process is Python {platform.python_version()}. "
+            "Build the worker environment with ./dissolve (.venv-tea: "
+            "requirements-tea.txt, biosteam==2.52.17, thermosteam==0.52.16) "
+            "or set DISSOLVE_TEA_PYTHON to one, and put unpublished plastics "
+            "0.1.4 in vendor/plastics or DISSOLVE_PLASTICS_PATH. "
+            "Public plastics 0.1.3 is incompatible.",
+        )
     if configured_python and shutil.which(worker_python) is None:
-        return {
-            "available": False, "reason": "worker_interpreter_missing",
-            "detail": (
-                f"{_TEA_WORKER_PYTHON_ENV} must identify an executable "
-                "Python interpreter."
-            ),
-        }
+        return _unavailable(
+            "worker_interpreter_missing",
+            f"{_TEA_WORKER_PYTHON_ENV} must identify an executable Python interpreter.",
+        )
     if not path:
-        return {
-            "available": False, "reason": "plastics_path_required",
-            "detail": (
-                "Set DISSOLVE_PLASTICS_PATH to the hash-verifiable unpublished "
-                "plastics model root."
-            ),
-        }
-    model_provenance, model_error = _live_process_model_provenance(path)
+        return _unavailable(
+            "plastics_path_required",
+            "Set DISSOLVE_PLASTICS_PATH to the hash-verifiable unpublished plastics model root.",
+        )
+    known, model_error = _live_process_model_provenance(path)
     if model_error:
-        if model_provenance.get("expected_process_model_sha256") is None:
-            reason = "cache_provenance_missing"
-            provenance_status = "unverifiable"
-        elif model_provenance.get("unreadable_source"):
-            reason = "process_model_unreadable"
-            provenance_status = "unverifiable"
-        elif model_provenance.get("process_model_sha256") is None:
-            reason = "process_model_missing"
-            provenance_status = "unverifiable"
-        else:
-            reason = "process_model_checksum_mismatch"
-            provenance_status = "mismatch"
-        return {
-            "available": False,
-            "reason": reason,
-            "detail": model_error,
-            "live_provenance": {
-                "status": provenance_status,
-                **model_provenance,
-            },
-        }
-    cited_provenance, cited_error = _live_cited_package_provenance(path)
+        reason, verified = _process_model_problem(known)
+        return _unavailable(reason, model_error, verified, **known)
+    cited, cited_error = _live_cited_package_provenance(path)
+    known = {**known, **cited}
     if cited_error:
-        return {
-            "available": False,
-            "reason": cited_provenance.get("unreadable_reason")
-            or "cited_package_source_missing",
-            "detail": cited_error,
-            "live_provenance": {
-                "status": "unverifiable",
-                **model_provenance,
-                **cited_provenance,
-            },
-        }
-    model_provenance = {**model_provenance, **cited_provenance}
+        return _unavailable(
+            cited.get("unreadable_reason") or "cited_package_source_missing", cited_error, "unverifiable", **known,
+        )
     try:
         expected_versions = _expected_live_runtime_versions()
     except RuntimeError as error:
-        return {
-            "available": False, "reason": "cache_provenance_missing",
-            "detail": str(error),
-            "live_provenance": {"status": "unverifiable", **model_provenance},
-        }
+        return _unavailable("cache_provenance_missing", str(error), "unverifiable", **known)
+    known["expected_runtime_versions"] = expected_versions
     resolved_versions, probe_error = _probe_live_runtime_versions(worker_python)
     if probe_error:
-        return {
-            "available": False, "reason": "worker_environment_probe_failed",
-            "detail": probe_error,
-            "live_provenance": {
-                "status": "unverifiable",
-                **model_provenance,
-                "expected_runtime_versions": expected_versions,
-            },
-        }
+        return _unavailable("worker_environment_probe_failed", probe_error, "unverifiable", **known)
     assert resolved_versions is not None
-    runtime_without_worker = {
-        **model_provenance,
-        "expected_runtime_versions": expected_versions,
-        "resolved_runtime_versions": resolved_versions,
-    }
+    known["resolved_runtime_versions"] = resolved_versions
     if not _python_meets_live_requirement(resolved_versions["python"]):
-        return {
-            "available": False,
-            "reason": "python_version",
-            "detail": (
-                "Live BioSTEAM execution requires Python 3.12 or newer. "
-                f"DISSOLVE_TEA_PYTHON resolved Python "
-                f"{resolved_versions['python']}."
-            ),
-            "live_provenance": {
-                "status": "mismatch",
-                **runtime_without_worker,
-            },
-        }
-    mismatches = {
-        name: {
-            "expected": expected_versions[name],
-            "resolved": resolved_versions[name],
-        }
-        for name in expected_versions
-        if resolved_versions[name] != expected_versions[name]
-    }
-    worker_provenance, worker_error = _tea_worker_source_provenance()
-    if worker_error:
-        return {
-            "available": False,
-            "reason": "worker_source_unreadable",
-            "detail": worker_error,
-            "live_provenance": {
-                "status": "unverifiable",
-                **runtime_without_worker,
-                **worker_provenance,
-            },
-        }
-    live_runtime = {
-        **runtime_without_worker,
-        **worker_provenance,
-    }
-    live_provenance = {
-        "status": "mismatch" if mismatches else "verified",
-        **live_runtime,
-    }
-    if mismatches:
-        return {
-            "available": False, "reason": "runtime_version_mismatch",
-            "detail": (
-                "Live BioSTEAM dependency versions do not match the admitted "
-                "TEA cache: " + "; ".join(
-                    f"{name} expected {values['expected']}, resolved "
-                    f"{values['resolved']}"
-                    for name, values in mismatches.items()
-                ) + "."
-            ),
-            "live_provenance": live_provenance,
-        }
-    handshake = live_child_handshake(live_provenance)
-    live_provenance = {
-        **live_provenance,
-        "child_handshake_target": LIVE_CHILD_HANDSHAKE_TARGET,
-        "child_handshake_error_type": handshake.get("error_type"),
-        "child_handshake_ok": _child_handshake_started(handshake),
-    }
-    if not live_provenance["child_handshake_ok"]:
-        reason = (
-            "invalid_worker_output"
-            if handshake.get("error_type") == "invalid_worker_output"
-            else "worker_child_handshake_failed"
+        return _unavailable(
+            "python_version",
+            "Live BioSTEAM execution requires Python 3.12 or newer. "
+            f"DISSOLVE_TEA_PYTHON resolved Python {resolved_versions['python']}.",
+            "mismatch", **known,
         )
-        error = str(handshake.get("error") or handshake.get("error_type") or "")
-        return {
-            "available": False,
-            "reason": reason,
-            "detail": (
-                "Live worker child did not start. Readiness launches the "
-                "documented runpy path with refused target "
-                f"{LIVE_CHILD_HANDSHAKE_TARGET}; expected named JSON "
-                "unsupported_live_target, got "
-                f"{handshake.get('error_type')!r}"
-                + (f": {error[:300]}" if error else ".")
-            ),
-            "live_provenance": {
-                **live_provenance,
-                "status": "unverifiable",
-            },
-        }
-    return {
-        "available": True,
-        "reason": None,
-        "detail": (
-            "subprocess engine ready; child handshake "
-            f"{LIVE_CHILD_HANDSHAKE_TARGET} "
-            f"{handshake.get('error_type')}"
-        ),
-        "live_provenance": live_provenance,
-    }
+    worker, worker_error = _tea_worker_source_provenance()
+    known.update(worker)
+    if worker_error:
+        return _unavailable("worker_source_unreadable", worker_error, "unverifiable", **known)
+    mismatches = [
+        f"{name} expected {expected}, resolved {resolved_versions[name]}"
+        for name, expected in expected_versions.items() if resolved_versions[name] != expected
+    ]
+    if mismatches:
+        return _unavailable(
+            "runtime_version_mismatch",
+            "Live BioSTEAM dependency versions do not match the admitted TEA cache: " + "; ".join(mismatches) + ".",
+            "mismatch", **known,
+        )
+    return _handshake_status(known)
 
 
 # Live BioSTEAM never runs in this process. The 3.12 interpreter is a
@@ -5331,6 +5256,26 @@ def _check_evaluate_process_mode(mode: str, order: str) -> None:
         )
 
 
+def _refuse_extra_arguments(mode: str, kwargs: Mapping[str, Any], home_modes: Mapping[str, str]) -> None:
+    """Refuse what an engine's own arguments did not take: what another mode reads, else what no mode knows."""
+    elsewhere = {name: home_modes[name] for name in home_modes if name in kwargs}
+    if elsewhere:
+        modes = list(dict.fromkeys(elsewhere.values()))
+        raise _ScenarioInputError(
+            f"These arguments are not applicable in {mode} mode.",
+            error_code="not_applicable_in_mode",
+            mode=mode,
+            inapplicable_fields=list(elsewhere),
+            applicable_mode_by_field=elsewhere,
+            **({"applicable_mode": modes[0]} if len(modes) == 1 else {}),
+        )
+    if kwargs:
+        raise _ScenarioInputError(
+            "unknown extra argument", error_code="unknown_process_field",
+            extra_keys=sorted(str(name) for name in kwargs),
+        )
+
+
 def _refuse_inapplicable(
     mode: str, fields: Sequence[str], message: str, *, applicable_mode: Optional[str] = None,
 ) -> None:
@@ -6443,44 +6388,8 @@ def evaluate_tea_lca_scenarios(
     a screening payload.
     """
     tool = "evaluate_tea_lca_scenarios"
-    inapplicable = [
-        name for name in _INAPPLICABLE_ON_EVALUATE if name in kwargs
-    ]
-    leftover = {
-        name: kwargs[name]
-        for name in kwargs
-        if name not in _INAPPLICABLE_ON_EVALUATE
-    }
-    if inapplicable:
-        modes = list(dict.fromkeys(
-            _INAPPLICABLE_ON_EVALUATE[name] for name in inapplicable
-        ))
-        details: dict[str, Any] = {
-            "mode": "evaluate",
-            "inapplicable_fields": inapplicable,
-            "applicable_mode_by_field": {
-                name: _INAPPLICABLE_ON_EVALUATE[name] for name in inapplicable
-            },
-        }
-        if len(modes) == 1:
-            details["applicable_mode"] = modes[0]
-        return tool_error(
-            tool,
-            "These arguments are not applicable in evaluate mode.",
-            error_code="not_applicable_in_mode",
-            **details,
-        )
-    if leftover:
-        extra = sorted(str(name) for name in leftover)
-        return tool_error(
-            tool,
-            "unknown extra argument",
-            error_code="unknown_process_field",
-            extra_keys=extra,
-        )
-    field_origin = None
-    field_origins = None
     try:
+        _refuse_extra_arguments("evaluate", kwargs, _INAPPLICABLE_ON_EVALUATE)
         scenarios, field_origin, field_origins = _compose_evaluate_scenarios(
             scenarios, screening_shortlist, held_process_basis, handle, row_id,
         )
@@ -7821,41 +7730,10 @@ def analyze_tea_sensitivity(
     Unknown leftover extras refuse unknown_process_field.
     """
     tool = "analyze_tea_sensitivity"
-    inapplicable = [
-        name for name in _INAPPLICABLE_ON_SENSITIVITY if name in kwargs
-    ]
-    leftover = {
-        name: kwargs[name]
-        for name in kwargs
-        if name not in _INAPPLICABLE_ON_SENSITIVITY
-    }
-    if inapplicable:
-        modes = list(dict.fromkeys(
-            _INAPPLICABLE_ON_SENSITIVITY[name] for name in inapplicable
-        ))
-        details: dict[str, Any] = {
-            "mode": "sensitivity",
-            "inapplicable_fields": inapplicable,
-            "applicable_mode_by_field": {
-                name: _INAPPLICABLE_ON_SENSITIVITY[name] for name in inapplicable
-            },
-        }
-        if len(modes) == 1:
-            details["applicable_mode"] = modes[0]
-        return tool_error(
-            tool,
-            "These arguments are not applicable in sensitivity mode.",
-            error_code="not_applicable_in_mode",
-            **details,
-        )
-    if leftover:
-        extra = sorted(str(name) for name in leftover)
-        return tool_error(
-            tool,
-            "unknown extra argument",
-            error_code="unknown_process_field",
-            extra_keys=extra,
-        )
+    try:
+        _refuse_extra_arguments("sensitivity", kwargs, _INAPPLICABLE_ON_SENSITIVITY)
+    except _ScenarioInputError as error:
+        return _refusal(tool, error)
     field = _SCENARIO_ALIASES.get(
         str(parameter or "").strip(), str(parameter or "").strip(),
     )
