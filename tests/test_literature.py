@@ -197,11 +197,9 @@ def test_a1l_two_serving_queries_share_unit_sparse_and_differ_in_raw():
     ])
     neural = research._search_index(index, "neural", 3, "sparse")
     polymer = research._search_index(index, "polymer", 3, "sparse")
-    assert neural and polymer
     assert neural[0]["sparse_score"] == 1.0
     assert polymer[0]["sparse_score"] == 1.0
     assert neural[0]["sparse_raw_score"] != polymer[0]["sparse_raw_score"]
-    assert "sparse_raw_score" in neural[0]
 
 
 def test_a1l_live_rows_ident_search_index(monkeypatch, tmp_path):
@@ -362,8 +360,6 @@ def test_a2a4_the_tool_gives_the_floor_and_the_coverage_with_every_result(monkey
 
 # --- from test_canonical_document.py: C2: one-paper canonical document. Tiny fixtures. Not the probe PDF.
 _HEADING_FILL = document_parse._HEADING_FILL_KEY
-
-
 _TEMP_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°\s*C")
 
 
@@ -499,8 +495,6 @@ def test_c22_table_span_is_the_table_block_not_the_whole_document():
     assert table["char_end"] == table_blocks[0]["char_end"]
     span = doc["canonical_text"][table["char_start"]:table["char_end"]]
     assert span == table_blocks[0]["text"]
-    assert span != doc["canonical_text"]
-    assert (table["char_start"], table["char_end"]) != (0, len(doc["canonical_text"]))
     for cell in ("polymer", "wt", "PX", "99.01"):
         assert cell in span
     assert span.startswith("[TABLE T1 page=1]")
@@ -525,19 +519,11 @@ def test_c24_heading_origin_stamped_section_path_not_outward():
         ),
     ])
     doc = document_parse.build_canonical_document(parsed)
-    heading, body, caption = doc["blocks"]
-    assert heading["nearest_preceding_heading"] == ["Methods"]
-    assert heading["nearest_preceding_heading_origin"] == "parser_supplied"
-    assert body["nearest_preceding_heading_origin"] == "inherited_from_stack"
-    assert caption["caption_ref_origin"] == "bound"
-    assert body["caption_ref_origin"] == "unbound"
-    for block in doc["blocks"]:
-        assert "section_path" not in block
-        assert block["nearest_preceding_heading_origin"] in {
-            "parser_supplied", "inherited_from_stack",
-        }
-        assert block["nearest_preceding_heading_origin"] != "numbering_inferred"
-        assert block["caption_ref_origin"] != "reconstructed"
+    assert [block["nearest_preceding_heading"] for block in doc["blocks"]] == [["Methods"]] * 3
+    assert [block["nearest_preceding_heading_origin"] for block in doc["blocks"]] == [
+        "parser_supplied", "inherited_from_stack", "inherited_from_stack"]
+    assert [block["caption_ref_origin"] for block in doc["blocks"]] == ["unbound", "unbound", "bound"]
+    assert not any("section_path" in block for block in doc["blocks"])
     assert "section_path_is_provenance" not in doc
     assert doc["normalization"]["applied_during_build"] is True
     assert doc["normalization"]["post_pass"] is False
@@ -595,7 +581,6 @@ def test_picture_and_claim_store_as_other_not_figure():
     doc = document_parse.build_canonical_document(parsed)
     kinds = [b["kind"] for b in doc["blocks"]]
     assert kinds == ["other", "other"]
-    assert "figure" not in kinds
 
 
 def test_canonical_build_refuses_a_block_without_its_heading_stamp():
@@ -672,7 +657,6 @@ def test_parser_supplied_section_may_be_served(monkeypatch, tmp_path):
     assert heading_chunks[0]["section"] == heading["text"]
 
 
-# --- from test_chunk_strategies.py: C6: S0–S5 chunkers and the one-paper scorer. Tiny fixtures. Not C3.
 # --- from test_corpus.py: corpus.py: the T5 build-and-grow path, on synthetic canonical documents (no papers needed).
 SHA_A, SHA_B, SHA_C = "a" * 64, "b" * 64, "c" * 64
 
@@ -926,20 +910,10 @@ CENSUS = AUDIT / "corpus/CENSUS.v1.json"
 MANIFEST = AUDIT / "corpus/CANONICAL_MANIFEST.v1.json"
 CANON_DIR = AUDIT / "corpus/canonical"
 PARSED_DIR = AUDIT / "corpus/parsed"
-
-
 PROBE_SHA = "1af857ee2e8299d6d0a586216ead5109a9b4293505585edf76da3bca9772ad21"
-
-
 PATENT_SHA = "b95603201907ce4de4f4a62671d0ba8c20879b723da7b15fee5d8af2fa2f199f"
-
-
 SCREENING_SHA = "74a97bb76eb805256d49c3ce07b42cca2357415b634e8f1d70873d9c92c05462"
-
-
 C1_CEILING_BYTES = 3_501_953_024
-
-
 START_HEADROOM_BYTES = 512 * 1024 * 1024
 
 
@@ -1069,8 +1043,6 @@ def test_c35_start_guard_and_recorded_breaches():
 
 # --- from test_dense_retrieval_d1.py: D-1 hybrid wiring. Constructed queries only. No gold rates.
 PLANT = "PLANTZXQTOKEN"
-
-
 ABSENT_SUBJECT = "ZXQKRYPTONITE ZXUNOBTAINIUM ZXREGOLITHQ"
 
 
@@ -1330,8 +1302,6 @@ def test_picture_item_with_text_is_other_not_paragraph():
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
     assert kinds == ["other"]
-    assert "paragraph" not in kinds
-    assert "figure" not in kinds
     assert parsed["blocks"][0]["text"] == "solubility curve"
 
 
@@ -1345,9 +1315,8 @@ def test_normalize_keeps_table_kind_not_other():
         _acquire(), _bridge([table]), parsed_at="2026-08-20T00:00:00+00:00",
     )
     kinds = [block["kind"] for block in parsed["blocks"]]
-    assert "table" in kinds
-    assert "other" not in kinds
-    table_block = next(block for block in parsed["blocks"] if block["kind"] == "table")
+    assert kinds == ["table"]
+    (table_block,) = parsed["blocks"]
     assert "42" in table_block["text"]
     assert parsed["tables"][0]["row_count"] == 2
     assert parsed["parser_backend"] == "docling"
@@ -1462,11 +1431,7 @@ def test_docling_parse_keeps_a_named_docling_success(monkeypatch, pdf, no_pypdf)
 
 # --- from test_table_rebind.py: C7b: footnote-and-caption re-attachment. Constructed fixtures. Gold v1 unmoved.
 TOKEN_V = "CELLVALUE"
-
-
 TOKEN_BASIS = "BASISLINE"
-
-
 TOKEN_NOTE = "FOOTNOTEZXQ"
 
 
@@ -1557,23 +1522,11 @@ def test_t5_body_only_text_drops_the_rebound(monkeypatch, tmp_path):
 
 # --- from test_bge_fusion.py: Synthetic BGE10 fusion and public retrieval-diagnostic tests. No real corpus.
 PRODUCT_KB = "t5-indexed-unsealed"
-
-
 INDEPENDENT_KB = "synth-user-lib"
-
-
 QUERY = "zympoly"
-
-
 UNCHANGED_FLOOR = 0.3698406656908355
-
-
 MATCH_TEXT = "zympoly solventblend"
-
-
 NOMATCH_TEXT = "solventblend only"
-
-
 MINILM_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
@@ -1845,7 +1798,6 @@ class TestBgeFusion:
             [1.0, 2.0, 3.0, 0.0],
         )
         assert _ids(rows) == ["c0", "c2", "c1"]
-        assert "c3" not in _ids(rows)
         eligible_dense = _zscores([0.9, 0.2, 0.1])
         eligible_sparse = _zscores([1.0, 2.0, 3.0])
         assert rows[0]["dense_score"] == round(eligible_dense[0], 6)
@@ -2156,9 +2108,6 @@ class TestBgeFusion:
 
 
 # --- from test_bge_reranker.py: Synthetic BGE pair-reranker and RRF60 tests. No real model or cache.
-BGE_QUERY_PREFIX = research._BGE_QUERY_INSTRUCTION
-
-
 PINNED_REVISION = "2cfc18c9415c912f9d8155881c133215df768a70"
 
 
@@ -2462,11 +2411,9 @@ class TestBgeReranker:
         scored_passages = [passage for _q, passages, _kw in FakeTokenizer.encode_calls for passage in passages]
         assert [len(call[1]) for call in FakeTokenizer.encode_calls] == [8, 8, 4]
         assert scored_passages == [f"p{i:02d}" for i in range(24, 4, -1)]
-        assert "p04" not in scored_passages
         assert rrf_calls and len(rrf_calls[0][0]) == 20
         assert rrf_calls[0][0] == [f"c{i:02d}" for i in range(24, 4, -1)]
         assert set(rrf_calls[0][0]) == set(rrf_calls[0][1])
-        assert "c04" not in rrf_calls[0][0]
         assert len(rows) == 5
         assert "c04" not in _ids(rows)
         assert "c00" not in _ids(rows)
@@ -2715,7 +2662,6 @@ class TestBgeReranker:
         )
         expected = passage_ranking.chunk_sparse_corpus(chunk)
         assert expected == "REBOUND-ONLY"
-        assert expected != "BODY-ONLY"
         backend = PairBackend(logits_by_passage={expected: 1.5, "BODY-ONLY": 9.0, "TEXT-ONLY": 8.0})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, chunk, 0.0)]
@@ -2724,30 +2670,16 @@ class TestBgeReranker:
         queries, passages, _kwargs = FakeTokenizer.encode_calls[0]
         assert passages == [expected]
         assert queries == [QUERY]
-        assert not any(text.startswith(BGE_QUERY_PREFIX) for text in queries)
-        assert BGE_QUERY_PREFIX not in queries[0]
         assert out[0][0] == 1.5
 
 
 # --- from test_embedding_recipe.py: Synthetic encoder identity and in-memory embedding tests. No real model.
 BGE_MODEL = research._BGE_MODEL_ID
-
-
 BGE_DIM = research._BGE_DIM
-
-
 BGE_REVISION = research._BGE_ENCODER_REVISION
-
-
 BGE_QUERY = research._BGE_QUERY_INSTRUCTION
-
-
 TEXT_A = "zympoly passage solventblend"
-
-
 TEXT_B = "helioxane passage solventblend"
-
-
 KB = "synth-embed-lib"
 
 
@@ -2875,12 +2807,9 @@ class TestEmbeddingRecipe:
         assert inits[0][1] == (BGE_MODEL,)
         assert inits[0][2] == {"revision": BGE_REVISION, "device": "cpu"}
         assert len(encodes) == 1
-        received = encodes[0][1][0]
-        assert [item.encode("utf-8") for item in received] == [item.encode("utf-8") for item in prepared]
+        assert encodes[0][1][0] == prepared  # as they are: the query instruction is not for passages
         assert encodes[0][2] == {"normalize_embeddings": True, "show_progress_bar": False}
-        assert all(not item.startswith(BGE_QUERY) for item in received)
         assert vectors == [_axis_unit(BGE_DIM, 0), _axis_unit(BGE_DIM, 1)]
-        assert inits[0][1][0] != MINILM_MODEL
 
     def test_output_rounds_to_eight_decimals(self, monkeypatch):
         raw = 0.123456789123
@@ -2962,16 +2891,10 @@ class TestEmbeddingRecipe:
             assert research._unit_vectors([row(refused)], 1) is None
 
 
-# --- from test_manifest_failclosed.py: Synthetic fail-closed tests for canonical product manifest and sidecar load.
+# --- from test_manifest_failclosed.py and test_profile_routing.py: the served release, named by its manifest. No real corpus.
 SIDECAR_KB = "t5-promoted-unsealed"
-
-
 INDEX_SCHEMA = "dissolve.literature-index.v1"
-
-
 INDEPENDENT_CHUNK = "synth-independent-chunk"
-
-
 INDEPENDENT_TEXT = "zympoly independent solventblend"
 
 
@@ -3020,19 +2943,13 @@ def _write_gzip_json(path: Path, payload: object) -> None:
         json.dump(payload, handle)
 
 
-def _public_search(query: str = QUERY, knowledgebase: str = PRODUCT_KB) -> dict:
+def _public_search() -> dict:
     return parse_tool_result(
-        research.search_literature_corpus(
-            query,
-            knowledgebase=knowledgebase,
-            top_k=5,
-            retrieval_mode="sparse",
-        )
-    )
+        research.search_literature_corpus(QUERY, knowledgebase=PRODUCT_KB, top_k=5, retrieval_mode="sparse"))
 
 
-def _assert_no_leak(text: str, query: str, paths: list[Path]) -> None:
-    assert query not in text
+def _assert_no_leak(text: str, paths: list[Path]) -> None:
+    assert QUERY not in text
     lowered = text.casefold()
     for marker in LEAK_MARKERS:
         assert marker.casefold() not in lowered
@@ -3041,14 +2958,14 @@ def _assert_no_leak(text: str, query: str, paths: list[Path]) -> None:
         assert path.name not in text
 
 
-def _assert_public_failure(parsed: dict, query: str, paths: list[Path]) -> None:
+def _assert_public_failure(parsed: dict, paths: list[Path]) -> None:
     data = parsed["data"]
     assert data["success"] is False
     assert data["error_code"] == "corpus_read_failed"
     assert data["tool_name"] == "search_literature_corpus"
     assert "results" not in data
-    _assert_no_leak(parsed["display"], query, paths)
-    _assert_no_leak(str(data.get("error") or ""), query, paths)
+    _assert_no_leak(parsed["display"], paths)
+    _assert_no_leak(str(data.get("error") or ""), paths)
 
 
 @pytest.fixture
@@ -3062,20 +2979,10 @@ def forbid_ranking(monkeypatch):
     )
 
 
-# --- from test_profile_routing.py: Synthetic profile-routing and compatible-dense-union tests. No real corpus.
 BGE_CHUNK_A = "synth-bge-chunk-a"
-
-
 BGE_CHUNK_B = "synth-bge-chunk-b"
-
-
 BGE_TEXT_A = "zympoly bge solventblend"
-
-
 BGE_TEXT_B = "helioxane bge solventblend"
-
-
-BGE_FLOOR = 0.3698406656908355
 
 
 def _release_index(knowledgebase: str, chunks: list[tuple[str, str]], *, dense: dict | None = None) -> dict:
@@ -3111,7 +3018,7 @@ def _seed_bge(tmp_path: Path, *, relative: bool = False, mutate_manifest=None, m
         "index_path": "indexes/bge.json.gz" if relative else str(index_path),
         "gzip_sha256": _sha256(index_path),
         "dense": {key: value for key, value in _bge_dense([BGE_CHUNK_A, BGE_CHUNK_B]).items() if key != "vectors"},
-        "abstention": _abstention(BGE_FLOOR),
+        "abstention": _abstention(UNCHANGED_FLOOR),
     }
     if mutate_manifest is not None:
         mutate_manifest(manifest)
@@ -3124,8 +3031,8 @@ def _assert_release_refused(paths: list[Path]) -> None:
     before = _snapshot(paths)
     with pytest.raises(document_parse.LiteratureContractError) as caught:
         research._load_index(PRODUCT_KB)
-    _assert_no_leak(str(caught.value), QUERY, paths)
-    _assert_public_failure(_public_search(), QUERY, paths)
+    _assert_no_leak(str(caught.value), paths)
+    _assert_public_failure(_public_search(), paths)
     assert _snapshot(paths) == before
 
 
@@ -3139,7 +3046,7 @@ def _other_chunk_ids(chunk_ids):
 
 @pytest.mark.usefixtures("isolated", "no_encoder")
 class TestProfileRouting:
-    """Synthetic profile-routing and compatible-dense-union tests. No real corpus."""
+    """The release that the manifest names is served, and a release that does not fit its manifest is refused."""
 
     @pytest.fixture
     def serve(self, isolated, monkeypatch):
@@ -3160,10 +3067,10 @@ class TestProfileRouting:
         assert loaded["dense"]["model"] == BGE_MODEL
         assert loaded["dense"]["dim"] == BGE_DIM
         assert loaded["dense"]["encoder_revision"] == BGE_REVISION
-        assert loaded["abstention"]["floor"] == BGE_FLOOR
+        assert loaded["abstention"]["floor"] == UNCHANGED_FLOOR
         parsed = _public_search()
         assert parsed["data"]["success"] is True
-        assert parsed["data"]["floor"] == round(BGE_FLOOR, 6)
+        assert parsed["data"]["floor"] == round(UNCHANGED_FLOOR, 6)
         assert {row["chunk_id"] for row in parsed["data"]["results"]} == {BGE_CHUNK_A}
         assert _snapshot(paths) == before
 

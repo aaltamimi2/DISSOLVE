@@ -16,8 +16,8 @@ SHA_A = "a" * 64
 SHA_B = "b" * 64
 
 
-def _write_release(directory: Path, fronts: dict[str, list[tuple[str, str]]]) -> Path:
-    """A release with one document per SHA and its (text, page) passages, in order."""
+def _write_release(directory: Path, fronts: dict[str, list[tuple[str, str]]]) -> tuple[Path, dict]:
+    """A release with one document per SHA and its (text, page) passages, in order; its folder and its index."""
     directory.mkdir(parents=True, exist_ok=True)
     chunks = []
     for sha, passages in fronts.items():
@@ -28,7 +28,7 @@ def _write_release(directory: Path, fronts: dict[str, list[tuple[str, str]]]) ->
                             "parser_backend": "docling"} for sha in fronts], "chunks": chunks}
     with gzip.open(directory / "index.json.gz", "wt", encoding="utf-8") as handle:
         json.dump(index, handle)
-    return directory
+    return directory, index
 
 
 def _work(doi: str, title: str, year: int = 2024, authors=("Ada Smith", "Bo Jones", "Cy Lee")) -> dict:
@@ -66,7 +66,7 @@ def test_title_support_reads_the_title_in_the_text_and_nothing_else():
 def test_the_resolver_keeps_only_what_the_paper_text_confirms(tmp_path, monkeypatch):
     """Paper A prints its DOI and title; paper B's only candidate is a record whose title its text never mentions, so
     B stays unresolved instead of being given that record. A second build repeats no request."""
-    release = _write_release(tmp_path / "release", {
+    release, _index = _write_release(tmp_path / "release", {
         SHA_A: [("Full length article Selective dissolution of polyolefins from multilayer packaging films "
                  "https://doi.org/10.1000/aaa.1 Ada Smith, Bo Jones", "1")],
         SHA_B: [("Contents lists available. A study of something the records do not describe at all.", "1")],
@@ -112,7 +112,7 @@ def test_the_cache_key_never_holds_the_api_key(tmp_path, monkeypatch):
 
 
 def test_the_paper_list_names_unresolved_papers_without_inventing_them(tmp_path):
-    release = _write_release(tmp_path / "release", {
+    release, index = _write_release(tmp_path / "release", {
         SHA_A: [("first", "1"), ("second", "3-4"), ("third", "7")],
         SHA_B: [("only", "2")],
     })
@@ -121,8 +121,6 @@ def test_the_paper_list_names_unresolved_papers_without_inventing_them(tmp_path)
         "papers": {SHA_A: {"title": "Paper A", "year": 2020, "authors": ["Ada Smith"], "doi": "10.1/a"}},
         "unresolved": {SHA_B: "no candidate confirmed by the paper's own text"},
     }))
-    with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
-        index = json.load(handle)
     listing = corpus_papers.load_papers(index, release)
     assert (listing["count"], listing["resolved"]) == (2, 1)
     first, second = listing["papers"]
@@ -133,12 +131,10 @@ def test_the_paper_list_names_unresolved_papers_without_inventing_them(tmp_path)
 
 
 def test_full_text_search_groups_passages_by_paper_in_order_of_their_best_passage(tmp_path, monkeypatch):
-    release = _write_release(tmp_path / "release", {
+    release, index = _write_release(tmp_path / "release", {
         SHA_A: [(f"a{n}", str(n)) for n in range(1, 6)],
         SHA_B: [("b1", "2")],
     })
-    with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
-        index = json.load(handle)
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
     monkeypatch.setattr(research, "_release_dir", lambda: release)
     order = [f"T5-{SHA_A[:12]}-0001", f"T5-{SHA_B[:12]}-0001", f"T5-{SHA_A[:12]}-0002", f"T5-{SHA_A[:12]}-0003",
@@ -153,9 +149,7 @@ def test_full_text_search_groups_passages_by_paper_in_order_of_their_best_passag
 
 
 def test_with_the_rag90_engine_the_papers_panel_shows_the_engines_own_order(tmp_path, monkeypatch):
-    release = _write_release(tmp_path / "release", {SHA_A: [("a1", "1"), ("a2", "2")], SHA_B: [("b1", "2")]})
-    with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
-        index = json.load(handle)
+    release, index = _write_release(tmp_path / "release", {SHA_A: [("a1", "1"), ("a2", "2")], SHA_B: [("b1", "2")]})
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
     monkeypatch.setattr(research, "_release_dir", lambda: release)
     monkeypatch.setenv("DISSOLVE_LITERATURE_ENGINE", "rag90")
@@ -196,10 +190,8 @@ def test_a_citation_carries_only_what_the_record_has():
 
 def test_the_page_count_of_the_list_is_not_the_bibliographic_page_range(tmp_path):
     """A record's page range (4317–4329) must not replace how many pages of the paper the corpus covers."""
-    release = _write_release(tmp_path / "release", {SHA_A: [("first", "1"), ("second", "12")]})
+    release, index = _write_release(tmp_path / "release", {SHA_A: [("first", "1"), ("second", "12")]})
     (release / corpus_papers.PAPERS_FILE).write_text(json.dumps({
         "schema": corpus_papers.SCHEMA, "papers": {SHA_A: {"title": "Paper A", "page_range": "4317–4329"}}}))
-    with gzip.open(release / "index.json.gz", "rt", encoding="utf-8") as handle:
-        index = json.load(handle)
     row = corpus_papers.load_papers(index, release)["papers"][0]
     assert (row["pages"], row["page_range"]) == (12, "4317–4329")

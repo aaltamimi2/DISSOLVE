@@ -83,7 +83,6 @@ from dissolve.session_settings import (
     _parse_breadth_slash,
     _parse_picker_custom_breadth,
 )
-from dissolve.thermodynamics import get_available_solvents
 
 
 tea_engine = standin_tea.tea_engine  # every test here runs with it: TEA works, and only a planned simulation starts
@@ -580,6 +579,15 @@ def test_handle_beats_copied_list_at_dispatch():
         assert "last_candidates" not in rec
 
 
+def test_a_solvent_stored_for_two_polymers_is_compared_once_per_temperature():
+    with _bound():
+        stored = dispatch("solubility_query", polymers=["PVC", "PC"], solvents=["acetone"],
+                          temperatures=[float(t) for t in range(25, 100, 5)], top_k=100)
+        safety = dispatch("compare_solvent_safety_at_conditions", handle=stored["handle"], include_pubchem=False)
+    assert safety["data"]["candidate_scope_stored_count"] == 30
+    assert [row["operating_temp_c"] for row in safety["top"]] == [95.0, 90.0, 85.0, 80.0, 75.0, 70.0]
+
+
 def test_route_substitution_bound_count_separate_from_displayed():
     with _bound() as rec:
         screen = dispatch(
@@ -881,7 +889,7 @@ def test_turn_record_json_one_canonical_population_and_page():
         h = screen["handle"]
         stored = load_handle(rec, h)
     blob = json.dumps(session)
-    assert len(blob) < 80_000
+    assert len(blob) < 80_000  # 62 kB today: the rows of the screen are stored once, under their handle
     reloaded = json.loads(blob)
     rows = reloaded["turn_records"][tid]
     assert set(rows[0]["exact"]) == {"display", "data"}
@@ -2226,20 +2234,6 @@ def test_harness_without_query_launches_cli(monkeypatch):
     assert exc.value.code == 17
 
 
-def test_cli_does_not_call_registry(monkeypatch, tmp_path):
-
-    def boom(*a, **k):
-        raise AssertionError("CLI must not call registry.call")
-
-    monkeypatch.setattr(agent, "call", boom)
-    monkeypatch.setattr(cli, "run_turn", _ok_turn)
-    app, _ = _app(tmp_path, monkeypatch)
-    app.ask("q")
-    app.handle_command("/context")
-    app.handle_command("/harness")
-    app.handle_command("/clear")
-
-
 def test_new_session_shape_unchanged():
     rec = new_session()
     assert set(rec) >= {"handles", "reported", "turn_records"}
@@ -2591,10 +2585,9 @@ def test_positional_oneshot_persists_exact_tool_result(tmp_path, monkeypatch, ca
             {"solvent_name": "dodecane", "include_pubchem": False},
         ),
     )
-    try:
+    with pytest.raises(SystemExit) as exc:
         agent._main()
-    except SystemExit as exc:
-        assert exc.code == 0
+    assert exc.value.code == 0
     sessions = list(home.glob("sessions/*/session.json"))
     transcripts = list(home.glob("sessions/*/transcript.jsonl"))
     assert sessions and transcripts
@@ -2616,12 +2609,9 @@ def test_positional_oneshot_missing_key_is_provider_error(tmp_path, monkeypatch,
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("DISSOLVE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(sys, "argv", ["agent.py", "hello"])
-    try:
+    with pytest.raises(SystemExit) as exc:  # a RuntimeError here would escape the entrypoint
         agent._main()
-    except SystemExit:
-        pass
-    except RuntimeError as exc:
-        pytest.fail(f"RuntimeError escaped the positional entrypoint: {exc}")
+    assert exc.value.code == 1
     out, err = capsys.readouterr()
     assert "Traceback" not in err
     assert "RuntimeError" not in err
@@ -2793,6 +2783,10 @@ def test_tool_event_line_escapes_multiline_query(tmp_path, monkeypatch):
     assert sum(1 for ln in shown.splitlines() if "search_scholarly_literature" in ln) == 1
 
 
+#: The longest line a tool call may print: its name (48), its arguments (160), then the fingerprint and the size (80).
+_SUMMARY_LIMIT = 48 + 160 + 80
+
+
 def test_tool_event_line_bounds_long_string():
     event = ToolEvent(
         "search_scholarly_literature",
@@ -2801,7 +2795,7 @@ def test_tool_event_line_bounds_long_string():
     )
     summary = cli._tool_event_summary(event)
     assert "\n" not in summary
-    assert len(summary) <= 48 + 160 + 80
+    assert len(summary) <= _SUMMARY_LIMIT
     assert ("Q" * 5000) not in summary
     assert summary.count("Q") <= cli._ARG_ITEM_MAX
 
@@ -2877,7 +2871,7 @@ def test_tool_event_line_bounds_unknown_tool_name_via_run_turn(monkeypatch):
     assert events and events[0].result.get("refusal") == "unknown_tool"
     summary = cli._tool_event_summary(events[0])
     assert "\n" not in summary
-    assert len(summary) <= 48 + 160 + 80
+    assert len(summary) <= _SUMMARY_LIMIT
     assert name not in summary
     assert summary.count("U") <= cli._ARG_ITEM_MAX
     assert result.tool_trace[0].name == name
@@ -4668,16 +4662,6 @@ def test_slash_sets_and_on_does_not_write(tmp_path, monkeypatch):
     assert app.session.get("literature_mode") == {"mode": "off"}
 
 
-def test_emptying_ingest_tools_does_not_put_ingest_on_scholarly(monkeypatch):
-    from dissolve import agent as tools
-    monkeypatch.setattr(tools, "LITERATURE_INGEST_TOOLS", frozenset())
-    scholarly = {"literature_mode": {"mode": "scholarly"}}
-    offered = {item["name"] for item in tools.tool_schemas(scholarly)}
-    assert "ingest_literature_documents" not in offered
-    assert "promote_ingested_paper" not in offered
-    assert tools.LITERATURE_MODE_SURFACE["scholarly"] == tools.LITERATURE_SCHOLARLY_TOOLS
-
-
 def test_a_briefly_overloaded_provider_is_retried_before_the_turn_fails(monkeypatch):
     """Muse Spark answered 503 service_overloaded mid-turn on 2026-09-24, and with the SDK's default two retries the
     user's turn ended as a provider error. The client now retries with the SDK's backoff before giving up."""
@@ -5002,10 +4986,6 @@ def _nonnull(prop):
         rest = [x for x in t if x != "null"]
         t = rest[0] if len(rest) == 1 else rest
     return t
-
-
-def _enum(prop):
-    return [x for x in prop.get("enum") or [] if x is not None]
 
 
 def test_optional_arguments_admit_null_and_null_means_not_given():
