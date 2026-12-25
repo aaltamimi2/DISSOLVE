@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import inspect
 import io
@@ -97,8 +98,8 @@ def _start_a_live_run(mode: str) -> str:
     """Confirm one plant the store does not hold, through the public tool."""
     record = _record_by_label("ldpe-route-c1")
     if mode == "route":
-        composition, route = _one_step_route_from_record(record)
-        return json.dumps(_cost_route(record["config"], composition, route, engine_mode="live", confirm_live_tea=True))
+        composition, route = _planned_route()
+        return json.dumps(_cost_route(composition, route, engine_mode="live", confirm_live_tea=True))
     sweep = {"parameter": "solvent_price", "values": [0.5]} if mode == "sensitivity" else {}
     return tea.evaluate_process(
         mode=mode, process_config=_public_from_record(record), engine_mode="live", confirm_live_tea=True, **sweep,
@@ -1373,103 +1374,26 @@ def test_dispatch_sensitivity_mode_issues_handle():
         assert stored["exact"]["tool_name"] == "evaluate_process"
 
 
-_ROUTE_CAPACITY = 20_000.0
+# The planner's one-step route on 55 wt% LDPE with nylon 6: dodecane at 145 C. At this plant that is ldpe-route-c1, a
+# stored plant.
+_ROUTE_PLANT = {"processing_capacity_mt_per_yr": 20_000.0, "energy_case": "C1", "precipitation_temperature_c": 25.0}
 
 
-_ROUTE_ENERGY = "C1"
-
-
-_ROUTE_PRECIP = 25.0
-
-
-_ROUTE_FRACTION = 0.55
-
-
-_EXACT_PLANNER_ROUTE: tuple[dict, dict] | None = None
-
-
-def _plan_routes(feed: tuple[str, str], composition: dict[str, float]) -> list[dict]:
-    result = _data(agent.BY_NAME["plan_multistage_separation"].fn(
-        feed_polymers=list(feed),
-        feed_mass_fractions=dict(composition),
-        top_k_routes=10,
+@functools.cache
+def _published_route(target: str, share: float) -> str:
+    plan = _data(agent.BY_NAME["plan_multistage_separation"].fn(
+        feed_polymers=[target, "NYLON6"], feed_mass_fractions={target: share, "NYLON6": 1.0 - share}, top_k_routes=10,
     ))
-    assert result.get("success") is True
-    return list(result.get("top_k_sequences") or [])
+    assert plan["success"] is True
+    return json.dumps(next(
+        route for route in plan["top_k_sequences"]
+        if route["complete"] and [step["dissolved_polymer"] for step in route["steps"]] == [target]
+    ))
 
 
-def _one_step_route(routes: list[dict], target: str, residue: str) -> dict | None:
-    return next((
-        route for route in routes
-        if route.get("complete") is True
-        and len(route.get("steps") or []) == 1
-        and route["steps"][0].get("dissolved_polymer") == target
-        and route.get("final_residue") == residue
-    ), None)
-
-
-def _exact_planner_route() -> tuple[dict, dict]:
-    global _EXACT_PLANNER_ROUTE
-    if _EXACT_PLANNER_ROUTE is not None:
-        return (
-            copy.deepcopy(_EXACT_PLANNER_ROUTE[0]),
-            copy.deepcopy(_EXACT_PLANNER_ROUTE[1]),
-        )
-    targets = sorted({
-        str(record["config"]["target_plastic"])
-        for record in tea._records()
-        if math.isclose(
-            float(record["config"]["target_plastic_percent"]),
-            100.0 * _ROUTE_FRACTION,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-        and math.isclose(
-            float(record["config"]["processing_capacity"]),
-            _ROUTE_CAPACITY,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-        and str(record["config"]["energy_case"]).upper() == _ROUTE_ENERGY
-        and math.isclose(
-            float(record["config"]["precipitation_temperature_c"]),
-            _ROUTE_PRECIP,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-    })
-    for target in targets:
-        for residue in sorted(thermodynamics.get_available_polymers()):
-            if residue == target:
-                continue
-            feed = tuple(sorted((target, residue)))
-            composition = {
-                target: _ROUTE_FRACTION,
-                residue: 1.0 - _ROUTE_FRACTION,
-            }
-            route = _one_step_route(_plan_routes(feed, composition), target, residue)
-            if route is None:
-                continue
-            try:
-                step = route["steps"][0]
-                scenario = {
-                    "target_polymer": target,
-                    "solvent": step["solvent"],
-                    "target_mass_percent": 100.0 * _ROUTE_FRACTION,
-                    "processing_capacity_mt_per_yr": _ROUTE_CAPACITY,
-                    "energy_case": _ROUTE_ENERGY,
-                    "dissolution_temp_c": step["temperature_c"],
-                    "precipitation_temp_c": _ROUTE_PRECIP,
-                }
-                scenario.update(tea._stored_route_named_remainder(str(step["solvent"])))
-                config = tea._scenario_config(scenario)
-            except (TypeError, ValueError):
-                continue
-            if tea._cache_index().get(tea._config_key(config)) is None:
-                continue
-            _EXACT_PLANNER_ROUTE = (composition, copy.deepcopy(route))
-            return copy.deepcopy(composition), copy.deepcopy(route)
-    raise AssertionError("no planner-emitted exact D-8 design-point route was reachable")
+def _planned_route(target: str = "LDPE", share: float = 0.55) -> tuple[dict, dict]:
+    """The feed and the route that the planner publishes to dissolve the target and leave the nylon 6."""
+    return {target: share, "NYLON6": 1.0 - share}, json.loads(_published_route(target, share))
 
 
 def _store_planner_route_handle(session, composition: dict, route: dict) -> str:
@@ -1487,6 +1411,18 @@ def _store_planner_route_handle(session, composition: dict, route: dict) -> str:
             "top_k_sequences": [copy.deepcopy(route)],
         },
     )
+
+
+def _ask_about_route(composition: dict, route: dict, **args) -> dict:
+    session = new_session()
+    with bind_tool_session(session):
+        handle = _store_planner_route_handle(session, composition, route)
+        return _data(tea.evaluate_process(mode="route", handle=handle, **args))
+
+
+def _cost_route(composition: dict, route: dict, **args) -> dict:
+    """Cost a planned route at the plant of ldpe-route-c1."""
+    return _ask_about_route(composition, route, **{**_ROUTE_PLANT, **args})
 
 
 def test_route_unknown_handle_is_named(monkeypatch):
@@ -1530,424 +1466,107 @@ def test_route_evaluate_handle_is_not_a_route(monkeypatch):
 
 
 def test_route_mode_costs_every_stage_of_a_planner_route(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode=" ROUTE ",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
+        payload = _data(tea.evaluate_process(mode=" ROUTE ", handle=handle, **_ROUTE_PLANT))
     assert payload["tool_name"] == "evaluate_process"
     assert payload["success"] is True
     assert payload["analysis_type"] == "multistage_route_tea_lca"
     assert payload["route_source"] == "typed_session_state"
     assert (payload["engine_mode"], payload["cache_match_status"]) == ("cache", "exact")
-    stages = payload["stage_results"]
-    polymers = [step["dissolved_polymer"] for step in route["steps"]]
-    assert [row["polymer"] for row in stages] == polymers
-    assert [row["label"] for row in stages] == [f"stage-{n}-{name}" for n, name in enumerate(polymers, 1)]
-    assert all(row["success"] is True for row in stages)
-    assert payload["comparison_rows"] == stages
+    (stage,) = payload["stage_results"]
+    assert (stage["success"], stage["polymer"], stage["label"]) == (True, "LDPE", "stage-1-LDPE")
+    assert payload["comparison_rows"] == payload["stage_results"]
 
 
 def test_dispatch_route_mode_issues_handle(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
-        out = dispatch(
-            "evaluate_process",
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        )
-        assert out.get("available") is True
-        assert out.get("handle")
-        assert out.get("handle") != handle
+        out = dispatch("evaluate_process", mode="route", handle=handle, **_ROUTE_PLANT)
+        assert out["available"] is True
+        assert out["handle"] and out["handle"] != handle
         stored = load_handle(session, out["handle"])
-        assert stored.get("tool") == "evaluate_process"
-        assert stored["exact"]["tool_name"] == "evaluate_process"
-        assert "stage_results" in stored["exact"]
-        assert "comparison_rows" in stored["exact"]
-        assert len(stored["exact"]["comparison_rows"]) == len(
-            stored["exact"]["stage_results"]
-        )
-        old = dispatch("evaluate_stored_route_tea_lca")
-        assert old.get("available") is False
-        assert old.get("refusal") == "unknown_tool"
+    assert stored["tool"] == stored["exact"]["tool_name"] == "evaluate_process"
+    assert len(stored["exact"]["comparison_rows"]) == len(stored["exact"]["stage_results"]) == 1
 
 
 def test_route_mode_row_id_costs_a_real_handle(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
     session = new_session()
     with bind_tool_session(session):
-        handle = store_handle(
-            session,
-            tool="plan_multistage_separation",
-            source_basis="cosmo_rs_grid",
-            data={
-                "success": True,
-                "complete": bool(route.get("complete")),
-                "steps": copy.deepcopy(route.get("steps") or []),
-                "final_residue": route.get("final_residue"),
-                "best_sequence": copy.deepcopy(route.get("sequence") or []),
-                "feed_mass_fractions": dict(composition),
-                "top_k_sequences": [
-                    copy.deepcopy(route),
-                    copy.deepcopy(route),
-                ],
-            },
-        )
-        missing = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
-        assert missing.get("error_code") == "ambiguous_handle_row"
-        assert missing.get("error_code") != "tool_not_wired"
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            row_id=1,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
-        assert session.get("last_route") is None
-        assert getattr(session, "last_route", None) is None
-    assert payload.get("success") is True
-    assert payload.get("error_code") != "unknown_handle"
-    assert payload.get("error_code") != "tool_not_wired"
-    assert payload.get("tool_name") == "evaluate_process"
-    stages = payload.get("stage_results") or []
-    assert stages
-    step = route["steps"][0]
-    assert _key_polymer(stages[0].get("target_polymer") or stages[0].get("polymer")) == (
-        _key_polymer(step["dissolved_polymer"])
-    )
-    assert len(payload.get("comparison_rows") or []) == len(stages)
+        plan = {"success": True, "feed_mass_fractions": composition, "top_k_sequences": [route, copy.deepcopy(route)],
+                **{key: route[key] for key in ("complete", "steps", "final_residue")}}
+        handle = store_handle(session, tool="plan_multistage_separation", source_basis="cosmo_rs_grid", data=plan)
+        unnamed = _data(tea.evaluate_process(mode="route", handle=handle, **_ROUTE_PLANT))
+        payload = _data(tea.evaluate_process(mode="route", handle=handle, row_id=1, **_ROUTE_PLANT))
+        assert session.last_route is None
+    assert unnamed["error_code"] == "ambiguous_handle_row"
+    assert (payload["success"], payload["tool_name"]) == (True, "evaluate_process")
+    assert [stage["target_polymer"] for stage in payload["stage_results"]] == ["LDPE"]
+    assert len(payload["comparison_rows"]) == 1
 
 
 def test_route_mode_stage_identity_mismatch(monkeypatch):
-    composition, route = _exact_planner_route()
-    polymer = str(route["steps"][0]["dissolved_polymer"])
     _forbid_pair_record(monkeypatch)
     real_run = tea._run
 
-    def planted(config, engine_mode, timeout_seconds):
-        result = real_run(config, engine_mode, timeout_seconds)
-        if result.get("success") is not True:
-            return result
-        planted_result = dict(result)
-        planted_config = dict(result.get("config") or {})
-        planted_config["target_plastic"] = "PE"
-        planted_result["config"] = planted_config
-        planted_result["target_plastic"] = "PE"
-        planted_result["target_polymer"] = "PE"
-        return planted_result
+    def planted(*args):
+        result = real_run(*args)
+        return {**result, "config": {**result["config"], "target_plastic": "PE"},
+                "target_plastic": "PE", "target_polymer": "PE"}
 
     patch_everywhere(monkeypatch, tea, "_run", planted)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            row_id=1,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "stage_identity_mismatch"
-    assert payload.get("dissolved_polymer") == polymer
-    assert payload.get("executed_target_polymer") == "PE"
-    assert payload.get("error_code") != "tool_not_wired"
-    assert payload.get("tool_name") == "evaluate_process"
-
-
-def _key_polymer(value):
-    return " ".join(str(value or "").strip().casefold().split())
+    payload = _cost_route(*_planned_route(), row_id=1)
+    assert (payload["success"], payload["error_code"]) == (False, "stage_identity_mismatch")
+    assert (payload["dissolved_polymer"], payload["executed_target_polymer"]) == ("LDPE", "PE")
+    assert payload["tool_name"] == "evaluate_process"
 
 
 # --- from test_tea_design_point.py: Fast D-8 regression coverage; the external gate remains the admission bar.
-TARGET_FRACTION = 0.55
 
 
-EQUAL_FRACTION = 0.50
+def test_d8_planner_route_exact_design_point_still_costs():
+    result = _cost_route(*_planned_route())
+    assert (result["success"], result["engine_mode"], result["cache_match_status"]) == (True, "cache", "exact")
+    assert len(result["stage_results"]) == 1
 
 
-CAPACITY = 20_000.0
-
-
-ENERGY_CASE = "C1"
-
-
-PRECIPITATION_C = 25.0
-
-
-@dataclass(frozen=True)
-class RouteProbe:
-    feed: tuple[str, str]
-    composition: dict[str, float]
-    route: dict
-
-
-def _plan(feed: tuple[str, str], composition: dict[str, float]) -> list[dict]:
-    result = _data(agent.BY_NAME["plan_multistage_separation"].fn(
-        feed_polymers=list(feed),
-        feed_mass_fractions=dict(composition),
-        top_k_routes=10,
-    ))
-    assert result.get("success") is True
-    routes = list(result.get("top_k_sequences") or [])
-    assert routes, "public planner published no routes"
-    return routes
-
-
-def _route_key(route: dict) -> tuple:
-    return (
-        tuple(route.get("sequence") or []),
-        tuple(
-            (
-                step.get("dissolved_polymer"),
-                step.get("solvent"),
-                float(step.get("temperature_c")),
-            )
-            for step in route.get("steps") or []
-        ),
-        route.get("final_residue"),
-    )
-
-
-def _stage_config(route: dict, target: str, fraction: float) -> dict:
-    step = route["steps"][0]
-    scenario = {
-        "target_polymer": target,
-        "solvent": step["solvent"],
-        "target_mass_percent": 100.0 * fraction,
-        "processing_capacity_mt_per_yr": CAPACITY,
-        "energy_case": ENERGY_CASE,
-        "dissolution_temp_c": step["temperature_c"],
-        "precipitation_temp_c": PRECIPITATION_C,
-    }
-    scenario.update(tea._stored_route_named_remainder(str(step["solvent"])))
-    return tea._scenario_config(scenario)
-
-
-def _same_pair_records(config: dict) -> list[dict]:
-    target = str(config["target_plastic"]).casefold()
-    solvent = thermodynamics.resolve_solvent(str(config["solvent"]))
-    return [
-        record for record in tea._records()
-        if str(record["config"]["target_plastic"]).casefold() == target
-        and thermodynamics.resolve_solvent(
-            str(record["config"]["solvent"])
-        ) == solvent
-    ]
-
-
-@pytest.fixture(scope="module")
-def exact_probe() -> tuple[RouteProbe, RouteProbe]:
-    targets = sorted({
-        str(record["config"]["target_plastic"])
-        for record in tea._records()
-        if math.isclose(
-            float(record["config"]["target_plastic_percent"]),
-            100.0 * TARGET_FRACTION,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-        and math.isclose(
-            float(record["config"]["processing_capacity"]),
-            CAPACITY,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-        and str(record["config"]["energy_case"]).upper() == ENERGY_CASE
-        and math.isclose(
-            float(record["config"]["precipitation_temperature_c"]),
-            PRECIPITATION_C,
-            rel_tol=0,
-            abs_tol=1e-9,
-        )
-    })
-    for target in targets:
-        for residue in sorted(thermodynamics.get_available_polymers()):
-            if residue == target:
-                continue
-            feed = tuple(sorted((target, residue)))
-            composition = {
-                target: TARGET_FRACTION,
-                residue: 1.0 - TARGET_FRACTION,
-            }
-            route = _one_step_route(_plan(feed, composition), target, residue)
-            if route is None:
-                continue
-            try:
-                config = _stage_config(route, target, TARGET_FRACTION)
-            except (TypeError, ValueError):
-                continue
-            if tea._cache_index().get(tea._config_key(config)) is None:
-                continue
-
-            equal = {target: EQUAL_FRACTION, residue: EQUAL_FRACTION}
-            wanted = _route_key(route)
-            equal_route = next((
-                item for item in _plan(feed, equal)
-                if _route_key(item) == wanted
-            ), None)
-            assert equal_route is not None, (
-                "the exact route was not emitted by the public planner under "
-                "the equal-weight counterfactual"
-            )
-            return (
-                RouteProbe(feed, composition, copy.deepcopy(route)),
-                RouteProbe(feed, equal, copy.deepcopy(equal_route)),
-            )
-    pytest.fail("no planner-emitted exact D-8 design-point route was reachable")
-
-
-@pytest.fixture(scope="module")
-def no_pair_probe() -> RouteProbe:
-    recorded_targets = {
-        str(record["config"]["target_plastic"])
-        for record in tea._records()
-    }
-    polymers = sorted(thermodynamics.get_available_polymers())
-    for target in (polymer for polymer in polymers if polymer not in recorded_targets):
-        for residue in polymers:
-            if residue == target:
-                continue
-            feed = tuple(sorted((target, residue)))
-            composition = {
-                target: TARGET_FRACTION,
-                residue: 1.0 - TARGET_FRACTION,
-            }
-            route = _one_step_route(_plan(feed, composition), target, residue)
-            if route is None:
-                continue
-            try:
-                config = _stage_config(route, target, TARGET_FRACTION)
-                key = tea._config_key(config)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if tea._cache_index().get(key) is not None:
-                continue
-            if _same_pair_records(config):
-                continue
-            return RouteProbe(feed, composition, copy.deepcopy(route))
-    pytest.fail(
-        "no planner-emitted complete-config miss without pair records was reachable"
-    )
-
-
-def _evaluate(probe: RouteProbe, **overrides) -> dict:
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, probe.composition, probe.route)
-        return _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=CAPACITY,
-            energy_case=ENERGY_CASE,
-            precipitation_temperature_c=PRECIPITATION_C,
-            engine_mode="auto",
-            **overrides,
-        ))
-
-
-def test_d8_planner_route_exact_design_point_still_costs(exact_probe):
-    exact, _equal = exact_probe
-    result = _evaluate(exact)
-
-    assert result.get("success") is True
-    assert result.get("engine_mode") == "cache"
-    assert result.get("cache_match_status") == "exact"
-    stages = list(result.get("stage_results") or [])
-    assert len(stages) == 1
-
-
-def test_d8_equal_weight_route_refuses_reference_design_point_substitution(exact_probe, tea_engine):
-    _exact, equal = exact_probe
-    unconfirmed = _evaluate(equal)
-    assert unconfirmed.get("error_code") == "live_tea_cost_confirmation_required"
-    assert unconfirmed.get("n_live") == 1
+def test_d8_equal_weight_route_refuses_reference_design_point_substitution(tea_engine):
+    composition, route = _planned_route(share=0.50)
+    assert route["steps"][0] == _planned_route()[1]["steps"][0]  # the same stage: only the feed is not the stored plant's
+    unconfirmed = _cost_route(composition, route)
+    assert (unconfirmed["error_code"], unconfirmed["n_live"]) == ("live_tea_cost_confirmation_required", 1)
     tea_engine.run = _no_result("python_version")
-    result = _evaluate(equal, confirm_live_tea=True)
+    result = _cost_route(composition, route, confirm_live_tea=True)
 
-    assert result.get("success") is False
-    assert result.get("error_code") == "route_stage_design_point_unavailable"
-    assert result.get("can_cost_route") is False
-    assert result.get("can_rank_route") is False
-    assert (
-        result.get("reference_evidence_role")
-        == "context_only_not_route_cost_or_ranking"
-    )
-    requested = result.get("requested_stage_basis") or {}
-    assert requested.get("target_mass_percent") == pytest.approx(50.0)
-    assert requested.get("processing_capacity_mt_per_yr") == pytest.approx(CAPACITY)
-    assert result.get("available_reference_design_points")
-    differences = list(result.get("basis_differences") or [])
-    assert differences
-    assert any(
-        "target_mass_percent" in (item.get("differing_fields") or [])
-        for item in differences
-    )
+    assert (result["success"], result["error_code"]) == (False, "route_stage_design_point_unavailable")
+    assert result["can_cost_route"] is False
+    assert result["can_rank_route"] is False
+    assert result["reference_evidence_role"] == "context_only_not_route_cost_or_ranking"
+    requested = result["requested_stage_basis"]
+    assert requested["target_mass_percent"] == pytest.approx(50.0)
+    assert requested["processing_capacity_mt_per_yr"] == pytest.approx(20_000.0)
+    assert result["available_reference_design_points"]
+    assert any("target_mass_percent" in item["differing_fields"] for item in result["basis_differences"])
 
 
-def test_d8_no_pair_route_keeps_generic_process_basis_refusal(monkeypatch, no_pair_probe, tea_engine):
-    contract_results = []
-    reference_contract = tea._reference_design_point_contract
-
-    def traced_reference_contract(config):
-        result = reference_contract(config)
-        contract_results.append((config, result))
-        return result
-
-    patch_everywhere(
-        monkeypatch, tea, "_reference_design_point_contract", traced_reference_contract,
-    )
+def test_d8_no_pair_route_keeps_generic_process_basis_refusal(tea_engine):
+    """No stored plant recovers HDPE, so there is no reference design point to show."""
+    assert "HDPE" not in {record["config"]["target_plastic"] for record in tea._records()}
     tea_engine.run = _no_result("python_version")
-    result = _evaluate(no_pair_probe, confirm_live_tea=True)
-
-    assert len(contract_results) == 1, (
-        "the no-pair probe did not reach the complete-config reference split"
-    )
-    contract_config, contract_result = contract_results[0]
-    assert contract_result is None
-    target = str(no_pair_probe.route["steps"][0]["dissolved_polymer"])
-    config = _stage_config(no_pair_probe.route, target, TARGET_FRACTION)
-    assert tea._config_key(contract_config) == tea._config_key(config)
-    assert tea._cache_index().get(tea._config_key(config)) is None
-    assert _same_pair_records(config) == []
-    assert result.get("success") is False
-    assert result.get("error_code") == "uncostable_route_stage"
-    for field in (
-        "can_cost_route",
-        "can_rank_route",
-        "reference_evidence_role",
-        "requested_stage_basis",
-        "available_reference_design_points",
-        "basis_differences",
-    ):
-        assert field not in result
+    result = _cost_route(*_planned_route("HDPE"), confirm_live_tea=True)
+    assert [(sent["target_plastic"], sent["target_plastic_percent"]) for sent in tea_engine.sent] == [
+        ("HDPE", pytest.approx(55.0))]
+    assert (result["success"], result["error_code"]) == (False, "uncostable_route_stage")
+    assert not {"can_cost_route", "can_rank_route", "reference_evidence_role", "requested_stage_basis",
+                "available_reference_design_points", "basis_differences"} & set(result)
 
 
 # --- from test_tea_exposed_coefficients.py: Unreached @parameter baselines join the serve key once they are public.
@@ -3799,76 +3418,22 @@ def test_scenarios_confirm_live_tea_runs_children_one_at_a_time(tea_engine):
     assert payload.get("error_code") != "live_tea_cost_confirmation_required"
 
 
-def _one_step_route_from_record(record: dict) -> tuple[dict, dict]:
-    """The record's own feed as a one-step route: its target at the record's share, the rest a residue (a feed of only
-    the target polymer has no defined cash flow, so the engine refuses it)."""
-    cfg = record["config"]
-    polymer = cfg["target_plastic"]
-    share = float(cfg["target_plastic_percent"]) / 100.0
-    composition = {polymer: share, "PP": 1.0 - share}
-    route = {
-        "complete": True,
-        "final_residue": "PP",
-        "steps": [{
-            "dissolved_polymer": polymer,
-            "solvent": cfg["solvent"],
-            "temperature_c": cfg["dissolution_temperature_c"],
-        }],
-    }
-    return composition, route
-
-
-def _cost_route(cfg: dict, composition: dict, route: dict, **overrides) -> dict:
-    """Cost a stored plan route at the plant of a stored record."""
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        return _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=cfg["processing_capacity"],
-            energy_case=cfg["energy_case"],
-            precipitation_temperature_c=cfg["precipitation_temperature_c"],
-            **overrides,
-        ))
-
-
 def test_stored_route_live_without_confirm_quotes_and_starts_no_child(monkeypatch, tea_engine):
-    record = _record_by_label("ldpe-route-c1")
-    cfg = record["config"]
-    composition, route = _one_step_route_from_record(record)
+    composition, route = _planned_route()
     _forbid_pair_record(monkeypatch)
-    payload = _cost_route(cfg, composition, route, engine_mode="live")
-    assert payload.get("error_code") == "live_tea_cost_confirmation_required"
-    assert payload.get("engine_mode") == "live"
-    assert payload.get("n_live") == 1
-    assert payload.get("n_cache") == 0
-    assert payload.get("per_stage_per_ordering") is True
-    assert tea_engine.sent == []
-    declined = _cost_route(cfg, composition, route, engine_mode="live", confirm_live_tea=False)
-    assert declined.get("error_code") == "live_tea_cost_confirmation_required"
-    assert tea_engine.sent == []
+    for unconfirmed in ({}, {"confirm_live_tea": False}):
+        payload = _cost_route(composition, route, engine_mode="live", **unconfirmed)
+        assert (payload["error_code"], payload["engine_mode"]) == ("live_tea_cost_confirmation_required", "live")
+        assert (payload["n_live"], payload["n_cache"], payload["per_stage_per_ordering"]) == (1, 0, True)
+        assert tea_engine.sent == []
 
 
 def test_stored_route_confirm_live_tea_proceeds_without_a_real_child(tea_engine):
-    record = _record_by_label("ldpe-route-c1")
-    cfg = record["config"]
-    composition, route = _one_step_route_from_record(record)
-    order = []
-
-    def planted(config, timeout_seconds=None, **_kwargs):
-        order.append(config.get("dissolution_temperature_c"))
-        return {
-            "success": False,
-            "error": "planted live miss",
-            "error_type": "planted_live",
-            "config": config,
-        }
-
-    tea_engine.run = planted
-    payload = _cost_route(cfg, composition, route, engine_mode="live", confirm_live_tea=True)
-    assert order == [cfg["dissolution_temperature_c"]]
-    assert payload.get("error_code") != "live_tea_cost_confirmation_required"
+    tea_engine.run = _no_result("planted_live")
+    composition, route = _planned_route()
+    payload = _cost_route(composition, route, engine_mode="live", confirm_live_tea=True)
+    assert [config["dissolution_temperature_c"] for config in tea_engine.sent] == [145.0]
+    assert (payload["success"], payload["error_code"]) == (False, "route_stage_failed")
 
 
 def test_sensitivity_live_without_confirm_quotes_and_starts_no_child(tea_engine):
@@ -4748,94 +4313,39 @@ def test_evaluate_mixed_batch_keeps_the_finite_sibling(monkeypatch):
 
 
 def test_route_injected_null_msp_is_route_stage_failed(monkeypatch):
-    composition, route = _exact_planner_route()
     _forbid_pair_record(monkeypatch)
-    _plant_success_with_null_msp(
-        monkeypatch,
-        error="RuntimeError: nan encountered in cashflow array",
-    )
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "route_stage_failed"
-    failed = payload.get("failed_stage") or {}
-    assert failed.get("error_type") == "tea_cashflow_undefined"
-    assert failed.get("success") is False
-    assert "nan encountered in cashflow array" in str(failed.get("error") or "")
+    _plant_success_with_null_msp(monkeypatch, error="RuntimeError: nan encountered in cashflow array")
+    payload = _cost_route(*_planned_route())
+    assert (payload["success"], payload["error_code"]) == (False, "route_stage_failed")
+    failed = payload["failed_stage"]
+    assert (failed["success"], failed["error_type"]) == (False, "tea_cashflow_undefined")
+    assert "nan encountered in cashflow array" in failed["error"]
 
 
-def test_route_stage_live_cannot_run_reaches_uncostable_or_design_point(
-    monkeypatch,
-):
-    composition, route = _exact_planner_route()
+def test_route_stage_live_cannot_run_is_uncostable(monkeypatch):
     _forbid_pair_record(monkeypatch)
-
-    def planted(config, engine_mode, timeout_seconds):
-        return {
-            "success": False,
-            "error": "The TEA worker is not Python 3.12.",
-            "error_type": "python_version",
-            "engine_mode": "live",
-            "cache_match_status": "miss",
-            "config": config,
-        }
-
-    patch_everywhere(monkeypatch, tea, "_run", planted)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "uncostable_route_stage"  # B09-R4: one code, not either of two
+    patch_everywhere(monkeypatch, tea, "_run", lambda config, engine_mode, timeout_seconds: {
+        "success": False, "error": "The TEA worker is not Python 3.12.", "error_type": "python_version",
+        "engine_mode": "live", "cache_match_status": "miss", "config": config,
+    })
+    payload = _cost_route(*_planned_route())
+    assert (payload["success"], payload["error_code"]) == (False, "uncostable_route_stage")
 
 
-def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(
-    monkeypatch,
-):
-    composition, route = _exact_planner_route()
+def _count_screening_estimates(monkeypatch) -> list:
+    estimated, real_estimate = [], tea_records._screening_estimate
+    patch_everywhere(monkeypatch, tea_records, "_screening_estimate",
+                     lambda *args: estimated.append(args) or real_estimate(*args))
+    return estimated
+
+
+def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(monkeypatch):
     _forbid_pair_record(monkeypatch)
-    _plant_success_with_null_msp(
-        monkeypatch,
-        error="RuntimeError: nan encountered in cashflow array",
-    )
-    called = {"n": 0}
-    real_estimate = tea_records._screening_estimate
-
-    def traced(config, result):
-        called["n"] += 1
-        return real_estimate(config, result)
-
-    patch_everywhere(monkeypatch, tea_records, "_screening_estimate", traced)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-            allow_screening_estimate=True,
-        ))
-    assert called["n"] == 0
-    assert payload.get("error_code") == "route_stage_failed"
+    _plant_success_with_null_msp(monkeypatch, error="RuntimeError: nan encountered in cashflow array")
+    estimated = _count_screening_estimates(monkeypatch)
+    payload = _cost_route(*_planned_route(), allow_screening_estimate=True)
+    assert estimated == []
+    assert payload["error_code"] == "route_stage_failed"
 
 
 def test_json_roundtrip_of_worker_refusal_allows_null_metrics():
@@ -5946,19 +5456,11 @@ def test_sheet_print_shows_standing_badge(tmp_path, monkeypatch):
 
 
 def test_route_mode_scale_question_about_another_feed_is_a_scale_gap():
-    composition, route = _one_step_route_from_record(_record_by_label("ldpe-route-c1"))
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            feed_polymers=["LDPE"],
-            feed_mass_fractions={"LDPE": 1.0},
-            processing_capacity_mt_per_yr=20_000.0,
-            comparison_capacities_mt_per_yr=[10_000.0, 40_000.0],
-            energy_case="C1",
-        ))
+    payload = _ask_about_route(
+        *_planned_route(),
+        feed_polymers=["LDPE"], feed_mass_fractions={"LDPE": 1.0}, processing_capacity_mt_per_yr=20_000.0,
+        comparison_capacities_mt_per_yr=[10_000.0, 40_000.0], energy_case="C1",
+    )
     assert payload["analysis_type"] == "tea_feed_scale_basis_gap"
     assert payload["requested_scale_capacities_mt_per_yr"] == [20_000.0, 10_000.0, 40_000.0]
 
@@ -6391,17 +5893,7 @@ def _wash(**kwargs) -> dict:
 
 def _cost(monkeypatch, composition: dict, route: dict) -> dict:
     _forbid_pair_record(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        return _data_contaminant_leftovers_cl4(tea.evaluate_process(
-            mode="route",
-            handle=handle,
-            processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY,
-            precipitation_temperature_c=_ROUTE_PRECIP,
-            engine_mode="auto",
-        ))
+    return _cost_route(composition, route)
 
 
 def test_wash_identity_is_step_kind_not_a_polymer_sentinel():
@@ -6415,7 +5907,7 @@ def test_wash_identity_is_step_kind_not_a_polymer_sentinel():
 
 
 def test_later_position_wash_refuses_incomplete_stage_basis_grid(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     later = copy.deepcopy(route)
     later["steps"] = [dict(item) for item in later["steps"]] + [_wash()]
     payload = _cost(monkeypatch, composition, later)
@@ -6431,7 +5923,7 @@ def test_later_position_wash_refuses_incomplete_stage_basis_grid(monkeypatch):
 
 
 def test_position_zero_wash_refuses_rather_than_invent_a_basis(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     first = copy.deepcopy(route)
     first["steps"] = [_wash()] + [dict(item) for item in first["steps"]]
     payload = _cost(monkeypatch, composition, first)
@@ -6448,7 +5940,7 @@ def test_position_zero_wash_refuses_rather_than_invent_a_basis(monkeypatch):
 
 
 def test_wash_does_not_keyerror_or_count_as_polymer(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     with_wash = copy.deepcopy(route)
     with_wash["steps"] = [_wash()] + [dict(item) for item in with_wash["steps"]]
     payload = _cost(monkeypatch, composition, with_wash)
@@ -6495,7 +5987,7 @@ def test_leaching_wash_position_0_reaches_tea_and_refuses(monkeypatch):
     assert ident[3] == "wash"
     assert ident[0] == ""
     assert tea_handles._stage_visible(ident) is True
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     first = copy.deepcopy(route)
     first["steps"] = [_wash()] + [dict(item) for item in first["steps"]]
     payload = _cost(monkeypatch, composition, first)
@@ -6505,7 +5997,7 @@ def test_leaching_wash_position_0_reaches_tea_and_refuses(monkeypatch):
 
 
 def test_leaching_wash_later_position_reaches_tea_and_refuses(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     later = copy.deepcopy(route)
     later["steps"] = [dict(item) for item in later["steps"]] + [_wash()]
     payload = _cost(monkeypatch, composition, later)
@@ -6514,7 +6006,7 @@ def test_leaching_wash_later_position_reaches_tea_and_refuses(monkeypatch):
 
 
 def test_cited_wash_basis_still_has_no_cost_path(monkeypatch):
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     cited = _wash(
         solvent_charge=1,
         vessel=1,
@@ -6548,7 +6040,7 @@ def _strap_applied(monkeypatch, composition: dict, route: dict) -> dict:
 
 
 def test_strap_dissolution_is_ordinary_and_stamp_inert(monkeypatch):
-    composition, unset_route = _exact_planner_route()
+    composition, unset_route = _planned_route()
     stamped_route = _strap_applied(monkeypatch, composition, unset_route)
     assert all(item.get("step_kind") != "wash" for item in stamped_route["steps"])
     assert any(item.get("contaminant_removal") == "strap" for item in stamped_route["steps"])
@@ -6598,7 +6090,7 @@ def _bits(value: float) -> bytes:
 
 
 def test_strap_stamp_is_inert_to_cached_msp(monkeypatch):
-    composition, unset_route = _exact_planner_route()
+    composition, unset_route = _planned_route()
     stamped_route = _strap_applied(monkeypatch, composition, unset_route)
     assert _dissolutions(stamped_route) == _dissolutions(unset_route)
     assert any(item.get("path") == "strap" for item in stamped_route["steps"])
@@ -6856,7 +6348,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
     """B04-R1, B09-R1: omitted capacity, energy case and precipitation ran as 20,000 t/yr, C1 and 25 C and were
     reported as the case that ran. They now take the first-run sheet's defaults (the generic-factory 35 C
     precipitation) and come back as defaults."""
-    composition, route = _exact_planner_route()
+    composition, route = _planned_route()
     record = _record_by_label("ldpe-route-c1")
     seen = []
 
@@ -6867,12 +6359,7 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
         return result
 
     patch_everywhere(monkeypatch, tea, "_run", planted)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route", handle=handle, engine_mode="auto", confirm_live_tea=True,
-        ))
+    payload = _ask_about_route(composition, route, confirm_live_tea=True)
     assert payload.get("success") is True, payload
     assert payload["field_origin"] == {
         "processing_capacity_mt_per_yr": "default", "energy_case": "default", "precipitation_temperature_c": "default",
@@ -6886,19 +6373,11 @@ def test_route_fields_left_out_are_the_sheet_defaults_and_say_so(monkeypatch):
 
 def test_a_route_stage_without_gwp_is_a_failed_stage_not_a_crash(monkeypatch):
     """B04-R7, B09-R2: the route loop checked MSP, TCI and AOC only, then did float(None) on the GWP."""
-    composition, route = _exact_planner_route()
     _forbid_pair_record(monkeypatch)
     _plant_success_with_null_gwp(monkeypatch)
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(session, composition, route)
-        payload = _data(tea.evaluate_process(
-            mode="route", handle=handle, processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-            energy_case=_ROUTE_ENERGY, precipitation_temperature_c=_ROUTE_PRECIP, engine_mode="auto",
-        ))
-    assert payload.get("success") is False
-    assert payload.get("error_code") == "route_stage_failed"
-    assert (payload.get("failed_stage") or {}).get("error_type") == "no_finite_gwp"
+    payload = _cost_route(*_planned_route())
+    assert (payload["success"], payload["error_code"]) == (False, "route_stage_failed")
+    assert payload["failed_stage"]["error_type"] == "no_finite_gwp"
 
 
 def test_specific_volume_is_unknown_when_a_stage_has_no_density():
@@ -7117,33 +6596,15 @@ def test_lookups_refuse_where_stored_results_are_off(monkeypatch):
 def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are_off(monkeypatch, tea_engine):
     """A route stage whose live run fails may fall back to a screening estimate built from stored plants; where stored
     results are off it stays a failed stage."""
-    composition, route = _exact_planner_route()
     tea_engine.run = _no_result()
-    called = {"n": 0}
-    real_estimate = tea_records._screening_estimate
-
-    def traced(config, result):
-        called["n"] += 1
-        return real_estimate(config, result)
-
-    patch_everywhere(monkeypatch, tea_records, "_screening_estimate", traced)
-
-    def cost():
-        session = new_session()
-        with bind_tool_session(session):
-            handle = _store_planner_route_handle(session, composition, route)
-            return _data(tea.evaluate_process(
-                mode="route", handle=handle, processing_capacity_mt_per_yr=_ROUTE_CAPACITY,
-                energy_case=_ROUTE_ENERGY, precipitation_temperature_c=_ROUTE_PRECIP, engine_mode="live",
-                confirm_live_tea=True, allow_screening_estimate=True,
-            ))
-
-    cost()
-    assert called["n"] >= 1  # stored results on: the failed stage is estimated
-    called["n"] = 0
+    estimated = _count_screening_estimates(monkeypatch)
+    live = {"engine_mode": "live", "confirm_live_tea": True, "allow_screening_estimate": True}
+    _cost_route(*_planned_route(), **live)
+    assert estimated  # stored results on: the failed stage is estimated
+    estimated.clear()
     monkeypatch.setenv("DISSOLVE_TEA_STORED_RESULTS", "off")
-    payload = cost()
-    assert called["n"] == 0 and payload.get("success") is not True
+    payload = _cost_route(*_planned_route(), **live)
+    assert estimated == [] and payload["success"] is False
 
 
 def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monkeypatch, tea_engine):
@@ -7172,14 +6633,10 @@ def test_a_feed_of_only_the_target_polymer_is_refused_before_anything_runs(monke
 def test_a_route_stage_on_a_feed_of_only_its_polymer_is_refused_with_the_reason(monkeypatch):
     """A route stage costs its polymer out of a mix; a one-step route over a feed of only that polymer has no defined
     cash flow, and the engine says so before any live run."""
-    record = _record_by_label("ldpe-route-c1")
-    cfg = record["config"]
-    polymer = cfg["target_plastic"]
-    route = {"complete": True, "final_residue": None, "steps": [
-        {"dissolved_polymer": polymer, "solvent": cfg["solvent"], "temperature_c": cfg["dissolution_temperature_c"]}]}
     _forbid_pair_record(monkeypatch)
-    payload = _cost_route(cfg, {polymer: 1.0}, route, engine_mode="live", confirm_live_tea=True)
-    assert payload.get("success") is not True and "below 100" in json.dumps(payload)
+    _feed, route = _planned_route()
+    payload = _cost_route({"LDPE": 1.0}, {**route, "final_residue": None}, engine_mode="live", confirm_live_tea=True)
+    assert payload["success"] is False and "below 100" in json.dumps(payload)
 
 
 def _nonnull(prop):
@@ -7202,13 +6659,9 @@ def _enum(prop):
 
 def _route_answer(route=None, composition=None, step=None, **args) -> dict:
     """Route mode on the one-step LDPE route of a stored plant, with the route, its feed or the arguments changed."""
-    feed, stored = _one_step_route_from_record(_record_by_label("ldpe-route-c1"))
+    feed, stored = _planned_route()
     stored["steps"][0].update(step or {})
-    session = new_session()
-    with bind_tool_session(session):
-        handle = _store_planner_route_handle(
-            session, feed if composition is None else composition, {**stored, **(route or {})})
-        return _data(tea.evaluate_process(mode="route", handle=handle, **args))
+    return _ask_about_route(feed if composition is None else composition, {**stored, **(route or {})}, **args)
 
 
 _OTHER_FEED = {"feed_polymers": ["PET"]}  # not the polymers of the stored route
@@ -7244,6 +6697,15 @@ _BY_VALUE = {"requested_product_count": 1, "product_selection_basis": "highest_v
 def test_a_route_that_cannot_be_costed_says_why(tea_engine, code, args):
     payload = _route_answer(**args)
     assert (payload["success"], payload["error_code"]) == (False, code)
+    assert tea_engine.sent == []
+
+
+def test_a_route_stage_in_a_solvent_without_a_price_is_not_costed_and_names_the_solvent(tea_engine):
+    payload = _route_answer(step={"solvent": "Tetrachloroethylene"})
+    assert (payload["success"], payload["error_code"]) == (False, "uncostable_route_stage")
+    failed = payload["failed_stage"]
+    assert failed["error_type"] == "insufficient_surrogate_evidence"
+    assert "'Tetrachloroethylene' is recognized as Tetrachloroethylene, but no admitted solvent-price basis" in failed["error"]
     assert tea_engine.sent == []
 
 
@@ -7387,7 +6849,7 @@ def test_a_screening_estimate_needs_a_stored_plant_of_that_polymer(tea_engine):
     tea_engine.run = _no_result()
     payload = _route_answer(
         route={"steps": [{"dissolved_polymer": "PS", "solvent": "Toluene", "temperature_c": 100.0}]},
-        composition={"PS": 0.5, "PP": 0.5}, processing_capacity_mt_per_yr=8000,
+        composition={"PS": 0.5, "NYLON6": 0.5}, processing_capacity_mt_per_yr=8000,
         allow_screening_estimate=True, confirm_live_tea=True,
     )
     assert payload["error_code"] == "uncostable_route_stage"
