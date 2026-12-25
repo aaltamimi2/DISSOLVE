@@ -36,8 +36,8 @@ from .tea_lookup import (
 )
 from .tea_plan_ranking import _rank_planner_routes
 from .tea_process_config import (
-    _batch_field_origin, _evaluate_basis, _evaluate_energy_case, first_run_sheet_defaults, _refuse_out_of_range,
-    _refuse_process_config_ingest, _refuse_process_config_items, _scenario_config,
+    _evaluate_basis, first_run_sheet_defaults, _refuse_out_of_range, _refuse_process_config_ingest,
+    _refuse_process_config_items, _scenario_config,
 )
 from .tea_records import (
     _METRICS, _cache_index, _config_key, _flowsheet_switch_deltas, _key_without, _provenance,
@@ -397,7 +397,7 @@ def _evaluate_process_envelope(
     plant_run: bool = False,
     basis: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """An engine's answer as evaluate_process gives it. basis: what _evaluate_basis needs to name the plant fields."""
+    """An engine's answer as evaluate_process gives it. basis: what an evaluate call named, for _evaluate_basis."""
     envelope = json.loads(raw)
     data = envelope["data"]
     if basis is not None:
@@ -641,13 +641,7 @@ def evaluate_process(
     basis = None
     if token == "evaluate":
         callers = [item for item in request["scenarios"] or [] if isinstance(item, dict)]
-        silent, origin, by_scenario = _batch_field_origin(callers)
-        basis = {
-            "field_origin": origin,
-            "silently_defaulted": silent,
-            "energy_case": _evaluate_energy_case(*callers[:1], held_process_basis),
-            "field_origin_by_scenario": by_scenario,
-        }
+        basis = {"callers": callers, "held": held_process_basis}
         raw = evaluate_tea_lca_scenarios(**request)
     elif token == "sensitivity":
         raw = analyze_tea_sensitivity(**request)

@@ -6041,6 +6041,37 @@ def test_omitted_nine_inherit_from_evaluate_handle():
     )
 
 
+_BOILER_FIELDS = {"natural_gas_price_usd_per_m3", "steam_power_depreciation"}
+
+
+@pytest.mark.parametrize("asked", [
+    {},
+    {"process_config": {"solvent_price_usd_per_kg": 3.0}},
+    {"process_config": {"energy_case": " "}},
+    {"process_configs": [{"label": "a"}, {"label": "b"}]},
+    {"screening_shortlist": {"source": "explicit", "items": [
+        {"target_polymer": "LDPE", "solvent": "Dodecane", "dissolution_temperature_c": 145.0}]}},
+])
+@pytest.mark.parametrize("runs", [True, False])
+@pytest.mark.parametrize("energy_case, n_fields", [("C1", 46), ("C2", 44), ("C3", 46)])
+def test_a_plant_from_a_handle_is_described_with_the_fields_of_its_energy_case(
+        tea_engine, energy_case, n_fields, runs, asked):
+    """Only a plant with its own boiler (C1 and C3) has a gas price and a boiler depreciation."""
+    record = _record_by_label(f"ldpe-route-{energy_case.lower()}")
+    tea_engine.run = _no_result() if not runs else lambda config, timeout: copy.deepcopy(record["result"])
+    session = new_session()
+    with bind_tool_session(session):
+        handle, _first = _store_evaluate_handle(session, record)
+        payload = _data(tea.evaluate_process(
+            mode="evaluate", handle=handle, engine_mode="live", confirm_live_tea=True, **asked))
+    assert payload["success"] is runs
+    assert payload["comparison_rows" if runs else "failures"][0]["energy_case"] == energy_case
+    assert len(payload["process_basis"]) == n_fields
+    described = {*payload["process_basis"], *payload["field_origin"], *payload.get("silently_defaulted", {})}
+    assert described & _BOILER_FIELDS == (set() if energy_case == "C2" else _BOILER_FIELDS)
+    assert payload.get("silently_defaulted", {}).get("energy_case", energy_case) == energy_case
+
+
 def test_override_is_supplied_and_rest_inherited(tea_engine):
     record = _record_with_energy("C1")
     cfg = record["config"]
@@ -7889,15 +7920,11 @@ def test_a_batch_evaluate_names_the_fields_its_scenarios_disagree_on():
     as a default."""
     first = {k: v for k, v in _REVIEW_BASE.items() if k != "solvent_loss_pct"}
     second = {**_REVIEW_BASE, "solvent_loss_pct": 2.0}
-    silent, origin, by_scenario = tea_process_config._batch_field_origin([first, second])
-    assert origin["solvent_loss_pct"] == "mixed_by_scenario"
-    assert by_scenario["solvent_loss_pct"] == ["default", "supplied"]
-    assert "solvent_loss_pct" not in silent
     basis = tea_process_config._evaluate_basis(
-        {"success": True, "comparison_rows": []},
-        field_origin=origin, silently_defaulted=silent, field_origin_by_scenario=by_scenario,
-    )
+        {"success": True, "comparison_rows": []}, callers=[first, second], held=None)
+    assert basis["field_origin"]["solvent_loss_pct"] == "mixed_by_scenario"
     assert basis["field_origin_by_scenario"]["solvent_loss_pct"] == ["default", "supplied"]
+    assert "solvent_loss_pct" not in basis["silently_defaulted"]
 
 
 @pytest.mark.parametrize("energy_case", ["C1", "C2"])

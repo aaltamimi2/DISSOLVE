@@ -201,11 +201,12 @@ def caller_named_public_process_fields(config: Mapping[str, Any]) -> list[str]:
 
 
 def silently_defaulted_process_fields(
-    config: Optional[Mapping[str, Any]] = None,
+    config: Optional[Mapping[str, Any]] = None, energy_case: str = "C1",
 ) -> dict[str, Any]:
-    """The sheet's defaults for the fields the caller did not name. A default that is empty is left out."""
+    """The sheet's defaults for the fields the caller did not name. A default that is empty is left out. energy_case is
+    the plant's own, for a caller who named none."""
     raw = dict(config or {})
-    energy = _energy_case_token(raw.get("energy_case") or "C1") or "C1"
+    energy = _energy_case_token(raw.get("energy_case") or "") or energy_case
     defaults = first_run_sheet_defaults(energy_case=energy)
     named = caller_named_public_process_fields(raw)
     silent: dict[str, Any] = {}
@@ -219,13 +220,13 @@ def silently_defaulted_process_fields(
 
 
 def evaluate_caller_field_origin(
-    config: Optional[Mapping[str, Any]] = None,
+    config: Optional[Mapping[str, Any]] = None, energy_case: str = "C1",
 ) -> dict[str, str]:
     """Where each field of an evaluate call came from: supplied by the caller, or a default."""
     raw = dict(config or {})
     origin = {name: "supplied" for name in caller_named_public_process_fields(raw)}
     origin.update({
-        name: "default" for name in silently_defaulted_process_fields(raw)
+        name: "default" for name in silently_defaulted_process_fields(raw, energy_case)
     })
     return origin
 
@@ -562,17 +563,20 @@ def _scenario_config(
 
 
 def _batch_field_origin(
-    callers: Sequence[Mapping[str, Any]],
+    callers: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, Any] | None, dict[str, str], dict[str, list[str]] | None]:
     """Silently defaulted fields, field origin, and per-scenario origins for the fields where scenarios differ.
 
     One scenario: its own. Several: a field defaulted in every scenario is defaulted; a field one scenario sets and
     another leaves at the default is "mixed_by_scenario", with each scenario's origin in scenario order, so the
-    envelope never reports the first scenario's origin for all of them."""
+    envelope never reports the first scenario's origin for all of them.
+
+    rows are the scenarios' result rows; a refused call has none."""
     if not callers:
         return None, {}, None
-    silents = [silently_defaulted_process_fields(item) for item in callers]
-    origins = [evaluate_caller_field_origin(item) for item in callers]
+    cases = [_evaluate_energy_case(row) for row in rows] or ["C1"] * len(callers)
+    silents = [silently_defaulted_process_fields(item, case) for item, case in zip(callers, cases)]
+    origins = [evaluate_caller_field_origin(item, case) for item, case in zip(callers, cases)]
     if len(callers) == 1:
         return silents[0], origins[0], None
     names = sorted({name for origin in origins for name in origin})
@@ -593,16 +597,16 @@ def _batch_field_origin(
 
 
 def _evaluate_basis(
-    data: Mapping[str, Any],
-    *,
-    field_origin: Mapping[str, str],
-    silently_defaulted: Optional[Mapping[str, Any]],
-    energy_case: str = "C1",
-    field_origin_by_scenario: Optional[Mapping[str, list[str]]] = None,
+    data: Mapping[str, Any], *, callers: Sequence[Mapping[str, Any]], held: Optional[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """The plant fields an answer rests on, where each value came from, and which were silently defaulted."""
+    """The plant fields an answer rests on, where each value came from, and which were silently defaulted.
+
+    A plant taken from a handle has its energy case, and with it its fields, from there: the result row names it."""
+    rows = data.get("comparison_rows") or data.get("failures") or []
+    silently_defaulted, field_origin, by_scenario = _batch_field_origin(callers, rows)
+    energy_case = _evaluate_energy_case(*callers[:1], held, *rows[:1])
     return {
-        **({"field_origin_by_scenario": field_origin_by_scenario} if field_origin_by_scenario else {}),
+        **({"field_origin_by_scenario": by_scenario} if by_scenario else {}),
         **({"silently_defaulted": silently_defaulted} if silently_defaulted else {}),
         "field_origin": _complete_evaluate_basis_origin(
             field_origin, energy_case=energy_case, inherited=_first_row_field_origin(data),
