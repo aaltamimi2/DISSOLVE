@@ -62,7 +62,7 @@ import hashlib
 import math
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import AbstractSet, Any, Iterable, Mapping, Optional, Sequence
 
@@ -235,7 +235,6 @@ class LiveAdmission:
     package_oligomer_present: Optional[bool]
     oligomer_injection_required: bool
     row: Optional[PolymerRow] = None
-    extra: dict[str, Any] = field(default_factory=dict)
 
 
 def _generic_process() -> ProcessAssumptions:
@@ -678,53 +677,49 @@ def _close(left: float, right: float, abs_tol: float = 1e-9) -> bool:
 
 
 def _config_float(config: Mapping[str, Any], key: str) -> Optional[float]:
-    if key not in config or config[key] is None:
-        return None
     try:
-        return float(config[key])
+        return float(config.get(key))
     except (TypeError, ValueError):
         return None
 
 
 def executed_setpoint_mismatches(
-    process: ProcessAssumptions,
-    config: Optional[Mapping[str, Any]],
+    process: Optional[ProcessAssumptions], config: Optional[Mapping[str, Any]],
 ) -> tuple[str, ...]:
     """Worker-applied knobs that differ from this process basis.
 
     A missing config cannot be cited as a validated execution: standing is
     a predicate over what ran, not over the pair's names.
     """
-    required = (
-        "dissolution_temperature_c",
-        "precipitation_temperature_c",
-        "dissolution_capacity",
+    if process is None or config is None:
+        return ("dissolution_temperature_c", "precipitation_temperature_c", "dissolution_capacity")
+    temperature = _config_float(config, "dissolution_temperature_c")
+    precipitation = _config_float(config, "precipitation_temperature_c")
+    capacity_pct = _config_float(config, "dissolution_capacity")
+    capacity = None if capacity_pct is None else capacity_pct / 100.0
+    executed_and_claimed = (
+        ("dissolution_temperature_c", temperature, process.dissolution_temperature_c, 1e-9),
+        ("precipitation_temperature_c", precipitation, process.precipitation_temperature_c, 1e-9),
+        ("dissolution_capacity", capacity, process.dissolution_capacity_wt_per_vol, 1e-12),
     )
-    if config is None:
-        return required
-    mismatches: list[str] = []
-    executed_t = _config_float(config, "dissolution_temperature_c")
-    executed_precip = _config_float(config, "precipitation_temperature_c")
-    executed_capacity_pct = _config_float(config, "dissolution_capacity")
-    if executed_t is None or not _close(
-        executed_t, process.dissolution_temperature_c,
-    ):
-        mismatches.append("dissolution_temperature_c")
-    if executed_precip is None or not _close(
-        executed_precip, process.precipitation_temperature_c,
-    ):
-        mismatches.append("precipitation_temperature_c")
-    if executed_capacity_pct is None:
-        mismatches.append("dissolution_capacity")
-    else:
-        executed_wt_per_vol = executed_capacity_pct / 100.0
-        if not _close(
-            executed_wt_per_vol,
-            process.dissolution_capacity_wt_per_vol,
-            abs_tol=1e-12,
-        ):
-            mismatches.append("dissolution_capacity")
-    return tuple(mismatches)
+    return tuple(name for name, executed, claimed, tolerance in executed_and_claimed
+                 if executed is None or not _close(executed, claimed, tolerance))
+
+
+def _standings(
+    row: PolymerRow, process: Optional[ProcessAssumptions], mismatches: Sequence[str], disagreements: Sequence[str],
+) -> tuple[dict[str, str], list[str]]:
+    """The standing of each group of parameters behind a live number, and the name of every one that is not validated."""
+    steps_as_claimed = process is not None and not mismatches and not disagreements
+    standings = {
+        "chemical": row.chemical.standing if row.chemical else PROVISIONAL,
+        "oligomer": row.oligomer.standing if row.oligomer else PROVISIONAL,
+        "process_steps": process.standing if steps_as_claimed else PROVISIONAL,
+    }
+    provisional = [name for name, standing in standings.items() if standing != VALIDATED]
+    if row.chemist_signoff_required:
+        provisional.append("chemist_signoff_required")
+    return standings, list(dict.fromkeys([*provisional, *mismatches, *disagreements]))
 
 
 def parameters_are_provisional(
@@ -734,20 +729,8 @@ def parameters_are_provisional(
     package_disagreements: Optional[Iterable[str]] = None,
 ) -> bool:
     """True if any parameter that feeds a live number is provisional."""
-    if row.chemist_signoff_required:
-        return True
-    if row.chemical is not None and row.chemical.standing != VALIDATED:
-        return True
-    if row.oligomer is not None and row.oligomer.standing != VALIDATED:
-        return True
     process = process_assumptions_for(row, solvent)
-    if process is None or process.standing != VALIDATED:
-        return True
-    if executed_setpoint_mismatches(process, config):
-        return True
-    if tuple(package_disagreements or ()):
-        return True
-    return False
+    return bool(_standings(row, process, executed_setpoint_mismatches(process, config), tuple(package_disagreements or ()))[1])
 
 
 def live_parameter_standing_payload(
@@ -767,75 +750,27 @@ def live_parameter_standing_payload(
     ``can_cite_as_validated_process: false``.
     """
     process = process_assumptions_for(row, solvent)
-    if package_disagreements is not None:
-        disagreements = tuple(package_disagreements)
-    elif plastics_root is not None:
+    disagreements = tuple(package_disagreements or ())
+    if package_disagreements is None and plastics_root is not None:
         try:
-            disagreements = surface_package_disagreements(
-                row, solvent, plastics_root,
-            )
+            disagreements = surface_package_disagreements(row, solvent, plastics_root)
         except PackageInspectionError as error:
             disagreements = (error.diagnostic_reason,)
-    else:
-        disagreements = ()
-    mismatches = (
-        executed_setpoint_mismatches(process, config)
-        if process is not None else
-        (
-            "dissolution_temperature_c",
-            "precipitation_temperature_c",
-            "dissolution_capacity",
-        )
-    )
-    provisional = parameters_are_provisional(
-        row, solvent, config=config, package_disagreements=disagreements,
-    )
-    chemical_standing = (
-        row.chemical.standing if row.chemical is not None else PROVISIONAL
-    )
-    oligomer_standing = (
-        row.oligomer.standing if row.oligomer is not None else PROVISIONAL
-    )
-    process_standing = process.standing if process is not None else PROVISIONAL
-    if mismatches or disagreements:
-        process_standing = PROVISIONAL
-    provisional_parameters = [
-        name for name, standing in (
-            ("chemical", chemical_standing),
-            ("oligomer", oligomer_standing),
-            ("process_steps", process_standing),
-        )
-        if standing != VALIDATED
-    ]
-    if row.chemist_signoff_required:
-        provisional_parameters.append("chemist_signoff_required")
-    for item in mismatches:
-        if item not in provisional_parameters:
-            provisional_parameters.append(item)
-    for item in disagreements:
-        if item not in provisional_parameters:
-            provisional_parameters.append(item)
+    mismatches = executed_setpoint_mismatches(process, config)
+    standings, provisional_parameters = _standings(row, process, mismatches, disagreements)
     executed = None
     if config is not None:
         capacity_pct = _config_float(config, "dissolution_capacity")
         executed = {
-            "dissolution_temperature_c": _config_float(
-                config, "dissolution_temperature_c",
-            ),
-            "precipitation_temperature_c": _config_float(
-                config, "precipitation_temperature_c",
-            ),
+            "dissolution_temperature_c": _config_float(config, "dissolution_temperature_c"),
+            "precipitation_temperature_c": _config_float(config, "precipitation_temperature_c"),
             "dissolution_capacity_wt_percent": capacity_pct,
-            "dissolution_capacity_wt_per_vol": (
-                None if capacity_pct is None else capacity_pct / 100.0
-            ),
+            "dissolution_capacity_wt_per_vol": None if capacity_pct is None else capacity_pct / 100.0,
         }
     standing = {
         "target_plastic": row.grid_name,
         "identity_in_model": row.identity_in_model,
-        "chemical": chemical_standing,
-        "oligomer": oligomer_standing,
-        "process_steps": process_standing,
+        **standings,
         "committed_pair": process.committed_pair if process else None,
         "chemist_signoff_required": row.chemist_signoff_required,
         "provisional_parameters": provisional_parameters,
@@ -847,20 +782,16 @@ def live_parameter_standing_payload(
     if row.chemist_signoff_required:
         standing["chemist_signoff_note"] = row.chemist_signoff_note
     payload: dict[str, Any] = {
-        "can_cite_as_validated_process": not provisional,
+        "can_cite_as_validated_process": not provisional_parameters,
         "live_parameter_standing": standing,
     }
-    if not provisional:
-        return payload
-    metrics = list(present_metrics or LIVE_COSTED_METRIC_FIELDS)
-    payload["process_parameter_status"] = {
-        field: PROCESS_PARAMETER_STATUS_CODE for field in metrics
-    }
-    payload["process_parameter_status_definitions"] = {
-        PROCESS_PARAMETER_STATUS_CODE: dict(
-            PROCESS_PARAMETER_STATUS_DEFINITION,
-        ),
-    }
+    if provisional_parameters:
+        payload["process_parameter_status"] = {
+            metric: PROCESS_PARAMETER_STATUS_CODE for metric in present_metrics or LIVE_COSTED_METRIC_FIELDS
+        }
+        payload["process_parameter_status_definitions"] = {
+            PROCESS_PARAMETER_STATUS_CODE: dict(PROCESS_PARAMETER_STATUS_DEFINITION),
+        }
     return payload
 
 
@@ -897,6 +828,23 @@ def attach_live_parameter_standing(
     return result
 
 
+def _refuse(
+    grid_name: str, error: str, row: Optional[PolymerRow] = None, *,
+    chemical_present: Optional[bool] = None, oligomer_present: Optional[bool] = None,
+) -> LiveAdmission:
+    return LiveAdmission(
+        admitted=False,
+        grid_name=grid_name,
+        identity_in_model=row.identity_in_model if row else None,
+        error_type="unsupported_live_target",
+        error=error,
+        package_chemical_present=chemical_present,
+        package_oligomer_present=oligomer_present,
+        oligomer_injection_required=False,
+        row=row,
+    )
+
+
 def admit_live_target(
     name: str,
     package_chemical_ids: Optional[AbstractSet[str]] = None,
@@ -911,89 +859,38 @@ def admit_live_target(
     token = str(name or "").strip().upper()
     row = POLYMERS.get(token)
     if row is None:
-        return LiveAdmission(
-            admitted=False,
-            grid_name=token,
-            identity_in_model=None,
-            error_type="unsupported_live_target",
-            error=(
-                f"{token} is not on the live TEA parameter surface; "
-                "refusing to pass the raw name into the generic STRAP "
-                "factory (that path PET-clones unknown plastics)."
-            ),
-            package_chemical_present=None,
-            package_oligomer_present=None,
-            oligomer_injection_required=False,
-        )
+        return _refuse(token, (
+            f"{token} is not on the live TEA parameter surface; "
+            "refusing to pass the raw name into the generic STRAP "
+            "factory (that path PET-clones unknown plastics)."
+        ))
     if row.admission != ADMISSION_LIVE:
-        return LiveAdmission(
-            admitted=False,
-            grid_name=row.grid_name,
-            identity_in_model=row.identity_in_model,
-            error_type="unsupported_live_target",
-            error=(
-                f"Live TEA will not simulate {row.grid_name}: "
-                f"{row.refuse_reason}"
-            ),
-            package_chemical_present=False,
-            package_oligomer_present=False,
-            oligomer_injection_required=False,
-            row=row,
+        return _refuse(
+            row.grid_name, f"Live TEA will not simulate {row.grid_name}: {row.refuse_reason}", row,
+            chemical_present=False, oligomer_present=False,
         )
-
     chemical_present: Optional[bool] = None
     oligomer_present: Optional[bool] = None
+    can_inject = bool(row.oligomer and row.oligomer.inject_if_missing)
     if package_chemical_ids is not None:
-        chemical_present = row.identity_in_model in package_chemical_ids
         oligomer_id = row.oligomer.chemical_id if row.oligomer else None
-        oligomer_present = (
-            False if oligomer_id is None else oligomer_id in package_chemical_ids
-        )
+        chemical_present = row.identity_in_model in package_chemical_ids
+        oligomer_present = oligomer_id is not None and oligomer_id in package_chemical_ids
         if not chemical_present:
-            return LiveAdmission(
-                admitted=False,
-                grid_name=row.grid_name,
-                identity_in_model=row.identity_in_model,
-                error_type="unsupported_live_target",
-                error=(
-                    f"{row.grid_name} maps to process-model ID "
-                    f"{row.identity_in_model}, which is not in the "
-                    "package chemical outline. Refusing to let the "
-                    "generic factory PET-clone it."
-                ),
-                package_chemical_present=False,
-                package_oligomer_present=oligomer_present,
-                oligomer_injection_required=False,
-                row=row,
-            )
-        if oligomer_present is False:
-            can_inject = bool(
-                row.oligomer and row.oligomer.inject_if_missing
-            )
-            if not can_inject:
-                return LiveAdmission(
-                    admitted=False,
-                    grid_name=row.grid_name,
-                    identity_in_model=row.identity_in_model,
-                    error_type="unsupported_live_target",
-                    error=(
-                        f"{row.grid_name} chemical {row.identity_in_model} "
-                        "is in the outline but "
-                        f"{oligomer_id} is not, and this table does not "
-                        "supply an oligomer injection. Refusing to compile "
-                        "a reaction against a missing species."
-                    ),
-                    package_chemical_present=True,
-                    package_oligomer_present=False,
-                    oligomer_injection_required=False,
-                    row=row,
-                )
-
-    inject = bool(
-        row.oligomer
-        and row.oligomer.inject_if_missing
-        and oligomer_present is not True
-    )
+            return _refuse(row.grid_name, (
+                f"{row.grid_name} maps to process-model ID "
+                f"{row.identity_in_model}, which is not in the "
+                "package chemical outline. Refusing to let the "
+                "generic factory PET-clone it."
+            ), row, chemical_present=False, oligomer_present=oligomer_present)
+        if not oligomer_present and not can_inject:
+            return _refuse(row.grid_name, (
+                f"{row.grid_name} chemical {row.identity_in_model} "
+                "is in the outline but "
+                f"{oligomer_id} is not, and this table does not "
+                "supply an oligomer injection. Refusing to compile "
+                "a reaction against a missing species."
+            ), row, chemical_present=True, oligomer_present=False)
     return LiveAdmission(
         admitted=True,
         grid_name=row.grid_name,
@@ -1002,7 +899,7 @@ def admit_live_target(
         error="",
         package_chemical_present=chemical_present,
         package_oligomer_present=oligomer_present,
-        oligomer_injection_required=inject,
+        oligomer_injection_required=can_inject and not oligomer_present,
         row=row,
     )
 
@@ -1024,33 +921,11 @@ def present_costed_metrics(result: Mapping[str, Any]) -> tuple[str, ...]:
 # without importing BioSTEAM. Used by admission and by doctor.
 # ===========================================================================
 
-_PROPERTY_PACKAGE_RELATIVE = (
-    Path("plastics") / "strap" / "property_package.py",
-    Path("strap") / "property_package.py",
-)
-_PROCESS_MODEL_RELATIVE = (
-    Path("plastics") / "strap" / "process_model.py",
-    Path("strap") / "process_model.py",
-)
-_DISSOLUTION_STEPS_RELATIVE = (
-    Path("plastics") / "strap" / "dissolution_steps.py",
-    Path("strap") / "dissolution_steps.py",
-)
-_PRECIPITATION_STEPS_RELATIVE = (
-    Path("plastics") / "strap" / "precipitation_steps.py",
-    Path("strap") / "precipitation_steps.py",
-)
-
 CITED_STRAP_SOURCE_NAMES = (
     "property_package",
     "dissolution_steps",
     "precipitation_steps",
 )
-_CITED_STRAP_RELATIVE = {
-    "property_package": _PROPERTY_PACKAGE_RELATIVE,
-    "dissolution_steps": _DISSOLUTION_STEPS_RELATIVE,
-    "precipitation_steps": _PRECIPITATION_STEPS_RELATIVE,
-}
 
 
 def _read_strap_bytes(path: Path) -> bytes:
@@ -1059,6 +934,16 @@ def _read_strap_bytes(path: Path) -> bytes:
         return path.read_bytes()
     except OSError as error:
         raise PackageInspectionError(path, error) from error
+
+
+def _source_hashes(paths: Mapping[str, Optional[Path]]) -> dict[str, Any]:
+    sources: dict[str, dict[str, Any]] = {}
+    for name, path in paths.items():
+        if path is None or not path.is_file():
+            sources[name] = {"path": None, "sha256": None}
+        else:
+            sources[name] = {"path": str(path), "sha256": hashlib.sha256(_read_strap_bytes(path)).hexdigest()}
+    return {"sources": sources, "missing": tuple(name for name, source in sources.items() if source["path"] is None)}
 
 
 def cited_strap_source_provenance(
@@ -1070,38 +955,13 @@ def cited_strap_source_provenance(
     are the files the table copies numbers from; a handshake that hashes
     only process_model.py seals the wrong door.
     """
-    sources: dict[str, dict[str, Any]] = {}
-    missing: list[str] = []
-    for name, relatives in _CITED_STRAP_RELATIVE.items():
-        path = resolve_strap_file(plastics_root, relatives)
-        if path is None or not path.is_file():
-            missing.append(name)
-            sources[name] = {"path": None, "sha256": None}
-            continue
-        sources[name] = {
-            "path": str(path),
-            "sha256": hashlib.sha256(_read_strap_bytes(path)).hexdigest(),
-        }
-    return {"sources": sources, "missing": tuple(missing)}
+    return _source_hashes({name: _strap_file(plastics_root, name) for name in CITED_STRAP_SOURCE_NAMES})
 
 
 def loaded_cited_strap_source_provenance() -> dict[str, Any]:
     """Hash imported ``plastics.strap`` modules the table cites."""
-    sources: dict[str, dict[str, Any]] = {}
-    missing: list[str] = []
-    for name in CITED_STRAP_SOURCE_NAMES:
-        module = sys.modules.get(f"plastics.strap.{name}")
-        path_raw = getattr(module, "__file__", None) if module is not None else None
-        path = Path(str(path_raw)).resolve() if path_raw else None
-        if path is None or not path.is_file():
-            missing.append(name)
-            sources[name] = {"path": None, "sha256": None}
-            continue
-        sources[name] = {
-            "path": str(path),
-            "sha256": hashlib.sha256(_read_strap_bytes(path)).hexdigest(),
-        }
-    return {"sources": sources, "missing": tuple(missing)}
+    loaded = {name: getattr(sys.modules.get(f"plastics.strap.{name}"), "__file__", None) for name in CITED_STRAP_SOURCE_NAMES}
+    return _source_hashes({name: Path(str(file)).resolve() if file else None for name, file in loaded.items()})
 
 
 def cited_package_sha256_map(
@@ -1148,46 +1008,39 @@ def resolve_plastics_path(path: Optional[str] = None) -> Optional[Path]:
     return VENDORED_PLASTICS if (VENDORED_PLASTICS / "plastics").is_dir() else None
 
 
-def resolve_strap_file(
-    root: Path, candidates: tuple[Path, ...],
-) -> Optional[Path]:
-    for relative in candidates:
-        candidate = root / relative
-        if candidate.is_file():
-            return candidate
+def _strap_file(root: Path, name: str) -> Optional[Path]:
+    """One strap source file, whether ``root`` is the folder that holds the plastics package or the package itself."""
+    for folder in (root / "plastics" / "strap", root / "strap"):
+        if (folder / f"{name}.py").is_file():
+            return folder / f"{name}.py"
     return None
 
 
 def plastics_layout_diagnosis(root: Path) -> dict[str, Any]:
     """Say which layout DISSOLVE_PLASTICS_PATH actually is."""
-    inner = resolve_strap_file(root, (Path("strap") / "property_package.py",))
-    outer = resolve_strap_file(
-        root, (Path("plastics") / "strap" / "property_package.py",),
-    )
-    if outer is not None:
+    property_package = _strap_file(root, "property_package")
+    process_model = _strap_file(root, "process_model")
+    if property_package is None:
+        layout = "unrecognised"
+        expected_import = (
+            "neither plastics/strap/property_package.py nor "
+            "strap/property_package.py exists under this path"
+        )
+    elif property_package == root / "plastics" / "strap" / "property_package.py":
         layout = "package_parent"
         expected_import = "plastics.strap (PYTHONPATH = this directory)"
-    elif inner is not None:
+    else:
         layout = "inner_package_dir"
         expected_import = (
             "plastics.strap requires DISSOLVE_PLASTICS_PATH to be the "
             "parent of this directory (the folder that contains the "
             "`plastics` package), not the inner package dir"
         )
-    else:
-        layout = "unrecognised"
-        expected_import = (
-            "neither plastics/strap/property_package.py nor "
-            "strap/property_package.py exists under this path"
-        )
     return {
         "root": str(root),
         "layout": layout,
-        "property_package_path": str(outer or inner) if (outer or inner) else None,
-        "process_model_path": (
-            str(resolve_strap_file(root, _PROCESS_MODEL_RELATIVE))
-            if resolve_strap_file(root, _PROCESS_MODEL_RELATIVE) else None
-        ),
+        "property_package_path": str(property_package) if property_package else None,
+        "process_model_path": str(process_model) if process_model else None,
         "import_note": expected_import,
     }
 
@@ -1202,9 +1055,8 @@ def _call_name(node: ast.AST) -> str:
 
 def _parse_strap_source(path: Path) -> ast.AST:
     try:
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
-        compile(source, str(path), "exec")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        compile(tree, str(path), "exec")  # what only the compiler refuses, such as a return outside a function
         return tree
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
         raise PackageInspectionError(path, error) from error
@@ -1229,12 +1081,12 @@ def inspect_cited_strap_sources(plastics_root: Path) -> None:
 def inspect_ready_claim_sources(plastics_root: Path) -> None:
     """Parse cited strap sources and process_model.py when the file exists."""
     inspect_cited_strap_sources(plastics_root)
-    model = resolve_strap_file(plastics_root, _PROCESS_MODEL_RELATIVE)
+    model = _strap_file(plastics_root, "process_model")
     if model is not None:
         _parse_strap_source(model)
 
 
-def _ast_number(node: ast.AST) -> Optional[float]:
+def _ast_number(node: Optional[ast.AST]) -> Optional[float]:
     """Evaluate a numeric AST made of constants and + - * / only."""
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return float(node.value)
@@ -1262,93 +1114,43 @@ def _ast_number(node: ast.AST) -> Optional[float]:
     return None
 
 
-def _outline_entry_id(node: ast.AST) -> Optional[str]:
-    """One ChemicalsOutline element: a bare ID string or ChemicalDraft's ID."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.Call) and _call_name(node.func) == "ChemicalDraft":
-        if node.args and isinstance(node.args[0], ast.Constant):
-            value = node.args[0].value
-            if isinstance(value, str):
-                return value
+def _ast_string(node: Optional[ast.AST]) -> Optional[str]:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _outline_entries(tree: ast.Module) -> list[ast.expr]:
+    """The elements of STRAP_chemicals_outline = ChemicalsOutline([ ... ])."""
+    entries: list[ast.expr] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "STRAP_chemicals_outline" for target in node.targets
+        ):
+            call = node.value
+            if (isinstance(call, ast.Call) and _call_name(call.func) == "ChemicalsOutline" and call.args
+                    and isinstance(call.args[0], (ast.List, ast.Tuple))):
+                entries += call.args[0].elts
+    return entries
+
+
+def _draft_id(entry: ast.expr) -> Optional[str]:
+    """The ID a ``ChemicalDraft(...)`` entry declares; None for any other entry."""
+    if isinstance(entry, ast.Call) and _call_name(entry.func) == "ChemicalDraft" and entry.args:
+        return _ast_string(entry.args[0])
     return None
 
 
-def _chemical_draft_ids(node: ast.AST) -> list[str]:
-    """IDs in STRAP_chemicals_outline = ChemicalsOutline([ ... ])."""
-    ids: list[str] = []
-    if not isinstance(node, ast.Call) or _call_name(node.func) != "ChemicalsOutline":
-        return ids
-    if not node.args:
-        return ids
-    elements = node.args[0]
-    if isinstance(elements, (ast.List, ast.Tuple)):
-        for elt in elements.elts:
-            ident = _outline_entry_id(elt)
-            if ident:
-                ids.append(ident)
-    return ids
-
-
-def _chemical_draft_fields(node: ast.AST) -> Optional[dict[str, Any]]:
-    if not isinstance(node, ast.Call) or _call_name(node.func) != "ChemicalDraft":
-        return None
-    if not node.args or not isinstance(node.args[0], ast.Constant):
-        return None
-    ident = node.args[0].value
-    if not isinstance(ident, str):
-        return None
-    fields: dict[str, Any] = {"id": ident}
-    for keyword in node.keywords:
-        name = keyword.arg
-        if name == "formula" and isinstance(keyword.value, ast.Constant):
-            if isinstance(keyword.value.value, str):
-                fields["formula"] = keyword.value.value
-        elif name in {"rho", "Cp", "Tm", "Tb"}:
-            number = _ast_number(keyword.value)
-            if number is not None:
-                fields[name] = number
-            else:
-                fields[f"{name}_uninspectable"] = True
-        elif name == "search_ID" and isinstance(keyword.value, ast.Constant):
-            if isinstance(keyword.value.value, str):
-                fields["search_ID"] = keyword.value.value
-    return fields
-
-
-def _outline_chemical_drafts(tree: ast.AST) -> dict[str, dict[str, Any]]:
+def _outline_chemical_drafts(tree: ast.Module) -> dict[str, dict[str, Any]]:
+    """Each draft's formula, search ID and constant numbers by its ID; what cannot be read from the source is left out."""
     drafts: dict[str, dict[str, Any]] = {}
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
+    for entry in _outline_entries(tree):
+        ident = _draft_id(entry)
+        if ident is None:
             continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRAP_chemicals_outline"
-            for target in node.targets
-        ):
-            continue
-        call = node.value
-        if (
-            not isinstance(call, ast.Call)
-            or _call_name(call.func) != "ChemicalsOutline"
-            or not call.args
-        ):
-            continue
-        elements = call.args[0]
-        if not isinstance(elements, (ast.List, ast.Tuple)):
-            continue
-        for elt in elements.elts:
-            fields = _chemical_draft_fields(elt)
-            if fields:
-                drafts[fields["id"]] = fields
+        given = {keyword.arg: keyword.value for keyword in entry.keywords}
+        fields = {name: _ast_string(given.get(name)) for name in ("formula", "search_ID")}
+        fields.update((name, _ast_number(given.get(name))) for name in ("rho", "Cp", "Tm", "Tb"))
+        drafts[ident] = {name: value for name, value in fields.items() if value is not None}
     return drafts
-
-
-def _constructor_calls(tree: ast.AST, name: str) -> list[ast.Call]:
-    found: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _call_name(node.func) == name:
-            found.append(node)
-    return found
 
 
 # Constructor parameter order in plastics 0.1.4 (dissolution_steps.py, precipitation_steps.py).
@@ -1370,68 +1172,39 @@ def _call_arguments(call: ast.Call, names: Sequence[str]) -> dict[str, ast.AST]:
     return bound
 
 
-def _named_string(bound: Mapping[str, ast.AST], name: str) -> Optional[str]:
-    node = bound.get(name)
-    if not isinstance(node, ast.Constant):
-        return None
-    return node.value if isinstance(node.value, str) else None
+def _steps_from_source(
+    path: Path, constructor: str, parameters: Sequence[str], numbers: Mapping[str, str],
+) -> dict[tuple[str, str], dict[str, float]]:
+    """The steps a source file builds for a named plastic and solvent, when every one of ``numbers`` is a constant there.
+
+    ``numbers`` maps the constructor's parameter to the name the number is returned under.
+    """
+    steps: dict[tuple[str, str], dict[str, float]] = {}
+    for call in ast.walk(_parse_strap_source(path)):
+        if not isinstance(call, ast.Call) or _call_name(call.func) != constructor:
+            continue
+        bound = _call_arguments(call, parameters)
+        plastic, solvent = _ast_string(bound.get("plastic")), _ast_string(bound.get("solvent"))
+        values = {field: _ast_number(bound.get(name)) for name, field in numbers.items()}
+        if plastic is not None and solvent is not None and all(value is not None for value in values.values()):
+            steps[(plastic, solvent.casefold())] = values
+    return steps
 
 
 def package_dissolution_steps_from_source(
     path: Path,
 ) -> dict[tuple[str, str], dict[str, float]]:
     """Named DissolutionStep constructor args: capacity, T (K), tau (h)."""
-    tree = _parse_strap_source(path)
-    steps: dict[tuple[str, str], dict[str, float]] = {}
-    for call in _constructor_calls(tree, "DissolutionStep"):
-        bound = _call_arguments(call, _DISSOLUTION_STEP_PARAMETERS)
-        plastic = _named_string(bound, "plastic")
-        solvent = _named_string(bound, "solvent")
-        if plastic is None or solvent is None or not {"capacity", "T", "tau"} <= set(bound):
-            continue
-        capacity = _ast_number(bound["capacity"])
-        temperature_k = _ast_number(bound["T"])
-        tau = _ast_number(bound["tau"])
-        if capacity is None or temperature_k is None or tau is None:
-            continue
-        steps[(plastic, solvent.casefold())] = {
-            "capacity_wt_per_vol": capacity,
-            "temperature_k": temperature_k,
-            "tau_h": tau,
-        }
-    return steps
+    return _steps_from_source(path, "DissolutionStep", _DISSOLUTION_STEP_PARAMETERS,
+                              {"capacity": "capacity_wt_per_vol", "T": "temperature_k", "tau": "tau_h"})
 
 
 def package_precipitation_steps_from_source(
     path: Path,
 ) -> dict[tuple[str, str], dict[str, float]]:
     """Named PrecipitationStep args: solubility, T (K), tau (h)."""
-    tree = _parse_strap_source(path)
-    steps: dict[tuple[str, str], dict[str, float]] = {}
-    for call in _constructor_calls(tree, "PrecipitationStep"):
-        bound = _call_arguments(call, _PRECIPITATION_STEP_PARAMETERS)
-        solvent = _named_string(bound, "solvent")
-        plastic = _named_string(bound, "plastic")
-        if plastic is None or solvent is None or not {"solubility", "T", "tau"} <= set(bound):
-            continue
-        solubility = _ast_number(bound["solubility"])
-        temperature_k = _ast_number(bound["T"])
-        tau = _ast_number(bound["tau"])
-        if solubility is None or temperature_k is None or tau is None:
-            continue
-        steps[(plastic, solvent.casefold())] = {
-            "solubility_wt_wt": solubility,
-            "temperature_k": temperature_k,
-            "tau_h": tau,
-        }
-    return steps
-
-
-_REQUIRED_CHEMICAL_NUMERICS = (
-    ("rho", "rho_kg_m3"),
-    ("Cp", "cp_j_per_g_k"),
-    ("Tm", "tm_k"),
-)
+    return _steps_from_source(path, "PrecipitationStep", _PRECIPITATION_STEP_PARAMETERS,
+                              {"solubility": "solubility_wt_wt", "T": "temperature_k", "tau": "tau_h"})
 
 
 def _chemical_source_disagreements(
@@ -1443,17 +1216,26 @@ def _chemical_source_disagreements(
         disagreements.append("formula_uninspectable")
     elif chemical.formula != draft["formula"]:
         disagreements.append("formula")
-    for pkg_key, table_key in _REQUIRED_CHEMICAL_NUMERICS:
-        if pkg_key not in draft:
-            disagreements.append(f"{table_key}_uninspectable")
-        elif not _close(getattr(chemical, table_key), draft[pkg_key]):
-            disagreements.append(table_key)
-    if chemical.tb_k is not None:
-        if "Tb" not in draft:
-            disagreements.append("tb_k_uninspectable")
-        elif not _close(chemical.tb_k, draft["Tb"]):
-            disagreements.append("tb_k")
+    for package_name, field in (("rho", "rho_kg_m3"), ("Cp", "cp_j_per_g_k"), ("Tm", "tm_k"), ("Tb", "tb_k")):
+        claimed = getattr(chemical, field)
+        if claimed is None:  # the table makes no claim (only a boiling point may be left out)
+            continue
+        if package_name not in draft:
+            disagreements.append(f"{field}_uninspectable")
+        elif not _close(claimed, draft[package_name]):
+            disagreements.append(field)
     return disagreements
+
+
+def _step_disagreements(
+    steps: Mapping[tuple[str, str], Mapping[str, float]], pair: tuple[str, str], missing: str,
+    claims: Sequence[tuple[str, str, float, float]],
+) -> list[str]:
+    """``claims`` are (name of the disagreement, the step's field, the table's value, tolerance)."""
+    step = steps.get(pair)
+    if step is None:
+        return [missing]
+    return [name for name, field, claimed, tolerance in claims if not _close(step[field], claimed, tolerance)]
 
 
 def surface_package_disagreements(
@@ -1471,20 +1253,15 @@ def surface_package_disagreements(
     silent agreement.
     """
     disagreements: list[str] = []
-    property_package = resolve_strap_file(
-        plastics_root, _PROPERTY_PACKAGE_RELATIVE,
-    )
+    property_package = _strap_file(plastics_root, "property_package")
     if property_package is not None:
         drafts = _outline_chemical_drafts(_parse_strap_source(property_package))
-        chemical = row.chemical
-        if chemical is not None:
+        if row.chemical is not None:
             draft = drafts.get(row.identity_in_model)
             if draft is None:
                 disagreements.append("chemical_not_in_package_source")
             else:
-                disagreements.extend(
-                    _chemical_source_disagreements(chemical, draft),
-                )
+                disagreements += _chemical_source_disagreements(row.chemical, draft)
         oligomer = row.oligomer
         if oligomer is not None and oligomer.in_package_outline:
             draft = drafts.get(oligomer.chemical_id)
@@ -1500,80 +1277,35 @@ def surface_package_disagreements(
     process = process_assumptions_for(row, solvent)
     if process is None or process.committed_pair is None or not solvent:
         return tuple(disagreements)
-
-    identity = row.identity_in_model
-    solvent_key = str(solvent).strip().casefold()
-    dissolution_path = resolve_strap_file(
-        plastics_root, _DISSOLUTION_STEPS_RELATIVE,
-    )
-    precipitation_path = resolve_strap_file(
-        plastics_root, _PRECIPITATION_STEPS_RELATIVE,
-    )
+    pair = (row.identity_in_model, str(solvent).strip().casefold())
+    dissolution_path = _strap_file(plastics_root, "dissolution_steps")
     if dissolution_path is not None:
-        dissolution = package_dissolution_steps_from_source(dissolution_path)
-        step = dissolution.get((identity, solvent_key))
-        if step is None:
-            disagreements.append("committed_dissolution_step_missing")
-        else:
-            if not _close(
-                step["temperature_k"],
-                process.dissolution_temperature_c + KELVIN_OFFSET,
-            ):
-                disagreements.append("package_dissolution_temperature_c")
-            if not _close(
-                step["capacity_wt_per_vol"],
-                process.dissolution_capacity_wt_per_vol,
-                abs_tol=1e-12,
-            ):
-                disagreements.append("package_dissolution_capacity")
-            if not _close(step["tau_h"], process.dissolution_tau_h):
-                disagreements.append("dissolution_tau_h")
+        temperature_k = process.dissolution_temperature_c + KELVIN_OFFSET
+        disagreements += _step_disagreements(
+            package_dissolution_steps_from_source(dissolution_path), pair, "committed_dissolution_step_missing", (
+                ("package_dissolution_temperature_c", "temperature_k", temperature_k, 1e-9),
+                ("package_dissolution_capacity", "capacity_wt_per_vol", process.dissolution_capacity_wt_per_vol, 1e-12),
+                ("dissolution_tau_h", "tau_h", process.dissolution_tau_h, 1e-9)))
+    precipitation_path = _strap_file(plastics_root, "precipitation_steps")
     if precipitation_path is not None:
-        precipitation = package_precipitation_steps_from_source(
-            precipitation_path,
-        )
-        step = precipitation.get((identity, solvent_key))
-        if step is None:
-            disagreements.append("committed_precipitation_step_missing")
-        else:
-            if not _close(
-                step["temperature_k"],
-                process.precipitation_temperature_c + KELVIN_OFFSET,
-            ):
-                disagreements.append("package_precipitation_temperature_c")
-            if not _close(
-                step["solubility_wt_wt"],
-                process.precipitation_solubility_wt_wt,
-            ):
-                disagreements.append("precipitation_solubility_wt_wt")
-            if not _close(step["tau_h"], process.precipitation_tau_h):
-                disagreements.append("precipitation_tau_h")
+        temperature_k = process.precipitation_temperature_c + KELVIN_OFFSET
+        disagreements += _step_disagreements(
+            package_precipitation_steps_from_source(precipitation_path), pair, "committed_precipitation_step_missing", (
+                ("package_precipitation_temperature_c", "temperature_k", temperature_k, 1e-9),
+                ("precipitation_solubility_wt_wt", "solubility_wt_wt", process.precipitation_solubility_wt_wt, 1e-9),
+                ("precipitation_tau_h", "tau_h", process.precipitation_tau_h, 1e-9)))
     return tuple(disagreements)
 
 
 def package_chemical_ids_from_source(property_package: Path) -> frozenset[str]:
     """IDs declared on STRAP_chemicals_outline, from source, no BioSTEAM."""
-    tree = _parse_strap_source(property_package)
-    collected: list[str] = []
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRAP_chemicals_outline"
-            for target in node.targets
-        ):
-            continue
-        collected.extend(_chemical_draft_ids(node.value))
-    return frozenset(collected)
+    entries = _outline_entries(_parse_strap_source(property_package))
+    return frozenset(ident for ident in (_ast_string(entry) or _draft_id(entry) for entry in entries) if ident)
 
 
 def package_chemical_ids(
     plastics_root: Optional[Path] = None,
 ) -> Optional[frozenset[str]]:
     root = plastics_root or resolve_plastics_path()
-    if root is None:
-        return None
-    source = resolve_strap_file(root, _PROPERTY_PACKAGE_RELATIVE)
-    if source is None:
-        return None
-    return package_chemical_ids_from_source(source)
+    source = _strap_file(root, "property_package") if root is not None else None
+    return None if source is None else package_chemical_ids_from_source(source)
