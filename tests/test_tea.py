@@ -27,6 +27,7 @@ from dissolve import (
     tea,
     tea_handles,
     tea_live,
+    tea_plan_ranking,
     tea_process_config,
     tea_ranking,
     tea_records,
@@ -7876,9 +7877,9 @@ def test_a_costed_plant_names_the_origin_of_every_field_of_its_basis(energy_case
 
 def test_a_stage_with_part_of_its_chem21_scores_is_looked_up():
     """B03-R7: a stage carrying only a safety score was left unresolved and ranked last."""
-    looked_up = tea._stage_chem21_worst({"solvent": "toluene"})
+    looked_up = tea_plan_ranking._stage_chem21_worst({"solvent": "toluene"})
     assert looked_up is not None
-    assert tea._stage_chem21_worst({"solvent": "toluene", "chem21_safety_score": 4}) == looked_up
+    assert tea_plan_ranking._stage_chem21_worst({"solvent": "toluene", "chem21_safety_score": 4}) == looked_up
 
 
 def test_one_plant_or_a_list_of_plants_not_both():
@@ -7946,7 +7947,7 @@ def test_specific_volume_is_unknown_when_a_stage_has_no_density():
     name = "max_stage_specific_volume_l_per_kg"
     assert tea._planner_route_metric(mixed, name) is None
     assert tea._planner_route_metric(whole, name) is not None
-    assert tea._planner_unresolved_stages(mixed, name) == 1
+    assert tea_plan_ranking._planner_unresolved_stages(mixed, name) == 1
 
 
 def test_pe_in_a_feed_is_ldpe():
