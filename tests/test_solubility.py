@@ -15,7 +15,7 @@ from guards import forbid_live_tea as _forbid_live
 from tool_roster import EXPECTED_REGISTRY_NAMES
 
 from dissolve import agent, analysis, tea, tea_ranking
-from dissolve import green_screens, polymer_screens, thermodynamics as thermo
+from dissolve import getter_cycle, green_screens, polymer_screens, thermodynamics as thermo
 from dissolve.agent import dispatch, tool_schemas
 from dissolve.cli import CliApp
 from dissolve.contracts import parse_tool_result
@@ -967,3 +967,21 @@ def test_a_solvent_without_a_value_for_a_retained_polymer_is_counted():
     green = _data(green_screens.screen_green_solvent_candidates(feed_polymers=["LDPE", "PU"], target_polymer="LDPE"))
     assert green["excluded_for_missing_retained_value"] == 349  # of the solvents green enough, a count of solvents
     assert green["excluded_no_qualifying_condition_count"] == 3
+
+
+@pytest.mark.parametrize("changed, reason", [
+    ({"reheat_temperature_c": float("nan")}, "nonfinite_temperature_or_threshold"),
+    ({"cool_temperature_c": "x"}, "nonnumeric_temperature_or_threshold"),
+    ({"cool_temperature_c": 80, "reheat_temperature_c": 60}, "invalid_cool_reheat_dissolution_order"),
+    ({"capacity_threshold_wt_pct": -1}, "nonpositive_capacity_threshold"),
+    ({"reheat_temperature_c": 81}, "temperature_not_a_grid_node"),
+])
+def test_a_getter_search_that_can_evaluate_no_polymer_is_refused(changed, reason):
+    search = {
+        "recovered_polymer": "PP", "solvent": "toluene", "dissolution_temperature_c": 100, "cool_temperature_c": 60,
+        "reheat_temperature_c": 80, "capacity_threshold_wt_pct": 1, "getter_disposition": "deliberately_not_recovered",
+    }
+    assert _data(getter_cycle.screen_cool_then_reheat_getter(**search))["evaluated_getter_count"] > 0
+    refusal = _data(getter_cycle.screen_cool_then_reheat_getter(**search | changed))
+    assert (refusal["success"], refusal["error_code"]) == (False, "unsupported_process_cycle")
+    assert [state["reason"] for state in refusal["missing_or_invalid_states"]] == [reason]

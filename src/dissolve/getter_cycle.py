@@ -28,6 +28,7 @@ _CYCLE_MODEL_BASIS = (
     "D3 grid-first solubility capacity at each named thermal state; "
     "the 1 wt% threshold is a disclosed proxy, not a phase boundary"
 )
+_STATES_NOT_STORED = "The D3 thermodynamic seam cannot evaluate every requested cycle state."
 
 
 class _Cycle(NamedTuple):
@@ -153,9 +154,7 @@ def _cycle_solubilities(
         for polymer, result in by_polymer.items() if not result.get("available")
     ]
     if unavailable:
-        raise cycle.refusal(
-            "The D3 thermodynamic seam cannot evaluate every requested cycle state.", *unavailable,
-        )
+        raise cycle.refusal(_STATES_NOT_STORED, *unavailable)
     return results, {
         state_id: {polymer: float(result["solubility_pct"]) for polymer, result in by_polymer.items()}
         for state_id, by_polymer in results.items()
@@ -205,15 +204,18 @@ def _screen_getter_polymer_catalog(
         "All three thermal setpoints are required for a polymer-catalog "
         "getter search; the octane/LDPE/PP 85 C reheat is not a default."
     )
+    search, threshold = _with_numbers(search, capacity_threshold_wt_pct)
     recommended: list[dict[str, Any]] = []
+    unavailable: list[dict[str, Any]] = []
     evaluated_count = unavailable_count = 0
     for getter in sorted(thermo.get_available_polymers()):
         if getter == recovered:
             continue
+        cycle = search._replace(getter=getter)
         try:
-            cycle, threshold = _with_numbers(search._replace(getter=getter), capacity_threshold_wt_pct)
             _, values = _cycle_solubilities(cycle, solvent_key)
-        except _InputError:
+        except _InputError as refusal:
+            unavailable += refusal.detail["missing_or_invalid_states"]
             unavailable_count += 1
             continue
         evaluated_count += 1
@@ -231,6 +233,10 @@ def _screen_getter_polymer_catalog(
                 "getter_at_or_above_capacity_threshold_at_dissolve": verdict.getter_dissolved,
                 "getter_below_capacity_threshold_at_reheat": verdict.getter_below_threshold,
             })
+    if not evaluated_count:
+        # A state without a value for the recovered polymer rules out every getter, so it is the whole reason.
+        of_recovered = {state["state_id"]: state for state in unavailable if state["polymer"] == recovered}
+        raise search.refusal(_STATES_NOT_STORED, *(of_recovered.values() or unavailable))
     return tool_success(
         "screen_cool_then_reheat_getter",
         display=(
@@ -246,8 +252,8 @@ def _screen_getter_polymer_catalog(
         recovered_polymer=recovered,
         solvent=search.solvent,
         getter_disposition=_GETTER_DISPOSITION,
-        requested_temperatures_c={state_id: float(value) for state_id, value in search.temperatures.items()},
-        capacity_threshold_wt_pct=float(capacity_threshold_wt_pct),
+        requested_temperatures_c=search.temperatures,
+        capacity_threshold_wt_pct=threshold,
         recommended_as_literature_getter=False,
         recommended_getters=recommended,
         evaluated_getter_count=evaluated_count,
