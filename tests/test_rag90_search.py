@@ -33,10 +33,10 @@ def _index(ids: list[str]) -> dict:
     }
 
 
-def _search(monkeypatch, index: dict, *, top_k: int = 5, mode: str = "hybrid") -> dict:
+def _search(monkeypatch, index: dict, *, top_k: int = 5, mode: str = "hybrid",
+            query: str = "solvents for polystyrene") -> dict:
     monkeypatch.setattr(research, "_load_index", lambda kb: index)
-    return parse_tool_result(research.search_literature_corpus("solvents for polystyrene", top_k=top_k,
-                                                                retrieval_mode=mode))
+    return parse_tool_result(research.search_literature_corpus(query, top_k=top_k, retrieval_mode=mode))
 
 
 def test_the_served_ranking_stays_unless_the_rag90_engine_is_selected(monkeypatch):
@@ -67,6 +67,23 @@ def test_rag90_refuses_a_corpus_it_was_not_built_on(monkeypatch):
     result = _search(monkeypatch, _index(["T5-a", "T5-b", "T5-extra"]))
     assert result["data"]["error_code"] == "retrieval_failed"
     assert "rag90_corpus_mismatch" in result["data"]["error"]
+
+
+def test_without_onnxruntime_the_search_tool_answers_with_its_own_error(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)  # as if it were not installed
+    index = _index(["T5-a", "T5-b"])
+    monkeypatch.setenv("DISSOLVE_LITERATURE_ENGINE", "rag90")
+    monkeypatch.setattr(rag90_search, "chunk_ids", lambda: frozenset({"T5-a", "T5-b"}))
+    refused = _search(monkeypatch, index)["data"]
+    assert (refused["success"], refused["error_code"]) == (False, "retrieval_failed")
+    assert refused["error"].startswith("rag90 search needs the onnxruntime package: ")
+    # the int8 query encoder of the served ranking needs it as well
+    monkeypatch.delenv("DISSOLVE_LITERATURE_ENGINE")
+    monkeypatch.setattr(research, "_onnx_query_encoder", lambda: research._OnnxQueryEncoder(tmp_path, tmp_path))
+    index["dense"] = {**research._BGE_RECIPE, "chunk_ids": ["T5-a", "T5-b"], "vectors": [[1.0] + [0.0] * 767] * 2}
+    refused = _search(monkeypatch, index, query="passage")["data"]
+    assert (refused["success"], refused["error_code"]) == (False, "retrieval_failed")
+    assert refused["error"].startswith("DISSOLVE_BGE_ONNX_INT8 needs the onnxruntime package: ")
 
 
 def test_sparse_and_dense_requests_keep_the_served_ranking(monkeypatch):

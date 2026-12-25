@@ -42,7 +42,10 @@ _SESSIONS: dict[tuple, object] = {}
 def _shared_sessions():
     """Inside the block, onnxruntime.InferenceSession(path, options, providers=...) returns one session per model file
     and thread settings. Any other call shape gets a session of its own. Callers hold _LOCK."""
-    import onnxruntime
+    try:
+        import onnxruntime
+    except ImportError as error:
+        raise RuntimeError(f"rag90 search needs the onnxruntime package: {error}") from error
 
     real = onnxruntime.InferenceSession
 
@@ -75,8 +78,6 @@ def chunk_ids() -> frozenset[str]:
 
 
 def _module(design: str):
-    if design not in DESIGNS:
-        raise ValueError(f"unknown rag90 design: {design}")
     module = _MODULES.get(design)
     if module is None:
         if not (os.getenv("DISSOLVE_BGE_ONNX_INT8") or "").strip():
@@ -103,6 +104,8 @@ def _release_freed_memory() -> None:
 def search(query: str, budget_chars: int, design: str = DEFAULT_DESIGN) -> list[str]:
     """Packed chunk ids for one query. Calls are serialised: the frozen code fills module-level caches lazily,
     and opens its encoder sessions on first use."""
+    if design not in DESIGNS:
+        raise ValueError(f"unknown rag90 design: {design}")
     with _LOCK, _shared_sessions():
         try:
             return list(_module(design).search(query, int(budget_chars)))

@@ -511,7 +511,10 @@ class _OnnxQueryEncoder:
     token of the last hidden state, then L2 normalization, on ONNX Runtime with no torch."""
 
     def __init__(self, model_path: Path, tokenizer_path: Path):
-        onnxruntime = importlib.import_module("onnxruntime")
+        try:
+            onnxruntime = importlib.import_module("onnxruntime")
+        except ImportError as error:
+            raise RuntimeError(f"{_ENV_BGE_ONNX_INT8} needs the onnxruntime package: {error}") from error
         tokenizers = importlib.import_module("tokenizers")
         options = onnxruntime.SessionOptions()
         options.intra_op_num_threads = int(os.getenv("OMP_NUM_THREADS") or 0)
