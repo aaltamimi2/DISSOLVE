@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import numpy
 import pytest
 
-from dissolve import corpus, document_parse, research
+from dissolve import corpus, document_parse, pair_reranker, passage_ranking, research
 from dissolve.contracts import parse_tool_result
 
 # --- from test_literature.py: Literature tests.
@@ -107,8 +107,8 @@ def _projection(rows: list[dict]) -> list[dict]:
 
 
 def test_a1l_production_weights_ident(monkeypatch):
-    assert research._HYBRID_DENSE_WEIGHT == 0.55
-    assert research._HYBRID_SPARSE_WEIGHT == 0.40
+    assert passage_ranking._HYBRID_DENSE_WEIGHT == 0.55
+    assert passage_ranking._HYBRID_SPARSE_WEIGHT == 0.40
     index = _index([_chunk("c-a", "alpha solvent"), _chunk("c-b", "alpha beta gamma delta"), _chunk("c-c", "other")])
     index["dense"]["vectors"] = [_unit(1.0), _unit(0.5), _unit(0.0)]
     monkeypatch.setattr(research, "_dense_vectors", _fake_encoder())
@@ -197,7 +197,7 @@ def test_a1l_sparse_mode_ident_and_refuse_skips_encoder(monkeypatch, tmp_path):
 
 # --- from test_abstention_a2a4.py: A-2A4 coverage + P5 floor. Fixtures only. No MiniLM. No gold needles.
 def test_a2a4_idf_is_ident_bm25_formula():
-    terms = research._PassageTerms(["zxqalpha zxqalpha methods", "other words"])
+    terms = passage_ranking._PassageTerms(["zxqalpha zxqalpha methods", "other words"])
     assert terms.idf("zxqalpha") == math.log(1.0 + (2 - 1 + 0.5) / (1 + 0.5))
     assert terms.idf("zxqabsent") == math.log(1.0 + (2 + 0.5) / 0.5)
 
@@ -226,7 +226,7 @@ def test_scores_keep_every_digit_of_a_plain_sum_in_the_same_order(monkeypatch):
                 for word in order if word in count]
 
     order = list(set(query))
-    scores = research._bm25(query, research._PassageTerms(texts))
+    scores = passage_ranking._bm25(query, passage_ranking._PassageTerms(texts))
     assert scores == [_added_in_order(parts(count, order)) for count in counts]
     assert scores != [_added_in_order(parts(count, order[::-1])) for count in counts]
     assert scores != [_added_in_order(parts(count, sorted(order))) for count in counts]
@@ -244,13 +244,13 @@ def test_scores_keep_every_digit_of_a_plain_sum_in_the_same_order(monkeypatch):
 def test_a_corpus_changed_in_memory_is_counted_again_and_two_are_held():
     """The word counts are kept between searches; a passage added or edited since must still be found."""
     index = {"chunks": [{"chunk_id": "a", "text": "zxqalpha methods"}, {"chunk_id": "b", "text": "other words"}]}
-    assert research.coverage_star(index, "zxqbeta") == 0.0
+    assert passage_ranking.coverage_star(index, "zxqbeta") == 0.0
     index["chunks"][1]["text"] = "zxqbeta words"
-    assert research.coverage_star(index, "zxqbeta") == 1.0
+    assert passage_ranking.coverage_star(index, "zxqbeta") == 1.0
     index["chunks"].append({"chunk_id": "c", "text": "zxqgamma"})
-    assert research.coverage_star(index, "zxqgamma") == 1.0
-    assert research._passage_terms(index["chunks"]) is research._passage_terms([dict(c) for c in index["chunks"]])
-    assert len(research._PASSAGE_TERMS) == 2
+    assert passage_ranking.coverage_star(index, "zxqgamma") == 1.0
+    assert passage_ranking._passage_terms(index["chunks"]) is passage_ranking._passage_terms([dict(c) for c in index["chunks"]])
+    assert len(passage_ranking._PASSAGE_TERMS) == 2
 
 
 def test_a2a4_coverage_star_is_max_over_sparse_gated():
@@ -258,9 +258,9 @@ def test_a2a4_coverage_star_is_max_over_sparse_gated():
         _chunk("c-a", "zxqalpha zxqalpha methods"),
         _chunk("c-b", "zxqbeta other token"),
     ])
-    assert research.coverage_star(index, "zxqalpha zxqbeta") == 0.5  # one of two equally rare words in each passage
-    assert research.coverage_star(index, "zxqalpha methods") == 1.0
-    assert research.coverage_star(index, "zxqabsent") == 0.0
+    assert passage_ranking.coverage_star(index, "zxqalpha zxqbeta") == 0.5  # one of two equally rare words in each passage
+    assert passage_ranking.coverage_star(index, "zxqalpha methods") == 1.0
+    assert passage_ranking.coverage_star(index, "zxqabsent") == 0.0
     rows = research._search_index(index, "zxqalpha", 3, "sparse")
     assert rows
     assert "query_idf_coverage" in rows[0]
@@ -281,14 +281,14 @@ def test_a2a4_floor_refuses_before_encoder_in_all_three_modes(monkeypatch):
     }
     for mode in ("sparse", "dense", "hybrid"):
         assert research._search_index(index, "neural", 5, mode) == []
-        assert research.coverage_star(index, "neural") < 1.1
+        assert passage_ranking.coverage_star(index, "neural") < 1.1
 
 
 def test_a2a4_no_floor_skips_encoder_on_invented_tokens(monkeypatch):
     _forbid_encoder(monkeypatch)
     index = _index([_chunk("c-a", "alpha methods solvent")])
     assert research._search_index(index, "xylophone quokka zzzyx", 5, "hybrid") == []
-    assert research.coverage_star(index, "xylophone quokka zzzyx") == 0.0
+    assert passage_ranking.coverage_star(index, "xylophone quokka zzzyx") == 0.0
 
 
 def test_a2a4_payload_coverage_star_on_tool(monkeypatch, tmp_path):
@@ -1006,8 +1006,8 @@ def test_ingest_reports_an_unsupported_file_and_keeps_going(tmp_path, monkeypatc
 def test_prefetch_loads_the_three_pinned_models_and_takes_no_paths(monkeypatch, tmp_path):
     loaded = []
     monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: loaded.append("encoder") or (BGE_MODEL, []))
-    monkeypatch.setattr(research, "_pair_dir", lambda: tmp_path)
-    monkeypatch.setattr(research, "_verify_pair_artifacts", lambda directory: loaded.append("reranker") or str(directory))
+    monkeypatch.setattr(pair_reranker, "_pair_dir", lambda: tmp_path)
+    monkeypatch.setattr(pair_reranker, "_verify_pair_artifacts", lambda directory: loaded.append("reranker") or str(directory))
     converter = importlib.import_module("docling.document_converter").DocumentConverter
     monkeypatch.setattr(converter, "initialize_pipeline", lambda self, fmt: loaded.append(f"docling {fmt.name}"))
     assert corpus.main(["prefetch"]) == 0
@@ -1831,7 +1831,8 @@ def _ingest_t5_fixture(monkeypatch, tmp_path, seen: list[str], sparse_text=None)
 
     monkeypatch.setattr(research, "_dense_vectors", fake)
     if sparse_text is not None:
-        monkeypatch.setattr(research, "chunk_sparse_corpus", sparse_text)
+        for module in (corpus, passage_ranking):  # the text that is embedded, and the text that is ranked
+            monkeypatch.setattr(module, "chunk_sparse_corpus", sparse_text)
     monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path))
     canonical = _t5_table_fixture()
     path = tmp_path / "canonical_document.v1.json"
@@ -1865,7 +1866,7 @@ def test_t5_ranks_and_embeds_a_table_on_its_rebound(monkeypatch, tmp_path):
 
 def test_t5_body_only_text_drops_the_rebound(monkeypatch, tmp_path):
     seen: list[str] = []
-    canonical, index = _ingest_t5_fixture(monkeypatch, tmp_path, seen, sparse_text=research._chunk_body_text)
+    canonical, index = _ingest_t5_fixture(monkeypatch, tmp_path, seen, sparse_text=passage_ranking._chunk_body_text)
     rows = research._search_index(index, TOKEN_NOTE, 5, "sparse")
     assert not any(TOKEN_V in str(row.get("excerpt") or "") for row in rows)
     position = index["chunks"].index(_table_chunk(index, canonical))
@@ -1873,7 +1874,7 @@ def test_t5_body_only_text_drops_the_rebound(monkeypatch, tmp_path):
 
 
 def _table_sparse_score(query, chunks, corpus_of, table) -> float:
-    scores = research._bm25(research._tokens(query), research._PassageTerms([corpus_of(chunk) for chunk in chunks]))
+    scores = passage_ranking._bm25(passage_ranking._tokens(query), passage_ranking._PassageTerms([corpus_of(chunk) for chunk in chunks]))
     for score, chunk in zip(scores, chunks):
         if chunk.get("char_start") == table["char_start"] and chunk.get("char_end") == table["char_end"]:
             return float(score)
@@ -2000,7 +2001,7 @@ def _install_scores(monkeypatch, dense, sparse):
         return ranked
 
     monkeypatch.setattr(research, "_dense_query_scores", fake_dense)
-    monkeypatch.setattr(research, "_query_sparse_raw", fake_sparse)
+    monkeypatch.setattr(passage_ranking, "_query_sparse_raw", fake_sparse)
     monkeypatch.setattr(research, "reorder_window", fake_reorder)
     return dense_calls, sparse_calls, rerank_captures
 
@@ -2138,11 +2139,11 @@ class TestBgeFusion:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
         monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(research, "_committed_lexicon", lambda: [])
+        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
         monkeypatch.setattr(
             research,
             "_dense_vectors",
@@ -2218,12 +2219,12 @@ class TestBgeFusion:
         monkeypatch.setattr(research, "reorder_window",
                             lambda query, ranked, rerank_mode="off": modes.append(rerank_mode) or ranked)
         served = _public(monkeypatch, index)["data"]
-        assert research.PAIR_RERANK_MODE in modes and served["pair_reranker"] == research.PAIR_RERANKER_ID
+        assert pair_reranker.PAIR_RERANK_MODE in modes and served["pair_reranker"] == pair_reranker.PAIR_RERANKER_ID
         modes.clear()
         monkeypatch.setenv("DISSOLVE_PAIR_RERANK", "off")
         hosted = _public(monkeypatch, index)["data"]
         assert (hosted["success"], hosted["retrieval_mode"], hosted["pair_reranker"]) == (True, "hybrid", None)
-        assert research.PAIR_RERANK_MODE not in modes
+        assert pair_reranker.PAIR_RERANK_MODE not in modes
         assert _ids(hosted["results"]) == _ids(served["results"])  # the stand-in reranker keeps the order
 
     def test_singleton_zero_standardized_components(self, monkeypatch):
@@ -2526,8 +2527,8 @@ def _chunk_bge_reranker(
     return payload
 
 
-def _row(chunk_id: str, **chunk_fields) -> research.Candidate:
-    return research.Candidate(0.0, 0.0, 0.0, 0.0, _chunk_bge_reranker(chunk_id, **chunk_fields), 0.0)
+def _row(chunk_id: str, **chunk_fields) -> passage_ranking.Candidate:
+    return passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, _chunk_bge_reranker(chunk_id, **chunk_fields), 0.0)
 
 
 def _index_bge_reranker(
@@ -2556,7 +2557,7 @@ def _index_bge_reranker(
     return payload
 
 
-def _ranked_ids(ranked: list[research.Candidate]) -> list[str]:
+def _ranked_ids(ranked: list[passage_ranking.Candidate]) -> list[str]:
     return [item.chunk_id for item in ranked]
 
 
@@ -2694,21 +2695,21 @@ class PairBackend:
 
 
 def _reset_pair_state():
-    research._PAIR_BACKEND = None
+    pair_reranker._PAIR_BACKEND = None
 
 
 def _touch_pair_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    for name in research.PAIR_RERANKER_FILE_SHA256:
+    for name in pair_reranker.PAIR_RERANKER_FILE_SHA256:
         (path / name).write_bytes(b"synthetic-pair-artifact")
     return path
 
 
 def _pass_hashes(monkeypatch):
     monkeypatch.setattr(
-        research,
+        pair_reranker,
         "_sha256_file",
-        lambda path: research.PAIR_RERANKER_FILE_SHA256[Path(path).name],
+        lambda path: pair_reranker.PAIR_RERANKER_FILE_SHA256[Path(path).name],
     )
 
 
@@ -2742,7 +2743,7 @@ def _install_scores_bge_reranker(monkeypatch, dense, sparse):
         return [float(value) for value in sparse]
 
     monkeypatch.setattr(research, "_dense_query_scores", fake_dense)
-    monkeypatch.setattr(research, "_query_sparse_raw", fake_sparse)
+    monkeypatch.setattr(passage_ranking, "_query_sparse_raw", fake_sparse)
     return dense_calls, sparse_calls
 
 
@@ -2752,13 +2753,13 @@ class TestBgeReranker:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
         _reset_pair_state()
         monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
         monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(research, "_committed_lexicon", lambda: [])
+        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
         monkeypatch.setattr(
             research,
             "_dense_vectors",
@@ -2768,13 +2769,13 @@ class TestBgeReranker:
         _reset_pair_state()
 
     def test_rrf_empty_and_known_orders(self):
-        assert research.fuse_rrf60([], []) == []
-        tied = research.fuse_rrf60([_row("a"), _row("b")], [_row("b"), _row("a")])
+        assert passage_ranking.fuse_rrf60([], []) == []
+        tied = passage_ranking.fuse_rrf60([_row("a"), _row("b")], [_row("b"), _row("a")])
         assert _ranked_ids(tied) == ["a", "b"]
         assert tied[0][0] == _rrf(1, 2)
         assert tied[1][0] == _rrf(2, 1)
         assert tied[0][0] == tied[1][0]
-        flipped = research.fuse_rrf60(
+        flipped = passage_ranking.fuse_rrf60(
             [_row("a"), _row("b"), _row("c")],
             [_row("c"), _row("b"), _row("a")],
         )
@@ -2787,26 +2788,26 @@ class TestBgeReranker:
 
     def test_rrf_membership_mismatch_and_duplicates_fail(self):
         with pytest.raises(ValueError, match="rrf_membership"):
-            research.fuse_rrf60([_row("a"), _row("b")], [_row("a")])
+            passage_ranking.fuse_rrf60([_row("a"), _row("b")], [_row("a")])
         with pytest.raises(ValueError, match="rrf_membership"):
-            research.fuse_rrf60([_row("a"), _row("b")], [_row("a"), _row("c")])
+            passage_ranking.fuse_rrf60([_row("a"), _row("b")], [_row("a"), _row("c")])
         with pytest.raises(ValueError, match="rrf_duplicate"):
-            research.fuse_rrf60([_row("a"), _row("a")], [_row("a"), _row("b")])
+            passage_ranking.fuse_rrf60([_row("a"), _row("a")], [_row("a"), _row("b")])
         with pytest.raises(ValueError, match="rrf_duplicate"):
-            research.fuse_rrf60([_row("a"), _row("b")], [_row("b"), _row("b")])
+            passage_ranking.fuse_rrf60([_row("a"), _row("b")], [_row("b"), _row("b")])
 
     def test_pair_equal_logits_keep_original_order(self, monkeypatch, tmp_path):
         backend = PairBackend(logits_by_passage={"zb": 0.5, "aa": 0.5})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("z", body="zb"), _row("a", body="aa")]
-        out = research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert _ranked_ids(out) == ["z", "a"]
 
     def test_pair_tiny_logit_delta_beats_rounding(self, monkeypatch, tmp_path):
         backend = PairBackend(logits_by_passage={"left": 1.0, "right": 1.0 + 1e-8})
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("m", body="left"), _row("a", body="right")]
-        out = research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert _ranked_ids(out) == ["a", "m"]
         assert out[0][0] - out[1][0] == pytest.approx(1e-8)
 
@@ -2821,8 +2822,8 @@ class TestBgeReranker:
     def test_pair_nonfinite_logits_fail_closed(self, monkeypatch, tmp_path, rows):
         backend = PairBackend(logit_batches=[rows])
         _install_backend(monkeypatch, tmp_path, backend)
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a"), _row("b")], research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a"), _row("b")], pair_reranker.PAIR_RERANK_MODE)
 
     def test_pair_wrong_logit_shapes_fail_closed(self, monkeypatch, tmp_path):
         ranked = [_row("a"), _row("b")]
@@ -2839,8 +2840,8 @@ class TestBgeReranker:
             (WideModel,),
             {"owner_ref": backend},
         )
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
 
         _reset_pair_state()
 
@@ -2860,8 +2861,8 @@ class TestBgeReranker:
             (FlatModel,),
             {"owner_ref": backend},
         )
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
 
         _reset_pair_state()
 
@@ -2878,8 +2879,8 @@ class TestBgeReranker:
             (CubeModel,),
             {"owner_ref": backend},
         )
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
 
     def test_window_twenty_batches_and_rest_excluded(self, monkeypatch, tmp_path):
         chunks = [_chunk_bge_reranker(f"c{i:02d}", body=f"p{i:02d}") for i in range(25)]
@@ -2891,7 +2892,7 @@ class TestBgeReranker:
         backend = PairBackend(logits_by_passage=logits)
         _install_backend(monkeypatch, tmp_path, backend)
         rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = research.fuse_rrf60
+        real_fuse = passage_ranking.fuse_rrf60
 
         def spy_fuse(before, pair):
             rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
@@ -2899,7 +2900,7 @@ class TestBgeReranker:
 
         monkeypatch.setattr(research, "fuse_rrf60", spy_fuse)
         rows = research._search_index(
-            index, QUERY, 5, "hybrid", rerank_mode=research.PAIR_RERANK_MODE,
+            index, QUERY, 5, "hybrid", rerank_mode=pair_reranker.PAIR_RERANK_MODE,
         )
         scored_passages = [passage for _q, passages, _kw in FakeTokenizer.encode_calls for passage in passages]
         assert [len(call[1]) for call in FakeTokenizer.encode_calls] == [8, 8, 4]
@@ -2921,12 +2922,12 @@ class TestBgeReranker:
 
         def counted_hash(path):
             hash_calls.append(Path(path).name)
-            return research.PAIR_RERANKER_FILE_SHA256[Path(path).name]
+            return pair_reranker.PAIR_RERANKER_FILE_SHA256[Path(path).name]
 
-        monkeypatch.setattr(research, "_sha256_file", counted_hash)
+        monkeypatch.setattr(pair_reranker, "_sha256_file", counted_hash)
         ranked = [_row("c0"), _row("c1")]
-        research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
-        research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         tokenizer_loads = [call for call in backend.load_calls if call[0] == "tokenizer"]
         model_loads = [call for call in backend.load_calls if call[0] == "model"]
         assert len(tokenizer_loads) == 1
@@ -2945,8 +2946,8 @@ class TestBgeReranker:
         assert encode_kwargs["truncation"] == "longest_first"
         assert encode_kwargs["max_length"] == 512
         assert encode_kwargs["return_tensors"] == "pt"
-        assert hash_calls == list(research.PAIR_RERANKER_FILE_SHA256)
-        model = research._PAIR_BACKEND[1]
+        assert hash_calls == list(pair_reranker.PAIR_RERANKER_FILE_SHA256)
+        model = pair_reranker._PAIR_BACKEND[1]
         assert model.calls[0] == ("to", "cpu")
         assert ("float",) in model.calls
         assert ("eval",) in model.calls
@@ -2962,36 +2963,36 @@ class TestBgeReranker:
             hash_calls.append(Path(path).name)
             if not allow["ok"]:
                 return "0" * 64
-            return research.PAIR_RERANKER_FILE_SHA256[Path(path).name]
+            return pair_reranker.PAIR_RERANKER_FILE_SHA256[Path(path).name]
 
         def fail_import(name, *args, **kwargs):
             import_calls.append(name)
             raise ImportError("synthetic import failure")
 
-        monkeypatch.setattr(research, "_sha256_file", counted_hash)
+        monkeypatch.setattr(pair_reranker, "_sha256_file", counted_hash)
         monkeypatch.setattr(research.importlib, "import_module", fail_import)
         ranked = [_row("a")]
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
-        assert research._PAIR_BACKEND is None
-        assert hash_calls == list(research.PAIR_RERANKER_FILE_SHA256)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        assert pair_reranker._PAIR_BACKEND is None
+        assert hash_calls == list(pair_reranker.PAIR_RERANKER_FILE_SHA256)
         assert import_calls == ["torch"]
         allow["ok"] = False
         hash_calls.clear()
         import_calls.clear()
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert hash_calls == ["config.json"]
         assert import_calls == []
-        assert research._PAIR_BACKEND is None
+        assert pair_reranker._PAIR_BACKEND is None
 
     def test_cached_backend_rejects_changed_or_missing_directory(self, monkeypatch, tmp_path):
         backend = PairBackend(logits_by_passage={MATCH_TEXT: 1.0})
         pair_dir = _touch_pair_dir(tmp_path / "pair-reranker")
         _install_backend(monkeypatch, tmp_path, backend)
         ranked = [_row("c0")]
-        research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
-        assert research._PAIR_BACKEND is not None
+        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        assert pair_reranker._PAIR_BACKEND is not None
         loads = len(backend.load_calls)
         encodes = len(FakeTokenizer.encode_calls)
         other = _touch_pair_dir(tmp_path / "other-pair")
@@ -3001,57 +3002,57 @@ class TestBgeReranker:
             hashed_roots.append(str(Path(path).resolve().parent))
             if Path(path).resolve().parent == other.resolve():
                 return "0" * 64
-            return research.PAIR_RERANKER_FILE_SHA256[Path(path).name]
+            return pair_reranker.PAIR_RERANKER_FILE_SHA256[Path(path).name]
 
-        monkeypatch.setattr(research, "_sha256_file", selective_hash)
+        monkeypatch.setattr(pair_reranker, "_sha256_file", selective_hash)
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(other))
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert hashed_roots and hashed_roots[0] == str(other.resolve())
         assert len(backend.load_calls) == loads
         assert len(FakeTokenizer.encode_calls) == encodes
-        assert research._PAIR_BACKEND is None
+        assert pair_reranker._PAIR_BACKEND is None
 
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(pair_dir))
-        research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
-        assert research._PAIR_BACKEND is not None
+        pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
+        assert pair_reranker._PAIR_BACKEND is not None
         recached_loads = len(backend.load_calls)
         recached_encodes = len(FakeTokenizer.encode_calls)
         assert recached_loads > loads
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert len(backend.load_calls) == recached_loads
         assert len(FakeTokenizer.encode_calls) == recached_encodes
-        assert research._PAIR_BACKEND is None
+        assert pair_reranker._PAIR_BACKEND is None
 
     def test_missing_and_mismatched_artifacts_fail_closed(self, monkeypatch, tmp_path):
         missing = tmp_path / "missing"
         missing.mkdir()
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(missing))
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a")], research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
         pair_dir = _touch_pair_dir(tmp_path / "bad-hash")
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", str(pair_dir))
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a")], research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a")], research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
 
     def test_incompatible_config_blocks_and_no_other_reranker_exists(self, monkeypatch, tmp_path):
         backend = PairBackend(model_spec={"model_type": "bert", "num_labels": 1})
         _install_backend(monkeypatch, tmp_path, backend)
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a")], research.PAIR_RERANK_MODE)
-        assert research._PAIR_BACKEND is None
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
+        assert pair_reranker._PAIR_BACKEND is None
         _reset_pair_state()
         backend = PairBackend(model_spec={"model_type": "xlm-roberta", "num_labels": 2})
         _install_backend(monkeypatch, tmp_path, backend)
-        with pytest.raises(research.RerankBlocked):
-            research.reorder_window(QUERY, [_row("a")], research.PAIR_RERANK_MODE)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker.reorder_window(QUERY, [_row("a")], pair_reranker.PAIR_RERANK_MODE)
         with pytest.raises(ValueError, match="unknown_rerank_mode"):
-            research.reorder_window(QUERY, [_row("a")], "cross_encoder")
+            pair_reranker.reorder_window(QUERY, [_row("a")], "cross_encoder")
 
     def test_public_product_invokes_pair_and_rrf(self, monkeypatch, tmp_path):
         chunks = [
@@ -3064,7 +3065,7 @@ class TestBgeReranker:
         backend = PairBackend(logits_by_passage={"pa": 0.0, "pb": 1.0, "pc": 2.0})
         _install_backend(monkeypatch, tmp_path, backend)
         rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = research.fuse_rrf60
+        real_fuse = passage_ranking.fuse_rrf60
 
         def spy_fuse(before, pair):
             rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
@@ -3094,7 +3095,7 @@ class TestBgeReranker:
         backend = PairBackend(logits_by_passage={"pa": 0.0, "pb": 1.0, "pc": 2.0})
         _install_backend(monkeypatch, tmp_path, backend)
         rrf_calls: list[tuple[list[str], list[str]]] = []
-        real_fuse = research.fuse_rrf60
+        real_fuse = passage_ranking.fuse_rrf60
 
         def spy_fuse(before, pair):
             rrf_calls.append((_ranked_ids(list(before)), _ranked_ids(list(pair))))
@@ -3117,14 +3118,14 @@ class TestBgeReranker:
         snapshot = tmp_path / "snapshot"
         snapshot.mkdir()
         monkeypatch.delenv("DISSOLVE_BGE_RERANKER_DIR", raising=False)
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", lambda: snapshot)
-        assert research._pair_dir() == snapshot
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
-        with pytest.raises(research.RerankBlocked):
-            research._pair_dir()
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", lambda: snapshot)
+        assert pair_reranker._pair_dir() == snapshot
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker._pair_dir()
         monkeypatch.setenv("DISSOLVE_BGE_RERANKER_DIR", " ")
-        with pytest.raises(research.RerankBlocked):
-            research._pair_dir()
+        with pytest.raises(pair_reranker.RerankBlocked):
+            pair_reranker._pair_dir()
 
     def test_gate_and_non_bge_library_skip_pair(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")  # the gate as the paper's served R3 applied it
@@ -3191,13 +3192,13 @@ class TestBgeReranker:
             caption="CAPTION-ONLY",
             body_plus_rebound="REBOUND-ONLY",
         )
-        expected = research.chunk_sparse_corpus(chunk)
+        expected = passage_ranking.chunk_sparse_corpus(chunk)
         assert expected == "REBOUND-ONLY"
         assert expected != "BODY-ONLY"
         backend = PairBackend(logits_by_passage={expected: 1.5, "BODY-ONLY": 9.0, "TEXT-ONLY": 8.0})
         _install_backend(monkeypatch, tmp_path, backend)
-        ranked = [research.Candidate(0.0, 0.0, 0.0, 0.0, chunk, 0.0)]
-        out = research.reorder_window(QUERY, ranked, research.PAIR_RERANK_MODE)
+        ranked = [passage_ranking.Candidate(0.0, 0.0, 0.0, 0.0, chunk, 0.0)]
+        out = pair_reranker.reorder_window(QUERY, ranked, pair_reranker.PAIR_RERANK_MODE)
         assert FakeTokenizer.encode_calls
         queries, passages, _kwargs = FakeTokenizer.encode_calls[0]
         assert passages == [expected]
@@ -3267,7 +3268,7 @@ def _index_embedding_recipe() -> dict:
 
 
 def _prepared() -> list[str]:
-    return [research.chunk_sparse_corpus(chunk) for chunk in _index_embedding_recipe()["chunks"]]
+    return [passage_ranking.chunk_sparse_corpus(chunk) for chunk in _index_embedding_recipe()["chunks"]]
 
 
 class FakeSentenceTransformer:
@@ -3385,7 +3386,7 @@ class TestEmbeddingRecipe:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
         monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         yield {"tmp_path": tmp_path}
@@ -3920,7 +3921,7 @@ class TestProfileRouting:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
         monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         monkeypatch.setattr(
@@ -4271,7 +4272,7 @@ def _observer_index(count: int = 26, *, floor: float | None = None, match: bool 
 
 def _install_sparse(monkeypatch, sparse):
     """Only the sparse channel is a stand-in, so the real dense path runs and records a real query vector."""
-    monkeypatch.setattr(research, "_query_sparse_raw", lambda query, rows: [float(v) for v in sparse])
+    monkeypatch.setattr(passage_ranking, "_query_sparse_raw", lambda query, rows: [float(v) for v in sparse])
 
 
 def _observe_and_serve(monkeypatch, index, *, dense, sparse, mode="hybrid", depth=research.OBSERVER_DEPTH):
@@ -4312,7 +4313,7 @@ class TestAcceptanceObserver:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DISSOLVE_CORPUS_DIR", str(tmp_path / "working-corpus"))
-        monkeypatch.setattr(research, "_pinned_reranker_snapshot", _no_reranker_snapshot)
+        monkeypatch.setattr(pair_reranker, "_pinned_reranker_snapshot", _no_reranker_snapshot)
         monkeypatch.delenv("DISSOLVE_RESEARCH_HOME", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE10_MANIFEST", raising=False)
         monkeypatch.delenv("DISSOLVE_BGE_ONNX_INT8", raising=False)
@@ -4320,7 +4321,7 @@ class TestAcceptanceObserver:
         # The contract's served tool is the paper's R3, which applied the gate (DISSOLVE_LITERATURE_GATE=on).
         monkeypatch.setenv("DISSOLVE_LITERATURE_GATE", "on")
         monkeypatch.setattr(research, "_research_root", lambda: tmp_path / "research-home")
-        monkeypatch.setattr(research, "_committed_lexicon", lambda: [])
+        monkeypatch.setattr(passage_ranking, "_committed_lexicon", lambda: [])
         monkeypatch.setattr(
             research, "_dense_vectors",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("model forbidden")),
@@ -4460,15 +4461,15 @@ class TestAcceptanceObserver:
         logits = {"o00": -1.5, "o01": 4.25, "o02": 0.5}
 
         def reranked(query, ranked, rerank_mode="off"):
-            assert rerank_mode == research.PAIR_RERANK_MODE
-            window = [item._replace(score=logits[item.chunk_id]) for item in ranked[:research.WINDOW]]
+            assert rerank_mode == pair_reranker.PAIR_RERANK_MODE
+            window = [item._replace(score=logits[item.chunk_id]) for item in ranked[:pair_reranker.WINDOW]]
             window.sort(key=lambda item: -item.score)
-            return window + list(ranked[research.WINDOW:])
+            return window + list(ranked[pair_reranker.WINDOW:])
 
         monkeypatch.setattr(research, "reorder_window", reranked)
         observation = research.observe_search_ranking(QUERY, knowledgebase=PRODUCT_KB)
-        assert observation["pair_reranker"] == research.PAIR_RERANKER_ID
-        assert observation["pair_reranker_revision"] == research.PAIR_RERANKER_REVISION
+        assert observation["pair_reranker"] == pair_reranker.PAIR_RERANKER_ID
+        assert observation["pair_reranker_revision"] == pair_reranker.PAIR_RERANKER_REVISION
         assert {item["chunk_id"]: item["pair_logit"] for item in observation["components"]} == logits
         assert observation["ranked_chunk_ids"] == ["o01", "o00", "o02"]  # RRF60 over the two orders
         assert all(item["final_score"] not in logits.values() for item in observation["components"])

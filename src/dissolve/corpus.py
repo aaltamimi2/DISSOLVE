@@ -36,11 +36,12 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import research
+from . import pair_reranker, research
 from .document_parse import (
     _CANONICAL_DOCUMENT_SCHEMA, LiteratureContractError, _chunk_header, _local_acquisition, _sha256_file, _span,
     build_canonical_document, parse_experiment_document, rebound_text,
 )
+from .passage_ranking import chunk_sparse_corpus
 
 T5_TARGET = 1_400
 BGE_ID = research._BGE_MODEL_ID
@@ -166,7 +167,7 @@ def build_index(
     shas = sorted(known | {sha for sha, _ in papers})
     vectors = [list(row) for row in (old.get("dense") or {}).get("vectors") or []]  # the served index holds arrays
     if new:
-        returned, fresh = research._dense_vectors([research.chunk_sparse_corpus(row) for row in new], BGE_ID)
+        returned, fresh = research._dense_vectors([chunk_sparse_corpus(row) for row in new], BGE_ID)
         if returned != BGE_ID:
             raise LiteratureContractError("dense_model", "The embedder returned a different model.")
         if research._unit_vectors(fresh, len(new)) is None:
@@ -273,7 +274,7 @@ def prefetch() -> dict[str, Any]:
     from docling.document_converter import DocumentConverter
 
     research._dense_vectors(["prefetch"])
-    reranker = research._verify_pair_artifacts(research._pair_dir())
+    reranker = pair_reranker._verify_pair_artifacts(pair_reranker._pair_dir())
     DocumentConverter().initialize_pipeline(InputFormat.PDF)
     return {"encoder": BGE_ID, "reranker": reranker, "docling": "PDF pipeline ready"}
 

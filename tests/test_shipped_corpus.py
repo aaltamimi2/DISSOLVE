@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from dissolve import corpus, research
+from dissolve import corpus, pair_reranker, research
 from dissolve.contracts import parse_tool_result
 
 ANSWERS = Path(__file__).with_name("fixtures") / "shipped_ranking_answer.v1.json"
@@ -31,7 +31,7 @@ def _ranking(monkeypatch, shipped: dict, query: str, vector_of: str) -> dict:
         return model_name, [vector]
 
     monkeypatch.setattr(research, "_dense_vectors", encoder)
-    monkeypatch.setattr(research, "_score_bge_pairs", lambda asked, passages: [
+    monkeypatch.setattr(pair_reranker, "_score_bge_pairs", lambda asked, passages: [
         len(words & set(re.findall(r"\w+", passage.casefold()))) / len(words) for passage in passages])
     found = {}
     for name, (mode, rerank) in WAYS.items():
