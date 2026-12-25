@@ -30,6 +30,7 @@ from dissolve import (
     tea_process_config,
     tea_ranking,
     tea_records,
+    tea_results,
     tea_schema,
     tea_worker,
     thermodynamics,
@@ -3798,7 +3799,7 @@ def test_run_binds_standing_on_injected_live_success(tea_engine):
     _assert_standing_is_bound(pes)
     assert pes["tea"]["can_cite_as_validated_process"] is False
     assert pes["tea"]["process_parameter_status"]["msp_usd_per_kg"]
-    row = tea._comparison_row("pes", pes)
+    row = tea_results._comparison_row("pes", pes)
     assert row["process_parameter_status"]["msp_usd_per_kg"]
     assert row["can_cite_as_validated_process"] is False
 
@@ -5526,16 +5527,16 @@ def test_a_missing_capital_or_operating_cost_is_named_not_an_undefined_cashflow(
         "tea_cashflow_undefined"
     )
     assert tea_worker._nonfinite_served_tea_refusal(["msp_usd_per_kg"], [])["error_type"] == "no_finite_msp"
-    parent = tea._coerce_nonfinite_served_tea({
+    parent = tea_results._coerce_nonfinite_served_tea({
         "success": True, "tea": {"msp_usd_per_kg": 1.5, "tci_usd": None, "aoc_usd_per_yr": 2.0e6},
     })
     assert parent["error_type"] == "no_finite_capital_or_operating_cost"
     assert parent["nonfinite_served_metrics"] == ["tci_usd"]
-    assert "no_finite_capital_or_operating_cost" in tea._PROMOTED_ALL_FAIL_ERROR_TYPES
+    assert "no_finite_capital_or_operating_cost" in tea_results._PROMOTED_ALL_FAIL_ERROR_TYPES
 
 
 def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
-    missing = tea._coerce_nonfinite_served_tea({
+    missing = tea_results._coerce_nonfinite_served_tea({
         "success": True,
         "tea": {
             "msp_usd_per_kg": None,
@@ -5548,7 +5549,7 @@ def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
     assert missing["error_type"] == "no_finite_msp"
     assert missing["nonfinite_served_metrics"] == ["msp_usd_per_kg"]
 
-    cashflow = tea._coerce_nonfinite_served_tea({
+    cashflow = tea_results._coerce_nonfinite_served_tea({
         "success": True,
         "error": "RuntimeError: nan encountered in cashflow array",
         "tea": {
@@ -5562,7 +5563,7 @@ def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
     assert cashflow["error_type"] == "tea_cashflow_undefined"
     assert "nan encountered in cashflow array" in cashflow["error"]
 
-    finite_at_hundred = tea._coerce_nonfinite_served_tea({
+    finite_at_hundred = tea_results._coerce_nonfinite_served_tea({
         "success": True,
         "tea": {
             "msp_usd_per_kg": 1.2,
@@ -5573,10 +5574,10 @@ def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
     })
     assert finite_at_hundred["success"] is True
     already = {"success": False, "error_type": "timeout"}
-    assert tea._coerce_nonfinite_served_tea(already) is already
-    assert tea._coerce_nonfinite_served_gwp(already) is already
+    assert tea_results._coerce_nonfinite_served_tea(already) is already
+    assert tea_results._coerce_nonfinite_served_gwp(already) is already
 
-    gwp_missing = tea._coerce_nonfinite_served_gwp({
+    gwp_missing = tea_results._coerce_nonfinite_served_gwp({
         "success": True,
         "tea": {
             "msp_usd_per_kg": 1.2,
@@ -5589,8 +5590,8 @@ def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
     assert gwp_missing["error_type"] == "no_finite_gwp"
     assert gwp_missing["nonfinite_served_metrics"] == ["gwp_kg_co2e_per_kg"]
 
-    tea_first = tea._coerce_nonfinite_served_gwp(
-        tea._coerce_nonfinite_served_tea({
+    tea_first = tea_results._coerce_nonfinite_served_gwp(
+        tea_results._coerce_nonfinite_served_tea({
             "success": True,
             "tea": {
                 "msp_usd_per_kg": None,
@@ -5604,26 +5605,26 @@ def test_coerce_binds_to_the_metric_not_the_input_mass_percent():
 
 
 def test_all_fail_error_code_promotes_only_homogeneous_classified():
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": "tea_cashflow_undefined"}]
     ) == "tea_cashflow_undefined"
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": "no_finite_msp"}]
     ) == "no_finite_msp"
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": "no_finite_gwp"}]
     ) == "no_finite_gwp"
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": "priced_solvent_unmodellable"}]
     ) == "priced_solvent_unmodellable"
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": "timeout"}]
     ) == "no_simulation_result"
-    assert tea._all_fail_error_code([
+    assert tea_results._all_fail_error_code([
         {"error_type": "no_finite_msp"},
         {"error_type": "tea_cashflow_undefined"},
     ]) == "no_simulation_result"
-    assert tea._all_fail_error_code(
+    assert tea_results._all_fail_error_code(
         [{"error_type": ""}]
     ) == "no_simulation_result"
 
