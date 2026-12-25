@@ -26,6 +26,7 @@ from dissolve import (
     separation,
     tea,
     tea_ranking,
+    tea_records,
     tea_schema,
     tea_worker,
     thermodynamics,
@@ -2623,7 +2624,8 @@ def test_boundary_override_reaches_the_flowsheet_check(message, requested, field
 
 
 @pytest.mark.parametrize("aliases", [
-    tea_schema._SENSITIVITY_AXIS_ALIASES, tea_schema._LEVEL_SELECTOR_ALIASES, tea_schema._RECORD_FORM_ALIASES, tea_schema._ENERGY_CASE_ALIASES,
+    tea_schema._SENSITIVITY_AXIS_ALIASES, tea_schema._LEVEL_SELECTOR_ALIASES,
+    tea_schema._RECORD_FORM_ALIASES, tea_schema._ENERGY_CASE_ALIASES,
 ])
 def test_no_spelling_names_two_things(aliases):
     spellings = [*aliases] + [other for others in aliases.values() for other in others]
@@ -3354,7 +3356,7 @@ def test_burn_true_does_not_share_the_twelve_only_serve_key():
     burned = {**dict(record["config"]), "burn_leftover_plastic": True}
     assert tea._config_key(record["config"]) != tea._config_key(burned)
     assert tea._cache_index().get(tea._config_key(burned)) is None
-    analog = tea._record_for_design_point(burned)
+    analog = tea_records._record_for_design_point(burned)
     assert analog is not None
     assert analog["label"] == record["label"]
 
@@ -5325,9 +5327,9 @@ _MEASURED_UNMAPPED = [
 
 
 def test_lca_factor_asset_digest_matches_the_c1_pin():
-    digest = hashlib.sha256(tea._LCA_FACTORS_ASSET.read_bytes()).hexdigest()
+    digest = hashlib.sha256(tea_records._LCA_FACTORS_ASSET.read_bytes()).hexdigest()
     assert digest == _LCA_FACTORS_SHA256
-    assert tea._LCA_FACTORS_ASSET_SHA256 == _LCA_FACTORS_SHA256
+    assert tea_records._LCA_FACTORS_ASSET_SHA256 == _LCA_FACTORS_SHA256
     assert digest != _OLD_LCA_FACTORS_SHA256
     tea.lca_factor_payload.cache_clear()
     payload = tea.lca_factor_payload()
@@ -5347,7 +5349,7 @@ def test_lca_factor_file_declares_the_bases_the_live_run_applies():
         "generator_identity", "source_tier",
         "gwp_per_kg_solvent", "htc_per_kg_solvent", "htnc_per_kg_solvent", "etox_per_kg_solvent",
     ]
-    assert tea._LCA_FACTOR_BASES == {"natural_gas": "kg", "water": "kg", "solvent": "kg", "electricity": "MJ"}
+    assert tea_records._LCA_FACTOR_BASES == {"natural_gas": "kg", "water": "kg", "solvent": "kg", "electricity": "MJ"}
 
 
 def test_every_lca_factor_entry_says_where_it_comes_from():
@@ -5385,7 +5387,7 @@ def test_a3_unmapped_solvents_still_refuse_at_c1_c2_c3(
     with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
         tea._default_live_lca_cfs(config)
     with pytest.raises(ValueError, match="No governed cache-generator LCA factors"):
-        tea._governed_live_lca_application(config)
+        tea_records._governed_live_lca_application(config)
 
     result = tea._live(config, timeout_seconds=1)
     assert result["success"] is False
@@ -5873,13 +5875,13 @@ def test_route_nonfinite_metric_is_not_papered_by_screening_estimate(
         error="RuntimeError: nan encountered in cashflow array",
     )
     called = {"n": 0}
-    real_estimate = tea._screening_estimate
+    real_estimate = tea_records._screening_estimate
 
     def traced(config, result):
         called["n"] += 1
         return real_estimate(config, result)
 
-    patch_everywhere(monkeypatch, tea, "_screening_estimate", traced)
+    patch_everywhere(monkeypatch, tea_records, "_screening_estimate", traced)
     session = new_session()
     with bind_tool_session(session):
         handle = _store_planner_route_handle(session, composition, route)
@@ -7699,7 +7701,8 @@ def test_energy_case_aliases_mean_the_same_plant_on_the_sheet_the_key_and_evalua
     assert tea.seed_public_process_config({**_REVIEW_BASE, "energy_case": "CHP"})["energy_case"] == "C1"
     assert _review_config(energy_case="CHP")["energy_case"] == "C1"
     assert _review_config(energy_case="grid electricity")["energy_case"] == "C2"
-    assert tea._design_point_key(_review_config(energy_case="case 1")) == tea._design_point_key(_review_config())
+    key = tea_records._design_point_key
+    assert key(_review_config(energy_case="case 1")) == key(_review_config())
 
 
 def test_true_and_false_are_not_numbers():
@@ -7783,9 +7786,9 @@ def test_a_screening_estimate_below_zero_is_refused_not_served_as_zero(monkeypat
     """B02-R3: each estimate was max(0, x) with success true, so an analog pushed past its fitted range served a
     free product."""
     patch_everywhere(
-        monkeypatch, tea, "_linear_slope",
+        monkeypatch, tea_records, "_linear_slope",
         lambda rows, field, section, metric: -100.0 if section == "tea" else 0.0)
-    result = tea._screening_estimate(_review_config(solvent_price_usd_per_kg=6.0))
+    result = tea_records._screening_estimate(_review_config(solvent_price_usd_per_kg=6.0))
     assert result["success"] is False
     assert result["error_type"] == "insufficient_surrogate_evidence"
     assert result["unclamped_estimates"]["msp_usd_per_kg"] < 0
@@ -8150,13 +8153,13 @@ def test_a_route_stage_that_fails_live_is_not_estimated_where_stored_results_are
     composition, route = _exact_planner_route()
     tea_engine.run = _no_result()
     called = {"n": 0}
-    real_estimate = tea._screening_estimate
+    real_estimate = tea_records._screening_estimate
 
     def traced(config, result):
         called["n"] += 1
         return real_estimate(config, result)
 
-    patch_everywhere(monkeypatch, tea, "_screening_estimate", traced)
+    patch_everywhere(monkeypatch, tea_records, "_screening_estimate", traced)
 
     def cost():
         session = new_session()
