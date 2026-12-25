@@ -592,6 +592,7 @@ def optimize_waste_pathway(
         "assumptions": _ASSUMPTIONS, "downstream_data_notes": data_layer.DOWNSTREAM_NOTES,
         "seconds": round(time.monotonic() - started, 1),
     }
+    front = fronts[pareto] if pareto else None
     best = None if pareto else optima[objective]["candidate"]
     if best is None and not pareto:
         return tool_error(tool, "no feasible pathway", error_code="no_feasible_pathway", **common)
@@ -602,7 +603,7 @@ def optimize_waste_pathway(
     if draw_summary:
         common.update(_render_figure(common["figure_data_file"], summary=True))
     if pareto:
-        return tool_success(tool, **_front_answer(problem, fronts[pareto], pareto, common.get("figure_file")), **common)
+        return tool_success(tool, **_front_answer(problem, front, pareto, common.get("figure_file")), **common)
     screen = _wash_screen(best, table)
     resale = _resale_dependence(best, problem, paths, technologies)
     common["warnings"] = warnings + _selection_warnings(best, problem, resale, screen)
