@@ -1003,6 +1003,27 @@ def test_ingest_reports_an_unsupported_file_and_keeps_going(tmp_path, monkeypatc
     assert result["failures"] == ["notes.docx: unsupported document type .docx"]
 
 
+def test_ingest_keeps_text_files_of_the_same_name_apart(tmp_path, monkeypatch, embeds):
+    monkeypatch.setenv("DISSOLVE_RESEARCH_HOME", str(tmp_path / "home"))
+    read = []
+
+    def canonical(path):
+        read.append(path.name)
+        return _paper(hashlib.sha256(path.read_bytes()).hexdigest(), path.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(corpus, "canonical_from_file", canonical)
+    paths = [tmp_path / "a" / "notes.txt", tmp_path / "b" / "notes.txt", tmp_path / "b" / "notes.markdown"]
+    for path, word in zip(paths, ("alphaword", "betaword", "gammaword")):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(word, encoding="utf-8")
+    result = research._ingest_inputs(list(map(str, paths)), [], "notes", 5)
+    assert (result["documents_added"], result["failures"], read) == (3, [], ["notes.md"] * 3)
+    index = research._load_index("notes")
+    for path, word in zip(paths, ("alphaword", "betaword", "gammaword")):
+        found = [chunk["source"] for chunk in index["chunks"] if word in chunk["text"]]
+        assert found and set(found) == {str(path)}
+
+
 def test_prefetch_loads_the_three_pinned_models_and_takes_no_paths(monkeypatch, tmp_path):
     loaded = []
     monkeypatch.setattr(research, "_dense_vectors", lambda texts, model_name=None: loaded.append("encoder") or (BGE_MODEL, []))

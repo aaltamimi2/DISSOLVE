@@ -627,7 +627,8 @@ def _ingest_sources(
     ready = []
     for path, labels in sources[:maximum]:
         if path.suffix.casefold() in {".txt", ".markdown"}:
-            markdown = scratch / f"{path.stem}.md"
+            markdown = scratch / _sha256_file(path)[:16] / f"{path.stem}.md"  # two folders may hold the same file name
+            markdown.parent.mkdir(exist_ok=True)
             markdown.write_bytes(path.read_bytes())
             path = markdown
         ready.append((path, labels))
