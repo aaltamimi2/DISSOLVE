@@ -26,6 +26,7 @@ from dissolve import (
     separation,
     tea,
     tea_handles,
+    tea_live,
     tea_process_config,
     tea_ranking,
     tea_records,
@@ -3898,7 +3899,7 @@ def test_parent_refuses_unlabelled_provisional_live_result():
         "lca": {"gwp_kg_co2e_per_kg": 0.9},
         "operations": {},
     }
-    guarded = tea._require_live_parameter_standing(
+    guarded = tea_live._require_live_parameter_standing(
         dict(unlabelled), {"target_plastic": "PES", "solvent": "toluene"},
     )
     assert guarded["success"] is True
@@ -3910,7 +3911,7 @@ def test_parent_refuses_unlabelled_provisional_live_result():
     assert guarded["tea"]["process_parameter_status"]["msp_usd_per_kg"] == (
         params.PROCESS_PARAMETER_STATUS_CODE
     )
-    stray = tea._require_live_parameter_standing(
+    stray = tea_live._require_live_parameter_standing(
         {
             "success": True,
             "target_plastic": "ABS",
@@ -3967,7 +3968,7 @@ def test_stored_lca_is_the_live_result_with_its_coverage(tea_engine):
     regenerated = generator["lca_regenerated_live"]
     assert regenerated["process_model_sha256"] == tea_engine.shipped_model_sha256
     assert {key: regenerated["runtime_versions"][key] for key in ("biosteam", "thermosteam", "biorefineries")} == (
-        tea._expected_live_runtime_versions()
+        tea_live._expected_live_runtime_versions()
     )
     for label, gwp in _LIVE_GWP.items():
         record = _record_by_label(label)
@@ -4035,8 +4036,8 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
     @tea._requires_live_tea
     def three_plants():
         for _ in range(3):
-            tea._checked_live_status()["live_provenance"]["status"] = "changed by a caller"
-        return tool_success("three_plants", blocked=tea._live_tea_blocker(), status=tea._checked_live_status())
+            tea_live._checked_live_status()["live_provenance"]["status"] = "changed by a caller"
+        return tool_success("three_plants", blocked=tea._live_tea_blocker(), status=tea_live._checked_live_status())
 
     patch_everywhere(monkeypatch, tea, "live_engine_status", status)
     for calls in (1, 2):
@@ -4050,12 +4051,12 @@ def test_one_tool_call_checks_a_working_live_engine_once(monkeypatch):
     state["available"] = False
     assert _data(three_plants())["error_code"] == "live_tea_unavailable"
     with tea.one_live_check():
-        assert [tea._checked_live_status()["available"] for _ in range(2)] == [False, False]
+        assert [tea_live._checked_live_status()["available"] for _ in range(2)] == [False, False]
         state["available"] = True
         assert tea._live_tea_blocker() is None
     assert checks[3:] == [False] * 3 + [True]
-    tea._checked_live_status()
-    tea._checked_live_status()
+    tea_live._checked_live_status()
+    tea_live._checked_live_status()
     assert len(checks) == 9  # outside a tool call nothing is kept
 
 
@@ -4254,16 +4255,16 @@ def test_runpy_child_returns_named_json_for_refused_target(tea_engine):
     this machine, use them — that is the path that was dead.
     """
     tea_engine.stand_aside()
-    argv = tea.live_worker_runpy_argv({"target_plastic": "PU"})
+    argv = tea_live.live_worker_runpy_argv({"target_plastic": "PU"})
     assert argv[1] == "-c"
-    assert argv[2] == tea.LIVE_WORKER_RUNPY_BOOTSTRAP
+    assert argv[2] == tea_live.LIVE_WORKER_RUNPY_BOOTSTRAP
     assert "runpy.run_path" in argv[2]
-    provenance, worker_error = tea._tea_worker_source_provenance()
+    provenance, worker_error = tea_live._tea_worker_source_provenance()
     assert worker_error is None
-    result = tea._launch_live_worker(
+    result = tea_live._launch_live_worker(
         {"target_plastic": "PU"},
         timeout_seconds=30,
-        environment=tea._tea_worker_environment(),
+        environment=tea_live._tea_worker_environment(),
         provenance=provenance,
     )
     assert result.get("error_type") != "invalid_worker_output"
@@ -7766,10 +7767,10 @@ def test_a_failed_worker_handshake_is_tried_again(tea_engine):
         return tea_worker.run(config)
 
     tea_engine.readiness = readiness
-    provenance, _error = tea._tea_worker_source_provenance()
-    assert tea.live_child_handshake(provenance)["error_type"] == "timeout"
-    assert tea._child_handshake_started(tea.live_child_handshake(provenance))
-    assert tea._child_handshake_started(tea.live_child_handshake(provenance))
+    provenance, _error = tea_live._tea_worker_source_provenance()
+    assert tea_live.live_child_handshake(provenance)["error_type"] == "timeout"
+    assert tea_live._child_handshake_started(tea_live.live_child_handshake(provenance))
+    assert tea_live._child_handshake_started(tea_live.live_child_handshake(provenance))
     assert len(launches) == 2
 
 

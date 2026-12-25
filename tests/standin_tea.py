@@ -18,13 +18,13 @@ from typing import Any, Callable, Optional
 
 import pytest
 
-from dissolve import tea, tea_polymer_parameters, tea_sweep_store, tea_worker
+from dissolve import tea, tea_live, tea_polymer_parameters, tea_sweep_store, tea_worker
 
 _WORKER_FILE = Path(tea_worker.__file__).name
 PROCESS_MODEL = "# stands in for the process model\n"
 
 # This machine's own live engine, read before any test hides it.
-OWN_PYTHON = shutil.which(tea._configured_tea_python())
+OWN_PYTHON = shutil.which(tea_live._configured_tea_python())
 OWN_PLASTICS = tea_polymer_parameters.resolve_plastics_path()
 if OWN_PLASTICS and not (OWN_PLASTICS / "plastics" / "strap" / "property_package.py").is_file():
     OWN_PLASTICS = None
@@ -119,7 +119,7 @@ class StandInEngine:
         self.run: Callable[[dict, float], dict] | None = None
         self.readiness: Callable[[dict, float], dict | str] | None = None
         self.sent: list[dict[str, Any]] = []
-        self.versions = {"python": "3.12.13", **tea._expected_live_runtime_versions()}
+        self.versions = {"python": "3.12.13", **tea_live._expected_live_runtime_versions()}
         self.plastics = write_pe_package(root / "plastics-root", process_model=PROCESS_MODEL)
         self.shipped_model_sha256 = tea.cache_payload()["generator"]["process_model_sha256"]
         self.model_sha256 = hashlib.sha256(PROCESS_MODEL.encode()).hexdigest()
@@ -197,7 +197,7 @@ class StandInEngine:
 
 
 def _forget_engine_state() -> None:
-    tea._LIVE_CHILD_HANDSHAKE_CACHE.clear()
+    tea_live._LIVE_CHILD_HANDSHAKE_CACHE.clear()
     tea._sweep_engine_fingerprint.cache_clear()
     tea_sweep_store.reset()
 
